@@ -90,3 +90,17 @@ Linux、macOS、Windows 原生 CI 均通过。Linux 的依赖审计和 musl 检�
 
 - `Client::with_options` 拒绝在 URL 中指定用户名或密码，返回 `Error::RequestConfig`，错误消息省略凭据。回环回归覆盖用户名和密码同时存在、仅用户名、仅密码三种情况，断言服务端收到零次请求。客户端使用 `api_key` 生成 Bearer 认证头。
 - 等待响应头的取消测试使用持续监听的回环服务。服务记录首个完整请求后暂缓发送响应头。公开 `Client::chat` 返回 `Error::Cancelled` 后，测试解除暂停并断言服务共收到一次请求。
+
+## M1.1 批 B 验收
+
+批 B 以 `45a9b94` 为基线，验收提交为 `4299425ed24c1ad9675481370bba0193903c3644`。[执行计划快照](archive/m1-deepseek-batch-b/2026-11-25-m1-plan3-deepseek-batch-b.md)
+
+- 本机 `aarch64-apple-darwin` 使用 Rust 1.90.0。格式检查、严格 Clippy、DeepSeek 全目标 Clippy、锁定构建和依赖图均通过。工作区测试 353 项通过、0 项失败、2 项既有生成器测试忽略。Cargo.lock 与基线一致。本机在线公告刷新遇到 TLS 错误，使用缓存运行 cargo-deny 0.20.2，四项审计通过。
+- Linux、macOS、Windows 的原生任务均通过。Linux 的依赖审计和 musl 检查以及 Windows 原生构建均通过。Windows 首轮的既有 core 并发配置读写测试因读到 `Access is denied` 失败，在同一验收提交上单独复跑 Windows 后通过。[Linux](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/45757410090/job/139701147759) · [macOS](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/45757410090/job/139701148584) · [Windows 复跑](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/45757410090/job/139701146311) · [Windows 首轮日志](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/45757410090/job/139699176087#step:7:277)
+
+| 交付 | 契约与验收 |
+| --- | --- |
+| 流式入口 | `Client::chat_stream(&self, &ChatRequest, watch::Receiver<bool>)` 收到 2xx 响应头即可返回容量 16 的事件接收器。发送端在请求副本上开启流式并保留显式 Usage 选项。按 choice 顺序投递 reasoning、正文、工具调用片段。终态带最后一个非 null Usage 和最后一个非空 finish reason。 |
+| 重试与取消 | 端点每次开流最多发两次，SSE 泵在首路尚未投递事件且读流失败或干净空流时最多重开一次。503 → 200 空流 → 503 → 200 正常流断言恰四次请求、请求体逐字相同。开流前取消返回 `Error::Cancelled`，开流后取消直接关闭并保留已入队事件。接收器丢弃会释放响应体。 |
+| 请求准备与下游 | 调用方在续轮前使用 `strip_reasoning_content` 处理副本。两轮工具续轮验证保留和工具调用有关的 reasoning 和调用关联 ID。批 C 继续扩展同一编码入口，批 D 复用端点层重试，M2 负责 agent 接线。 |
+| 行为偏差 | SSE 行的 1 MiB 限额计算原始行字节，LF 不计，CR 计入。JSON 解码前严格校验 UTF-8。错误哨兵消息最多 128 字节并回退到 UTF-8 边界，省略号另计。开流期间已收到永久错误状态但正文截断时保留状态。429 和 5xx 正文截断归传输错误。开流后主动取消直接关流。 |
