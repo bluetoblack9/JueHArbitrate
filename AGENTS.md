@@ -48,3 +48,11 @@ feat(keymap): 支持加载用户键位配置
 fix(pathop): 避免 Windows 用户 PATH 重复写入
 chore(deps): 更新 workspace 的依赖锁定版本
 ```
+
+## GitHub 集成流程
+
+- 集成目标为 GitHub `main`。开始工作前切换到本地 `main`，只用 `git pull --ff-only origin main` 同步，然后从已同步的 `main` 创建功能分支。
+- 在功能分支完成本地验证后提交并推送分支。等待对应实现提交 SHA 的 Linux、macOS、Windows 原生 CI 全部完成。
+- 三个原生 CI job 通过后，在功能分支更新计划、归档和验收记录，写明实现 SHA 与 CI 结果，再提交并推送这些文档。
+- 在 GitHub 创建目标为 `main` 的 PR。PR CI 和评审通过后，在 GitHub 合并。需要在 `main` 历史中保留归档引用的实现 SHA 时，使用 merge commit。
+- 合并后同步本地 `main`，确认功能分支已纳入 `main` 历史，再用 `git branch -d` 删除本地功能分支。
