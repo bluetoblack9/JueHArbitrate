@@ -3,7 +3,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use arbitrate_core::types::{ChatResponse, Choice, Message, ToolCall, Usage};
+use arbitrate_core::types::{ChatResponse, Choice, FilePart, ImagePart, Message, ToolCall, Usage};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -69,7 +69,8 @@ pub struct SafetyCheck {
 
 #[derive(Debug)]
 pub enum EncodeError {
-    UnsupportedAttachments,
+    MissingImageUrl { asset: String },
+    MissingFileId { asset: String },
     NonFinite(&'static str),
     Json(serde_json::Error),
 }
@@ -77,7 +78,18 @@ pub enum EncodeError {
 impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedAttachments => f.write_str("chat attachments are not supported yet"),
+            Self::MissingImageUrl { asset } => {
+                write!(
+                    f,
+                    "image part {asset:?} has no URL — call resolve_images before sending"
+                )
+            }
+            Self::MissingFileId { asset } => {
+                write!(
+                    f,
+                    "file part {asset:?} has no file_id — call resolve_files before sending"
+                )
+            }
             Self::NonFinite(field) => write!(f, "{field} must be finite"),
             Self::Json(error) => error.fmt(f),
         }
@@ -156,8 +168,8 @@ struct OutboundDefinition<'a> {
 #[derive(Serialize)]
 struct OutboundMessage<'a> {
     role: &'a str,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<OutboundContent<'a>>,
     #[serde(skip_serializing_if = "str::is_empty")]
     name: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -166,6 +178,59 @@ struct OutboundMessage<'a> {
     tool_calls: Vec<OutboundCall<'a>>,
     #[serde(skip_serializing_if = "str::is_empty")]
     reasoning_content: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum OutboundContent<'a> {
+    Text(&'a str),
+    Parts(Vec<OutboundPart<'a>>),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OutboundPart<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: OutboundImageUrl<'a> },
+    File { file_id: &'a str },
+}
+
+#[derive(Serialize)]
+struct OutboundImageUrl<'a> {
+    url: &'a str,
+}
+
+fn encode_content(message: &Message) -> Result<Option<OutboundContent<'_>>, EncodeError> {
+    let text = message.content.as_str();
+    if message.images.is_empty() && message.files.is_empty() {
+        return Ok((!text.is_empty()).then_some(OutboundContent::Text(text)));
+    }
+
+    let mut parts = Vec::with_capacity(1 + message.images.len() + message.files.len());
+    if !text.is_empty() {
+        parts.push(OutboundPart::Text { text });
+    }
+    for image in &message.images {
+        if image.url.is_empty() {
+            return Err(EncodeError::MissingImageUrl {
+                asset: image.asset.clone(),
+            });
+        }
+        parts.push(OutboundPart::ImageUrl {
+            image_url: OutboundImageUrl { url: &image.url },
+        });
+    }
+    for file in &message.files {
+        if file.file_id.is_empty() {
+            return Err(EncodeError::MissingFileId {
+                asset: file.asset.clone(),
+            });
+        }
+        parts.push(OutboundPart::File {
+            file_id: &file.file_id,
+        });
+    }
+    Ok(Some(OutboundContent::Parts(parts)))
 }
 
 #[derive(Serialize)]
@@ -187,12 +252,9 @@ impl<'a> TryFrom<&'a Message> for OutboundMessage<'a> {
     type Error = EncodeError;
 
     fn try_from(message: &'a Message) -> Result<Self, Self::Error> {
-        if !message.images.is_empty() || !message.files.is_empty() {
-            return Err(EncodeError::UnsupportedAttachments);
-        }
         Ok(Self {
             role: &message.role,
-            content: &message.content,
+            content: encode_content(message)?,
             name: &message.name,
             tool_call_id: &message.tool_call_id,
             tool_calls: message
@@ -310,11 +372,97 @@ struct InboundChoice {
 #[derive(Default, Deserialize)]
 struct InboundMessage {
     role: Option<String>,
-    content: Option<String>,
+    content: Option<InboundContent>,
     name: Option<String>,
     tool_call_id: Option<String>,
     tool_calls: Option<Vec<WireObject<InboundCall>>>,
     reasoning_content: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum InboundContent {
+    Text(String),
+    Parts(Vec<WireObject<InboundPart>>),
+}
+
+enum InboundPart {
+    Text(Option<String>),
+    ImageUrl(Option<WireObject<InboundImageUrl>>),
+    File(Option<String>),
+    Unknown,
+}
+
+impl<'de> Deserialize<'de> for InboundPart {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct PartFields {
+            #[serde(rename = "type")]
+            kind: Option<String>,
+            #[serde(flatten)]
+            fields: serde_json::Map<String, Value>,
+        }
+
+        let PartFields { kind, mut fields } = PartFields::deserialize(deserializer)?;
+        match kind.as_deref() {
+            Some("text") => {
+                serde_json::from_value(fields.remove("text").unwrap_or_default()).map(Self::Text)
+            }
+            Some("image_url") => {
+                serde_json::from_value(fields.remove("image_url").unwrap_or_default())
+                    .map(Self::ImageUrl)
+            }
+            Some("file") => {
+                serde_json::from_value(fields.remove("file_id").unwrap_or_default()).map(Self::File)
+            }
+            _ => return Ok(Self::Unknown),
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Deserialize)]
+struct InboundImageUrl {
+    url: Option<String>,
+}
+
+impl InboundContent {
+    fn apply(self, message: &mut Message) {
+        match self {
+            Self::Text(text) => message.content = text,
+            Self::Parts(parts) => {
+                for WireObject(part) in parts {
+                    match part {
+                        InboundPart::Text(text) => {
+                            message
+                                .content
+                                .push_str(text.as_deref().unwrap_or_default());
+                        }
+                        InboundPart::ImageUrl(image) => {
+                            if let Some(url) = image
+                                .and_then(|WireObject(image)| image.url)
+                                .filter(|url| !url.is_empty())
+                            {
+                                message.images.push(ImagePart {
+                                    url,
+                                    ..ImagePart::default()
+                                });
+                            }
+                        }
+                        InboundPart::File(id) => {
+                            if let Some(file_id) = id.filter(|id| !id.is_empty()) {
+                                message.files.push(FilePart {
+                                    file_id,
+                                    ..FilePart::default()
+                                });
+                            }
+                        }
+                        InboundPart::Unknown => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -343,9 +491,8 @@ struct InboundUsage {
 
 impl From<InboundMessage> for Message {
     fn from(message: InboundMessage) -> Self {
-        Self {
+        let mut decoded = Self {
             role: message.role.unwrap_or_default(),
-            content: message.content.unwrap_or_default(),
             name: message.name.unwrap_or_default(),
             tool_call_id: message.tool_call_id.unwrap_or_default(),
             tool_calls: message
@@ -356,7 +503,11 @@ impl From<InboundMessage> for Message {
                 .collect(),
             reasoning_content: message.reasoning_content.unwrap_or_default(),
             ..Self::default()
+        };
+        if let Some(content) = message.content {
+            content.apply(&mut decoded);
         }
+        decoded
     }
 }
 

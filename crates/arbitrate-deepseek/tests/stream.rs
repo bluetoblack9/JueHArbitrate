@@ -2,7 +2,7 @@
 #[path = "../../../tests/support/provider_messages.rs"]
 mod provider_messages;
 
-use arbitrate_core::types::Message;
+use arbitrate_core::types::{FilePart, ImagePart, Message};
 use arbitrate_deepseek::strip_reasoning_content;
 
 #[test]
@@ -39,7 +39,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use arbitrate_core::types::{ToolCall, Usage};
-use arbitrate_deepseek::wire::{ChatRequest, StreamOptions};
+use arbitrate_deepseek::wire::{ChatRequest, EncodeError, StreamOptions};
 use arbitrate_deepseek::{Client, Error, StreamEvent};
 use mock_http::{MockHttp, Reply};
 use tokio::sync::{mpsc, watch};
@@ -135,8 +135,59 @@ fn assert_count(server: &MockHttp, expected: usize) {
 }
 
 #[tokio::test]
+async fn chat_stream_rejects_asset_only_attachments_without_sending_requests() {
+    let server = MockHttp::start(vec![]);
+    let client = fast_client(&server);
+    let (_keep_open, cancel) = watch::channel(false);
+    let mut input = request();
+    input.messages.push(Message {
+        images: vec![ImagePart {
+            asset: "local.png".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    assert!(matches!(
+        client.chat_stream(&input, cancel.clone()).await,
+        Err(Error::Encode(EncodeError::MissingImageUrl { asset })) if asset == "local.png"
+    ));
+    input.messages[0].images.clear();
+    input.messages[0].files.push(FilePart {
+        asset: "local.pdf".into(),
+        ..Default::default()
+    });
+    assert!(matches!(
+        client.chat_stream(&input, cancel).await,
+        Err(Error::Encode(EncodeError::MissingFileId { asset })) if asset == "local.pdf"
+    ));
+    assert_count(&server, 0);
+}
+
+#[tokio::test]
 async fn open_and_pump_retry_budgets_are_independent() {
     let server = MockHttp::start(vec![json(503), sse(EMPTY), json(503), sse(NORMAL)]);
+    let input = ChatRequest {
+        messages: vec![Message {
+            role: "user".into(),
+            content: "describe".into(),
+            images: vec![
+                ImagePart {
+                    url: "https://fixture.invalid/one.png".into(),
+                    ..Default::default()
+                },
+                ImagePart {
+                    url: "data:image/png;base64,AA==".into(),
+                    ..Default::default()
+                },
+            ],
+            files: vec![FilePart {
+                file_id: "file-1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..request()
+    };
     let observed = Arc::new(Mutex::new(Vec::new()));
     let waits = observed.clone();
     let client = client(&server, Duration::from_secs(20)).with_sleeper(move |duration| {
@@ -144,7 +195,7 @@ async fn open_and_pump_retry_budgets_are_independent() {
         std::future::ready(())
     });
     let (_keep_open, cancel) = watch::channel(false);
-    let stream = timeout(TEST_LIMIT, client.chat_stream(&request(), cancel))
+    let stream = timeout(TEST_LIMIT, client.chat_stream(&input, cancel))
         .await
         .unwrap()
         .unwrap();
@@ -160,17 +211,11 @@ async fn open_and_pump_retry_budgets_are_independent() {
             .iter()
             .all(|r| r.method == "POST" && r.path == "/proxy/chat/completions")
     );
-    let sent: serde_json::Value = serde_json::from_slice(&requests[0].raw_body).unwrap();
-    assert_eq!(sent["stream"].as_bool(), Some(true));
-    assert_eq!(
-        sent["stream_options"]["include_usage"].as_bool(),
-        Some(true)
-    );
-    assert!(
-        requests
-            .windows(2)
-            .all(|pair| pair[0].raw_body == pair[1].raw_body)
-    );
+    assert!(!input.stream);
+    let expected = br#"{"model":"deepseek-flash","messages":[{"role":"user","content":[{"type":"text","text":"describe"},{"type":"image_url","image_url":{"url":"https://fixture.invalid/one.png"}},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"file","file_id":"file-1"}]}],"stream":true,"stream_options":{"include_usage":true}}"#;
+    for request in requests.iter() {
+        assert_eq!(request.raw_body, expected);
+    }
     assert_eq!(
         *observed.lock().unwrap(),
         vec![Duration::from_millis(500); 3]

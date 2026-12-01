@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arbitrate_core::types::ChatResponse;
-use reqwest::{Body, ClientBuilder, Method, Response, Url, header};
+use reqwest::multipart::Form;
+use reqwest::{Body, ClientBuilder, Method, RequestBuilder, Response, Url, header};
 use tokio::sync::watch;
 
 use crate::error::{ApiError, Error};
@@ -112,21 +113,28 @@ impl Client {
         endpoint: &str,
         payload: Body,
     ) -> Result<Response, Error> {
-        let (client, request) = self
+        let request = self
+            .post(endpoint)?
+            .header(header::CONTENT_TYPE, JSON)
+            .header(header::ACCEPT, JSON)
+            .body(payload);
+        send_once(request).await
+    }
+
+    pub(crate) async fn send_multipart_once(
+        &self,
+        endpoint: &str,
+        form: Form,
+    ) -> Result<Response, Error> {
+        send_once(self.post(endpoint)?.multipart(form)).await
+    }
+
+    fn post(&self, endpoint: &str) -> Result<RequestBuilder, Error> {
+        Ok(self
             .transport
             .request(Method::POST, endpoint)
             .map_err(Error::RequestConfig)?
-            .bearer_auth(&self.api_key)
-            .header(header::CONTENT_TYPE, JSON)
-            .header(header::ACCEPT, JSON)
-            .body(payload)
-            .build_split();
-        let request =
-            request.map_err(|error| Error::RequestConfig(error.without_url().to_string()))?;
-        client
-            .execute(request)
-            .await
-            .map_err(|error| Error::Transport(error.without_url()))
+            .bearer_auth(&self.api_key))
     }
 
     async fn chat_once(&self, body: &[u8]) -> Result<ChatResponse, Error> {
@@ -137,14 +145,30 @@ impl Client {
     }
 }
 
+async fn send_once(builder: RequestBuilder) -> Result<Response, Error> {
+    let (client, request) = builder.build_split();
+    let request = request.map_err(|error| Error::RequestConfig(error.without_url().to_string()))?;
+    client
+        .execute(request)
+        .await
+        .map_err(|error| Error::Transport(error.without_url()))
+}
+
 async fn read_chat_response(response: Response) -> Result<ChatResponse, Error> {
+    decode_success(response, decode_chat).await
+}
+
+pub(crate) async fn decode_success<T>(
+    response: Response,
+    decode: impl FnOnce(&[u8]) -> Result<T, serde_json::Error>,
+) -> Result<T, Error> {
     let status = response.status();
     let body = response
         .bytes()
         .await
         .map_err(|error| Error::Transport(error.without_url()))?;
     if status.is_success() {
-        decode_chat(&body).map_err(Error::Decode)
+        decode(&body).map_err(Error::Decode)
     } else {
         Err(Error::Api(ApiError::from_body(status.as_u16(), &body)))
     }

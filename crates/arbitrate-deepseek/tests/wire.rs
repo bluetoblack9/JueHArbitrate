@@ -1,7 +1,7 @@
 #[path = "../../../tests/support/provider_messages.rs"]
 mod provider_messages;
 
-use arbitrate_core::types::{Message, ToolCall, Usage};
+use arbitrate_core::types::{FilePart, ImagePart, Message, ToolCall, Usage};
 use arbitrate_deepseek::wire::*;
 use serde_json::{Value, json};
 
@@ -111,17 +111,23 @@ fn history_tools_omit_stream_indexes_and_predictions() {
 }
 
 #[test]
-fn rejects_attachments_and_non_finite_fields_locally() {
+fn rejects_unresolved_attachments_and_non_finite_fields_locally() {
     let original = provider_messages::sample_turn();
     let request = ChatRequest {
         messages: original.clone(),
         ..ChatRequest::default()
     };
-    assert!(matches!(
-        encode_chat(&request),
-        Err(EncodeError::UnsupportedAttachments)
-    ));
+    let error = encode_chat(&request).unwrap_err();
+    assert!(matches!(&error, EncodeError::MissingImageUrl { asset } if asset == "one.png"));
+    assert!(error.to_string().contains("one.png"));
+    assert!(error.to_string().contains("resolve_images"));
     assert_eq!(request.messages, original);
+    let mut request = request;
+    request.messages[0].images.clear();
+    let error = encode_chat(&request).unwrap_err();
+    assert!(matches!(&error, EncodeError::MissingFileId { asset } if asset == "doc.pdf"));
+    assert!(error.to_string().contains("doc.pdf"));
+    assert!(error.to_string().contains("resolve_files"));
     let request = ChatRequest {
         top_p: Some(f64::NAN),
         ..ChatRequest::default()
@@ -186,6 +192,7 @@ fn defaults_optional_response_fields_and_rejects_invalid_types() {
         br#"{"choices":[[0,{"content":"text"},"stop"]]}"#,
         br#"{"choices":[{"message":["assistant","text",null,null,null,null]}]}"#,
         br#"{"choices":[{"message":{"content":9}}]}"#,
+        br#"{"choices":[{"message":{"content":{}}}]}"#,
     ] {
         assert!(decode_chat(invalid).is_err(), "{:?}", invalid);
     }
@@ -202,5 +209,101 @@ fn only_the_current_flash_id_enables_thinking() {
         "deepseek-flash-latest",
     ] {
         assert!(!should_enable_thinking(model), "{model}");
+    }
+}
+
+#[test]
+fn mixed_attachments_use_ordered_wire_content_only() {
+    let request = ChatRequest {
+        messages: vec![Message {
+            role: "user".into(),
+            content: "描述".into(),
+            images: vec![
+                ImagePart {
+                    asset: "local.png".into(),
+                    url: "data:image/png;base64,AA==".into(),
+                },
+                ImagePart {
+                    url: "https://example.invalid/image.png".into(),
+                    ..Default::default()
+                },
+            ],
+            files: vec![FilePart {
+                asset: "local.pdf".into(),
+                file_id: "file-1".into(),
+                expires_at: 42,
+                purpose: "user_data".into(),
+            }],
+            predicted_next: "local prediction".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        encode_chat(&request).unwrap(),
+        r#"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"描述"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"image_url","image_url":{"url":"https://example.invalid/image.png"}},{"type":"file","file_id":"file-1"}]}]}"#.as_bytes(),
+    );
+    let mut attachment_only = request.clone();
+    attachment_only.messages[0].content.clear();
+    let wire: Value = serde_json::from_slice(&encode_chat(&attachment_only).unwrap()).unwrap();
+    assert_eq!(wire["messages"][0]["content"].as_array().unwrap().len(), 3);
+    assert_eq!(wire["messages"][0]["content"][0]["type"], "image_url");
+}
+
+#[test]
+fn decodes_content_parts_without_session_metadata() {
+    let response = decode_chat(
+        r#"{"choices":[{"message":{
+        "content":[{"type":"text","text":"甲"},{"type":"file","file_id":"file-1"},
+            {"type":"image_url","image_url":{"url":"https://example.invalid/image"}},
+            {"type":"unknown","text":{"nested":true},"image_url":[42],"file_id":false},
+            {"text":["ignored"]},{"type":null},{"type":"text","text":"乙"},
+            {"type":"image_url","image_url":{"url":""}},{"type":"image_url"},
+            {"type":"file","file_id":""},{"type":"file"}],
+        "images":[{"asset":"unused"}],"files":[{"asset":"unused"}],"predicted_next":"unused"
+    }}]}"#
+            .as_bytes(),
+    )
+    .unwrap();
+    let message = &response.choices[0].message;
+    assert_eq!(message.content, "甲乙");
+    assert_eq!(
+        message.images,
+        [ImagePart {
+            url: "https://example.invalid/image".into(),
+            ..Default::default()
+        }]
+    );
+    assert_eq!(
+        message.files,
+        [FilePart {
+            file_id: "file-1".into(),
+            ..Default::default()
+        }]
+    );
+    assert!(message.predicted_next.is_empty());
+
+    for raw in [
+        br#"{"choices":[{"message":{"content":[["text","positional"]]}}]}"#.as_slice(),
+        br#"{"choices":[{"message":{"content":[{"type":"image_url","image_url":["positional"]}]}}]}"#,
+        br#"{"choices":[{"message":{"content":[{"type":"text","text":42}]}}]}"#,
+        br#"{"choices":[{"message":{"content":[{"type":"file","file_id":false}]}}]}"#,
+    ] {
+        assert!(decode_chat(raw).is_err(), "{raw:?}");
+    }
+}
+
+#[test]
+fn decodes_string_and_empty_content_forms() {
+    for (raw, expected) in [
+        (r#"{"choices":[{"message":{"content":"甲乙"}}]}"#, "甲乙"),
+        (r#"{"choices":[{"message":{"content":null}}]}"#, ""),
+        (r#"{"choices":[{"message":{}}]}"#, ""),
+        (r#"{"choices":[{"message":{"content":[]}}]}"#, ""),
+    ] {
+        let response = decode_chat(raw.as_bytes()).unwrap();
+        assert_eq!(response.choices[0].message.content, expected, "{raw}");
+        assert!(response.choices[0].message.images.is_empty(), "{raw}");
+        assert!(response.choices[0].message.files.is_empty(), "{raw}");
     }
 }
