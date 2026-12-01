@@ -162,13 +162,20 @@ pub(crate) async fn decode_success<T>(
     response: Response,
     decode: impl FnOnce(&[u8]) -> Result<T, serde_json::Error>,
 ) -> Result<T, Error> {
+    with_success_body(response, |body| decode(body).map_err(Error::Decode)).await
+}
+
+pub(crate) async fn with_success_body<T>(
+    response: Response,
+    read: impl FnOnce(&[u8]) -> Result<T, Error>,
+) -> Result<T, Error> {
     let status = response.status();
     let body = response
         .bytes()
         .await
         .map_err(|error| Error::Transport(error.without_url()))?;
     if status.is_success() {
-        decode(&body).map_err(Error::Decode)
+        read(&body)
     } else {
         Err(Error::Api(ApiError::from_body(status.as_u16(), &body)))
     }

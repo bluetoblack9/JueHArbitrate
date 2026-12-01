@@ -69,6 +69,7 @@ pub enum Error {
     Transport(reqwest::Error),
     Api(ApiError),
     Decode(serde_json::Error),
+    EmptyAudio,
     Cancelled,
     Exhausted { attempts: u8, source: Box<Error> },
 }
@@ -82,6 +83,7 @@ impl fmt::Display for Error {
             Self::Transport(error) => write!(f, "deepseek: HTTP transport: {error}"),
             Self::Api(error) => error.fmt(f),
             Self::Decode(error) => write!(f, "deepseek: decode response: {error}"),
+            Self::EmptyAudio => f.write_str("deepseek: tts returned an empty audio body"),
             Self::Cancelled => f.write_str("deepseek: request cancelled"),
             Self::Exhausted { attempts, source } => {
                 write!(f, "{source} (after {attempts} attempts)")

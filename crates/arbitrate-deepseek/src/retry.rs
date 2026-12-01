@@ -44,7 +44,7 @@ pub(crate) fn retryable_api_status(status: u16) -> bool {
 fn retryable(error: &Error) -> bool {
     match error {
         Error::Api(error) => retryable_api_status(error.status),
-        Error::Transport(_) | Error::Decode(_) => true,
+        Error::Transport(_) | Error::Decode(_) | Error::EmptyAudio => true,
         _ => false,
     }
 }
