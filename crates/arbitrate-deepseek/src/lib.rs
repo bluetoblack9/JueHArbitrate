@@ -2,6 +2,7 @@
 
 pub mod files;
 pub mod han;
+pub mod resolve;
 pub mod transport;
 pub mod vision;
 pub mod wire;
@@ -19,5 +20,6 @@ pub use files::{
     FILE_MAX_BYTES, FILE_PURPOSE_RICH_LAYOUT_RECOGNITION, FILE_PURPOSE_TEXT_RECOGNITION,
     FILE_PURPOSE_USER_DATA, FileObject, FileUploadRequest,
 };
+pub use resolve::{FileResolver, resolve_files, without_files};
 pub use stream::{StreamEvent, strip_reasoning_content};
 pub use vision::{ImageLoader, is_vision_model, resolve_images, without_images};
