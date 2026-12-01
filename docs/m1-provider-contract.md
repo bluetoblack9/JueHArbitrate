@@ -118,3 +118,19 @@ Linux、macOS、Windows 原生 CI 均通过。Linux 的依赖审计和 musl 检�
 | Files API | `Client::upload_file` 使用带取消的单层重试，multipart 固定 purpose 在 file 之前，每次尝试重建并保留文件字节。成功响应映射页数和过期时间。无效成功响应归解码错误，重试无法保证服务端只处理一次。 |
 | 文件解析 | `resolve_files` 在副本上使用有效 ID，按资产与归一化 purpose 缓存上传结果。同键并发解析合并成功上传，取消等待者不会终止其他调用，发起方取消后允许重新解析。元组键避免分隔符歧义，上传返回的已过期 ID 降级为正文注记。 |
 | M2 接线 | 回环集成测试对同一份历史完成图片和文件解析后发送 Chat 与 ChatStream，验证只上传一次、两次聊天引用相同的 ID，并保留工具调用关联。真实资产库存储、提交时路由、计费和 agent 接线归 M2。 |
+
+## M1.1 批 D 验收
+
+批 D 以 `ce3d57f` 为基线，验收实现提交为 `699f4ee7717a331e4e1ea1d2420d1263e9a67da9`。[执行计划快照](archive/m1-deepseek-batch-d/2026-12-01-m1-plan5-deepseek-batch-d.md)
+
+- 本机 `aarch64-apple-darwin` 使用 Rust 1.90.0，工作区测试 404 项通过、0 项失败、2 项既有生成器用例忽略。格式检查、工作区严格 Clippy、DeepSeek 全目标严格 Clippy、锁定构建和依赖图检查通过。Cargo 清单、锁文件和冻结资产与基线一致。
+- Linux、macOS、Windows 原生 CI 通过。Linux 的 musl 与依赖审计通过，Windows 原生构建通过。[Linux](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46645811457/job/142636615058) · [macOS](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46645811457/job/142636615575) · [Windows](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46645811457/job/142636615569)
+
+| 交付 | 契约与验收 |
+| --- | --- |
+| FIM | `Client::fim` 向 `/beta/completions` 发送非流式请求，缺省模型为 `deepseek-flash`，响应沿用 core 的 Usage 映射。回环用例覆盖固定请求字节、重试和永久 API 错误。 |
+| Search | `Client::search` 校验 RFC 3339 语法和公历日期，保留时间戳原文及偏移。缺省与 null 统一为 `None`。闰秒仅校验秒字段，允许 `60`。无效时间戳归可重试的解码错误。 |
+| ASR | `Client::asr` 上传 WAV 或 Ogg，预检 8 MiB 上限。WAV 的 120 秒预检仅在 `fmt ` 块及其所需的对齐填充完整时读取字节率，并按实际可用字节约束 `data` 长度。成功响应的 `duration_ms` 用于计费。 |
+| TTS | `Client::tts` 按 Han 双倍规则预检 10,000 个计费字符上限，完整读取并原样返回 2xx 音频字节。空 2xx 产生 `Error::EmptyAudio` 并使用既有最多两次尝试的预算。回环用例覆盖空体恢复、重试耗尽和读 body 时取消。 |
+
+真实凭据下的在线验证和工具端点专项超时复核归 M1.4。

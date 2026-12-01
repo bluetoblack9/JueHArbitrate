@@ -481,7 +481,7 @@ struct InboundFunction {
 }
 
 #[derive(Default, Deserialize)]
-struct InboundUsage {
+pub(crate) struct InboundUsage {
     prompt_tokens: Option<i64>,
     completion_tokens: Option<i64>,
     total_tokens: Option<i64>,

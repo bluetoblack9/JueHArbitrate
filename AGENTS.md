@@ -15,6 +15,13 @@
 - 需要定位未知实现时优先使用 Semble `search`，按任务选择 `code`、`docs`、`config` 或 `all`。定位后直接打开返回的文件和行号。列出字面引用或 Semble 不可用时可用 `rg`。
 - 按任务选择 `.agents/skills/` 中相关技能，使用前阅读对应的 `SKILL.md`。修复行为回归可用 `test-driven-development`，排查异常可用 `systematic-debugging`，交付前使用 `verification-before-completion` 核对结果。技能安装或更新时同步检视 `skills-lock.json`。
 
+## 命令执行规范
+
+- 优先直接调用 CLI，包括 `cargo test`、`cargo check` 和 `cargo clippy`，并保留 `--locked`。只有确实需要管道、重定向等 shell 功能时才使用 shell，避免额外套用 `/bin/zsh -lc`。
+- 查询 GitHub Actions 或 PR 检查时，默认使用 `gh run list`、`gh run view` 或 `gh pr checks`，以 `--json` 选择字段并用 `--jq` 筛选。远端使用 SSH 主机别名时，通过 `--repo bluetoblack9/JueHArbitrate` 指定仓库。仅在 `gh` 缺失或无法完成查询时，使用 `curl` 配合 `jq` 查询 GitHub API，或查看 GitHub 页面。禁止用 `python3 -c` 解析 JSON。
+- 常规测试直接读取命令输出。确需留存日志时，使用当前任务内可复用的固定路径，避免按每次运行生成唯一临时文件名。
+- 功能等价时优先复用已获批的命令。确需提升权限时只申请完成当前操作所需的最小范围。禁止通过扩大授权范围或更换执行方式绕过沙箱或审批限制。
+
 ## 验证
 
 在 `arbitrate-rs/` 根目录运行。开发时先跑受影响的测试，准备合并时按 [CI 工作流](.github/workflows/ci.yml) 核对项目门禁。
