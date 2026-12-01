@@ -66,7 +66,7 @@ fn json(status: u16, body: &str) -> Reply {
 
 **接口**：crate 根重导出 `FimRequest`、`FimChoice` 和 `FimResponse`。公开方法 `Client::fim(&self, request: &FimRequest, cancel: &mut watch::Receiver<bool>) -> Result<FimResponse, Error>`。使用 `wire::MODEL_V41_FLASH`，只扩大 `wire::InboundUsage` 可见性至 `pub(crate)`，复用它到 core `Usage` 的映射。
 
-- [ ] **写成功与重试红测。** 在 `tests/fim.rs` 引入公共回环模板。用 `503 → 200` 验证路径和 body 重试一致、请求副本不变、响应 choice 和 usage 字段齐全。关键用例如下。
+- [x] **写成功与重试红测。** 在 `tests/fim.rs` 引入公共回环模板。用 `503 → 200` 验证路径和 body 重试一致、请求副本不变、响应 choice 和 usage 字段齐全。关键用例如下。
 
 ```rust
 use arbitrate_deepseek::FimRequest;
@@ -119,9 +119,9 @@ async fn fim_retries_identical_legacy_completion_payload() {
 }
 ```
 
-- [ ] **写缺省与负例红测。** 模型 `custom-model`、正文 `" "` 和其余字段缺省时，精确请求为 `{"model":"custom-model","prompt":" "}`。`{"choices":[{"text":"fill"}],"usage":{"prompt_tokens":null}}` 产生 index 0、空结束原因和缺省 Usage。空 prompt 返回 `Error::RequestConfig`，NaN 与无穷 temperature 返回 `Error::Encode(EncodeError::NonFinite("temperature"))`，均断言零请求。以 `401 {"error":{"type":"auth","code":"bad","message":"unauthorized"}}` 断言一次请求及状态 401 的 `Error::Api`。以 `{"choices":[["fill"]]}` 两次断言末次 `Error::Decode` 包在 `Error::Exhausted { attempts: 2, .. }` 内。
-- [ ] **运行 RED。** `cargo test -p arbitrate-deepseek --locked --test fim`。预期新接口缺失或最小脚手架使成功用例失败，记录失败的断言。
-- [ ] **实现。** 在 `src/fim.rs` 定义以下出入站结构。请求公开并保持默认空模型，出站投影在局部选择默认模型。响应 choice 的 index 为有符号 `i64`。出站的 FIM 字段集中在一个结构。
+- [x] **写缺省与负例红测。** 模型 `custom-model`、正文 `" "` 和其余字段缺省时，精确请求为 `{"model":"custom-model","prompt":" "}`。`{"choices":[{"text":"fill"}],"usage":{"prompt_tokens":null}}` 产生 index 0、空结束原因和缺省 Usage。空 prompt 返回 `Error::RequestConfig`，NaN 与无穷 temperature 返回 `Error::Encode(EncodeError::NonFinite("temperature"))`，均断言零请求。以 `401 {"error":{"type":"auth","code":"bad","message":"unauthorized"}}` 断言一次请求及状态 401 的 `Error::Api`。以 `{"choices":[["fill"]]}` 两次断言末次 `Error::Decode` 包在 `Error::Exhausted { attempts: 2, .. }` 内。
+- [x] **运行 RED。** `cargo test -p arbitrate-deepseek --locked --test fim`。预期新接口缺失或最小脚手架使成功用例失败，记录失败的断言。
+- [x] **实现。** 在 `src/fim.rs` 定义以下出入站结构。请求公开并保持默认空模型，出站投影在局部选择默认模型。响应 choice 的 index 为有符号 `i64`。出站的 FIM 字段集中在一个结构。
 
 ```rust
 use arbitrate_core::types::Usage;
@@ -252,13 +252,13 @@ impl Client {
 
   在 `src/lib.rs` 加入 `mod fim;` 和 `pub use fim::{FimChoice, FimRequest, FimResponse};`。在 `src/wire.rs` 把 `struct InboundUsage` 改为 `pub(crate) struct InboundUsage`，保留字段封装。JSON 不增加 `stream` 或 `messages`。
 
-- [ ] **验证与提交。** 依次运行 `cargo fmt --all`、`cargo fmt --check --all`、`cargo clippy -p arbitrate-deepseek --all-targets --locked -- -D warnings`、`cargo test -p arbitrate-deepseek --locked --test fim --test wire --test chat`。预期通过，暂存本任务三个实现文件和一个测试文件后提交 `feat(deepseek): 支持 FIM 补全`。
+- [x] **验证与提交。** 依次运行 `cargo fmt --all`、`cargo fmt --check --all`、`cargo clippy -p arbitrate-deepseek --all-targets --locked -- -D warnings`、`cargo test -p arbitrate-deepseek --locked --test fim --test wire --test chat`。预期通过，暂存本任务三个实现文件和一个测试文件后提交 `feat(deepseek): 支持 FIM 补全`。
 
 ### 任务 2　独立 Search
 
 **接口**：crate 根重导出 `SearchRequest`、`SearchResult`、`SearchResponse`、`SEARCH_QUERY_MAX_CHARS`、`SEARCH_COUNT_MAX`。公开方法 `Client::search(&self, request: &SearchRequest, cancel: &mut watch::Receiver<bool>) -> Result<SearchResponse, Error>`。
 
-- [ ] **写请求及响应红测。** 查询 `site:fixture.invalid "锈"`、count 2，`429 → 200`，校验请求精确字节和响应。响应 fixture 含服务端误发的 `content`，客户端按契约令公开字段为空。最小可执行用例如下。
+- [x] **写请求及响应红测。** 查询 `site:fixture.invalid "锈"`、count 2，`429 → 200`，校验请求精确字节和响应。响应 fixture 含服务端误发的 `content`，客户端按契约令公开字段为空。最小可执行用例如下。
 
 ```rust
 use arbitrate_deepseek::SearchRequest;
@@ -314,7 +314,7 @@ async fn search_uses_standalone_wire_and_preserves_ranked_fields() {
 }
 ```
 
-- [ ] **写边界和取消红测。** 用 `("锈🦀".repeat(64), 50)` 验证恰好 128 个 Unicode 标量可发送；追加 `"a"` 得 129 个，空查询、count -1 与 51 均报 `Error::RequestConfig` 且零请求。分别发送 count 1、0、50，检查 0 省略 `count`、其余透传。查询 `" "` 原样发送，Rust 层按标量数校验。静态参考的注释提到空白限制，实际客户端只检查字符数，由服务端判定纯空白查询。以 `{}`、`{"results":null}`、`{"results":[]}` 三种完整 2xx 响应断言空 `Vec`，用 `{"results":[[]]}` 验证错误形态按 Decode 进入重试。完整 400 只发送一次。退避取消覆盖公共模板的即时 sleeper。注入 sleeper 先断言 500 ms 并发出通知，再保持 Pending。收到通知后先确认唯一的首个请求，再取消并核对裸 `Error::Cancelled` 和最终请求数。fixture 的 Accept、Content-Type 和 Bearer 各断言一个匹配头，URL 无额外查询参数。
+- [x] **写边界和取消红测。** 用 `("锈🦀".repeat(64), 50)` 验证恰好 128 个 Unicode 标量可发送；追加 `"a"` 得 129 个，空查询、count -1 与 51 均报 `Error::RequestConfig` 且零请求。分别发送 count 1、0、50，检查 0 省略 `count`、其余透传。查询 `" "` 原样发送，Rust 层按标量数校验。静态参考的注释提到空白限制，实际客户端只检查字符数，由服务端判定纯空白查询。以 `{}`、`{"results":null}`、`{"results":[]}` 三种完整 2xx 响应断言空 `Vec`，用 `{"results":[[]]}` 验证错误形态按 Decode 进入重试。完整 400 只发送一次。退避取消覆盖公共模板的即时 sleeper。注入 sleeper 先断言 500 ms 并发出通知，再保持 Pending。收到通知后先确认唯一的首个请求，再取消并核对裸 `Error::Cancelled` 和最终请求数。fixture 的 Accept、Content-Type 和 Bearer 各断言一个匹配头，URL 无额外查询参数。
 ```rust
 #[tokio::test]
 async fn search_cancels_before_the_second_attempt() {
@@ -356,7 +356,7 @@ async fn search_cancels_before_the_second_attempt() {
 }
 ```
 
-- [ ] **写 Search 日期红测。** 合法日期原样保留，缺省和 null 都返回 None。非法日期按错误响应处理，覆盖一次重试成功和两次解码失败耗尽。
+- [x] **写 Search 日期红测。** 合法日期原样保留，缺省和 null 都返回 None。非法日期按错误响应处理，覆盖一次重试成功和两次解码失败耗尽。
 
 ```rust
 #[tokio::test]
@@ -430,8 +430,8 @@ async fn search_invalid_dates_use_the_decode_retry_budget() {
 }
 ```
 
-- [ ] **运行 RED。** `cargo test -p arbitrate-deepseek --locked --test search`。在有最小脚手架的情况下，确认定向用例因缺少真实响应或边界检查失败。
-- [ ] **实现。** `date: Option<String>` 保留时间戳原文和偏移。解码时按 RFC 3339 的语法和公历日期边界校验，接受可选小数秒及大小写 T/Z，缺省和 null 统一成 None。秒字段允许闰秒表示 `60`，本层不依赖历史闰秒表核实该时刻实际发生闰秒。非法字符串或 JSON 非字符串由 Serde 归为 Decode，参与既有重试。可选站点字段保留空字符串与 None 的区别，排序保持服务端顺序。[RFC 3339 §5.6–5.7](https://www.rfc-editor.org/rfc/rfc3339.html#section-5.6)
+- [x] **运行 RED。** `cargo test -p arbitrate-deepseek --locked --test search`。在有最小脚手架的情况下，确认定向用例因缺少真实响应或边界检查失败。
+- [x] **实现。** `date: Option<String>` 保留时间戳原文和偏移。解码时按 RFC 3339 的语法和公历日期边界校验，接受可选小数秒及大小写 T/Z，缺省和 null 统一成 None。秒字段允许闰秒表示 `60`，本层不依赖历史闰秒表核实该时刻实际发生闰秒。非法字符串或 JSON 非字符串由 Serde 归为 Decode，参与既有重试。可选站点字段保留空字符串与 None 的区别，排序保持服务端顺序。[RFC 3339 §5.6–5.7](https://www.rfc-editor.org/rfc/rfc3339.html#section-5.6)
 
 ```rust
 use serde::{Deserialize, Serialize};
@@ -612,7 +612,7 @@ impl Client {
 
   在 `src/lib.rs` 增加 `mod search;` 和 `pub use search::{SEARCH_COUNT_MAX, SEARCH_QUERY_MAX_CHARS, SearchRequest, SearchResponse, SearchResult};`。只请求 DeepSeek Search 地址，返回 URL 作为数据交给调用方。请求没有 `ori_question`、`localization`、`need_content` 字段。
 
-- [ ] **验证与提交。** 依次运行 `cargo fmt --all`、`cargo fmt --check --all`、`cargo clippy -p arbitrate-deepseek --all-targets --locked -- -D warnings`、`cargo test -p arbitrate-deepseek --locked --test search --test http_fixture`，预期通过。暂存 `src/search.rs`、`src/lib.rs` 和 `tests/search.rs` 后提交 `feat(deepseek): 支持独立 Search API`，以上路径均相对于 `crates/arbitrate-deepseek/`。
+- [x] **验证与提交。** 依次运行 `cargo fmt --all`、`cargo fmt --check --all`、`cargo clippy -p arbitrate-deepseek --all-targets --locked -- -D warnings`、`cargo test -p arbitrate-deepseek --locked --test search --test http_fixture`，预期通过。暂存 `src/search.rs`、`src/lib.rs` 和 `tests/search.rs` 后提交 `feat(deepseek): 支持独立 Search API`，以上路径均相对于 `crates/arbitrate-deepseek/`。
 
 ### 任务 3　ASR 转写
 
@@ -628,7 +628,7 @@ impl Client {
 - 交付 `Client::asr(&self, audio: &[u8], cancel: &mut watch::Receiver<bool>) -> Result<AsrResponse, Error>`, `AsrResponse { request_id: String, text: String, duration_ms: i64 }`, `ASR_MAX_BYTES: usize = 8 << 20`、`ASR_MAX_SECONDS: u64 = 120`。
 - 以阶段规格 ASR 行和锁定的 `pkg/deepseek/asr.go` 为静态参考。一次上传完整音频，时长取成功响应的 `duration_ms`，由调用方换算秒后交给定价函数。
 
-- [ ] **写 WAV 和回环 HTTP 红测。**
+- [x] **写 WAV 和回环 HTTP 红测。**
 
 新建 `crates/arbitrate-deepseek/tests/asr.rs`:
 
@@ -847,11 +847,11 @@ async fn returns_the_server_error_once_for_a_recognizable_but_invalid_clip() {
 }
 ```
 
-- [ ] **运行 RED。**
+- [x] **运行 RED。**
 
 执行 `cargo test -p arbitrate-deepseek --locked --test asr`。预期缺少 ASR 公开符号。加入最小脚手架后重跑，确认成功发送或 WAV 边界断言失败。
 
-- [ ] **实现 ASR 与 WAV 时长预检。**
+- [x] **实现 ASR 与 WAV 时长预检。**
 
 新建 `crates/arbitrate-deepseek/src/asr.rs`:
 
@@ -970,7 +970,7 @@ pub use asr::{ASR_MAX_BYTES, ASR_MAX_SECONDS, AsrResponse};
 从 12 字节 RIFF 头之后逐块读取 8 字节 chunk 头。分别用切片检查声明长度和奇数长度的 pad，避免在 32 位平台上相加溢出。
 `data` 声明长度大于剩余字节时取剩余字节数，允许末块出现占位长度。找不到有效字节率或音频字节时交由服务端验证。只有 `fmt ` 的声明 payload 和 pad 都在缓冲区内，且声明长度至少 12 字节时才采信 byte rate。短或截断的 fmt 无法独立证明超时。回环测试覆盖 121 字节的 data 在前、后接声明为 `u32::MAX` 的截断 fmt，确认请求照常发送。该完整块检查相对静态参考的差异记入验收。比较 `data_len > 120 * byte_rate`，其中 byte rate 从 u32 提升为 u64。Ogg 仅判断 capture pattern，时长和 codec 交给服务端。
 
-- [ ] **验证 GREEN。**
+- [x] **验证 GREEN。**
 
 ```sh
 cargo fmt --all
@@ -982,7 +982,7 @@ git diff --check
 
 预期四项 ASR 用例全部通过，格式、lint 和 diff 检查通过。
 
-- [ ] **提交。**
+- [x] **提交。**
 
 ```sh
 git add -- crates/arbitrate-deepseek/src/asr.rs crates/arbitrate-deepseek/src/lib.rs crates/arbitrate-deepseek/tests/asr.rs
@@ -1003,7 +1003,7 @@ git commit -m "feat(deepseek): 支持独立 ASR 转写"
 - 交付 `Client::tts(&self, request: &TtsRequest, cancel: &mut watch::Receiver<bool>) -> Result<Vec<u8>, Error>`, `TtsRequest { text: String, voice_id: String, format: String }`, `TTS_MAX_BODY_BYTES`, `TTS_VOICE_STELLA`, `TTS_VOICE_TIDE`, `TTS_AUDIO_WAV`、`TTS_AUDIO_PCM`。同时在 crate 根重导出已有的 `TTS_MAX_BILLABLE_CHARS`。
 - 以阶段规格 TTS 行和锁定的 `pkg/deepseek/tts.go` 为静态参考。HTTP 接口一次返回完整音频，调用方按成功输入的计费字符数记账。
 
-- [ ] **写请求、输入边界和二进制重试红测。**
+- [x] **写请求、输入边界和二进制重试红测。**
 
 新建 `crates/arbitrate-deepseek/tests/tts.rs`:
 
@@ -1296,11 +1296,11 @@ async fn tts_cancels_while_the_response_body_is_open() {
 }
 ```
 
-- [ ] **运行 RED。**
+- [x] **运行 RED。**
 
 执行 `cargo test -p arbitrate-deepseek --locked --test tts`。预期缺少 TTS 公开符号。加入最小脚手架后重跑，确认原始音频和空 body 断言失败。
 
-- [ ] **实现 TTS。**
+- [x] **实现 TTS。**
 
 在 `crates/arbitrate-deepseek/src/client.rs` 保留 `decode_success` 的签名，将完整读 body 和状态分支提取给 `with_success_body`。Chat、Files、FIM、Search 和 ASR 继续使用原来的 JSON helper，TTS 使用新增的通用入口。
 
@@ -1432,7 +1432,7 @@ pub use tts::{
 
 计费字符最坏情况下编码为 6 字节的 Unicode escape。10,000 计费字符加上最长的固定字段开销 46 字节，最大 60,046 字节，低于 64 KiB。保留 64 KiB 常量作说明，以计费字符数作输入门禁。响应 helper 在可取消的尝试内完整读 body，读中断归 Transport，完整非 2xx 解析 API 错误。2xx 以原始字节返回，完整空 body 返回可重试的 `Error::EmptyAudio`，总预算仍为两次尝试。回环测试复用 `SseUntilDisconnect` 的分块和关闭信号来保持响应打开，验证 TTS 不依赖 Content-Type 判定音频。批 D 沿用既有注入超时用例，M1.4 补工具端点的专项超时复核。
 
-- [ ] **验证 GREEN。**
+- [x] **验证 GREEN。**
 
 ```sh
 cargo fmt --all
@@ -1444,7 +1444,7 @@ git diff --check
 
 预期八项 TTS 用例全部通过，格式、lint 和 diff 检查通过。
 
-- [ ] **提交。**
+- [x] **提交。**
 
 ```sh
 git add -- crates/arbitrate-deepseek/src/tts.rs crates/arbitrate-deepseek/src/client.rs crates/arbitrate-deepseek/src/error.rs crates/arbitrate-deepseek/src/retry.rs crates/arbitrate-deepseek/src/lib.rs crates/arbitrate-deepseek/tests/tts.rs
@@ -1453,7 +1453,7 @@ git commit -m "feat(deepseek): 支持独立 TTS 合成"
 
 ## 批次验收与归档
 
-- [ ] **本地验收。** 从仓库根执行以下命令。逐项核对四个 POST 路径、请求编码、重试预算、终态 API 错误，以及 ASR 和 TTS 的计费输入。记录实际平台、工具链和测试统计。
+- [x] **本地验收。** 从仓库根执行以下命令。逐项核对四个 POST 路径、请求编码、重试预算、终态 API 错误，以及 ASR 和 TTS 的计费输入。记录实际平台、工具链和测试统计。
 
 ```sh
 cargo fmt --check --all
@@ -1465,5 +1465,8 @@ git diff --check ce3d57f
 git diff --exit-code ce3d57f -- Cargo.toml Cargo.lock crates/arbitrate-deepseek/Cargo.toml assets
 ```
 
-- [ ] **原生 CI。** 推送 `feat/m1-deepseek-batch-d` 并记录实现 SHA。以同一个 SHA 的 Linux、macOS、Windows 成功 job 为准，同时核对 Linux musl 和 cargo-deny、Windows 原生 build。CI 绿后更新 `docs/m1-provider-contract.md`，记录 Search 日期校验边界、ASR `fmt ` 声明边界及 TTS 空体错误，再把本计划的验收快照放在 `docs/archive/m1-deepseek-batch-d/2026-12-01-m1-plan5-deepseek-batch-d.md`，提交并推送归档。
-- [ ] **集成。** 按 [项目 GitHub 流程](../../../AGENTS.md) 创建目标 `main` 的 PR。PR CI 和评审通过后使用 merge commit 保留发布证据引用的实现 SHA。合并后在本地 `main` 执行 `git pull --ff-only origin main`，验证历史纳入批 D，再删除已合并的本地功能分支。
+- [x] **原生 CI。** 功能分支 `feat/m1-deepseek-batch-d` 的实现提交 `699f4ee7717a331e4e1ea1d2420d1263e9a67da9` 通过 Linux、macOS、Windows 原生任务。Linux 通过 musl 和 cargo-deny，Windows 通过原生构建。[Linux](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46645811457/job/142636615058) · [macOS](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46645811457/job/142636615575) · [Windows](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46645811457/job/142636615569)
+
+本机 `aarch64-apple-darwin` 使用 Rust 1.90.0。工作区测试 404 项通过、0 项失败、2 项既有生成器用例忽略。格式检查、工作区严格 Clippy、DeepSeek 全目标严格 Clippy、锁定构建和依赖图检查通过。Cargo.toml、Cargo.lock、DeepSeek crate 清单和冻结资产与基线一致。验收边界见 [Provider 契约](../../m1-provider-contract.md#m11-批-d-验收)。
+
+- [ ] **集成。** 提交并推送验收记录和计划快照。按 [项目 GitHub 流程](../../../AGENTS.md) 创建目标 `main` 的 PR。PR CI 和评审通过后使用 merge commit 保留发布证据引用的实现 SHA。合并后在本地 `main` 执行 `git pull --ff-only origin main`，验证历史纳入批 D，再删除已合并的本地功能分支。
