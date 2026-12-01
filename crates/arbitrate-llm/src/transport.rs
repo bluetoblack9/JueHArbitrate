@@ -10,7 +10,7 @@ pub const DEFAULT_CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 const INVALID_ENDPOINT: &str = "invalid provider endpoint path";
 const OPENCODE_SESSION: &str = "x-opencode-session";
 
-/// A reusable HTTP client. Session headers are owned by each OpenAI request.
+/// A reusable single-attempt HTTP client. Requests own their session headers.
 #[derive(Clone)]
 pub struct TransportClient(Client);
 
@@ -21,7 +21,10 @@ impl TransportClient {
     ) -> Result<Self, reqwest::Error> {
         // reqwest fills missing request headers from client defaults during send.
         default_headers.remove(OPENCODE_SESSION);
-        let builder = Client::builder().default_headers(default_headers);
+        let builder = Client::builder()
+            .default_headers(default_headers)
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none());
         let builder = if use_system_proxy {
             builder
         } else {

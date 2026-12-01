@@ -7,3 +7,6 @@ pub use provider::{
     ChatRequest, Event, Message, Provider, ProviderError, ProviderFuture, ToolCall, ToolDef,
     TurnDone,
 };
+
+mod openai;
+pub use openai::OpenAiProvider;

@@ -10,7 +10,8 @@ pub type ProviderFuture<'a> =
     Pin<Box<dyn Future<Output = Result<mpsc::Receiver<Event>, ProviderError>> + Send + 'a>>;
 
 pub trait Provider: Send + Sync {
-    /// Open a stream whose sender closes after the final event or a silent EOF.
+    /// Return startup errors directly and report fatal stream errors as the final event.
+    /// Anthropic may close silently on clean EOF before its message-stop marker.
     /// Set `cancel` to true or drop its last sender to stop the request.
     /// Dropping the returned receiver stops background reads as well.
     fn chat_stream<'a>(
