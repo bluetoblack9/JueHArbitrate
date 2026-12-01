@@ -9,6 +9,7 @@ pub mod wire;
 
 pub use arbitrate_core::types::format_hit_ratio;
 
+mod asr;
 mod client;
 mod error;
 mod fim;
@@ -16,6 +17,7 @@ mod retry;
 mod search;
 mod stream;
 
+pub use asr::{ASR_MAX_BYTES, ASR_MAX_SECONDS, AsrResponse};
 pub use client::{Client, DEFAULT_BASE_URL};
 pub use error::{ApiError, Error};
 pub use files::{
