@@ -13,6 +13,7 @@ mod client;
 mod error;
 mod fim;
 mod retry;
+mod search;
 mod stream;
 
 pub use client::{Client, DEFAULT_BASE_URL};
@@ -23,5 +24,8 @@ pub use files::{
 };
 pub use fim::{FimChoice, FimRequest, FimResponse};
 pub use resolve::{FileResolver, resolve_files, without_files};
+pub use search::{
+    SEARCH_COUNT_MAX, SEARCH_QUERY_MAX_CHARS, SearchRequest, SearchResponse, SearchResult,
+};
 pub use stream::{StreamEvent, strip_reasoning_content};
 pub use vision::{ImageLoader, is_vision_model, resolve_images, without_images};
