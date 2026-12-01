@@ -212,7 +212,7 @@ mod tests {
         };
         assert!(matches!(
             encode_chat(&prepare_stream_request(&request)),
-            Err(EncodeError::UnsupportedAttachments)
+            Err(EncodeError::MissingImageUrl { .. })
         ));
     }
 }

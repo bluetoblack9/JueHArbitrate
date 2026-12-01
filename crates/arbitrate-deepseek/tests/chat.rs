@@ -4,7 +4,7 @@ mod mock_http;
 
 use std::time::Duration;
 
-use arbitrate_core::types::Message;
+use arbitrate_core::types::{FilePart, ImagePart, Message};
 use arbitrate_deepseek::wire::{ChatRequest, EncodeError, MODEL_V41_FLASH};
 use arbitrate_deepseek::{Client, Error};
 use mock_http::{MockHttp, Reply};
@@ -89,6 +89,38 @@ async fn chat_uses_injected_client_and_keeps_original_stream_flag() {
 }
 
 #[tokio::test]
+async fn chat_sends_and_decodes_content_parts() {
+    let server = MockHttp::start(vec![json_reply(
+        200,
+        r#"{"choices":[{"message":{"role":"assistant","content":[{"type":"text","text":"a"},{"type":"file","file_id":"response-file"},{"type":"text","text":"b"}]}}]}"#,
+    )]);
+    let client = client(&server, reqwest::Client::builder().no_proxy());
+    let mut request = request();
+    request.messages[0].images.push(ImagePart {
+        url: "https://example.invalid/image".into(),
+        ..Default::default()
+    });
+    request.messages[0].files.push(FilePart {
+        file_id: "request-file".into(),
+        ..Default::default()
+    });
+    let (_sender, mut cancel) = watch::channel(false);
+    let response = client.chat(&request, &mut cancel).await.unwrap();
+    assert_eq!(response.choices[0].message.content, "ab");
+    assert_eq!(
+        response.choices[0].message.files[0].file_id,
+        "response-file"
+    );
+    assert!(request.stream);
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].raw_body,
+        br#"{"model":"deepseek-flash","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"image_url","image_url":{"url":"https://example.invalid/image"}},{"type":"file","file_id":"request-file"}]}]}"#
+    );
+}
+
+#[tokio::test]
 async fn custom_base_rejects_url_credentials_without_sending_a_request() {
     let server = MockHttp::start(vec![success()]);
     for userinfo in [
@@ -133,12 +165,24 @@ async fn invalid_input_and_preexisting_cancellation_send_no_request() {
     let client = client(&server, reqwest::Client::builder().no_proxy());
     let (_sender, mut cancel) = watch::channel(false);
     let mut input = request();
-    input.messages[0].images.push(Default::default());
+    input.messages[0].images.push(ImagePart {
+        asset: "local.png".into(),
+        ..Default::default()
+    });
     assert!(matches!(
         client.chat(&input, &mut cancel).await,
-        Err(Error::Encode(EncodeError::UnsupportedAttachments))
+        Err(Error::Encode(EncodeError::MissingImageUrl { asset })) if asset == "local.png"
     ));
     input.messages[0].images.clear();
+    input.messages[0].files.push(FilePart {
+        asset: "local.pdf".into(),
+        ..Default::default()
+    });
+    assert!(matches!(
+        client.chat(&input, &mut cancel).await,
+        Err(Error::Encode(EncodeError::MissingFileId { asset })) if asset == "local.pdf"
+    ));
+    input.messages[0].files.clear();
     input.top_p = Some(f64::INFINITY);
     assert!(matches!(
         client.chat(&input, &mut cancel).await,

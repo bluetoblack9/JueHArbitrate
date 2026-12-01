@@ -1,9 +1,8 @@
 //! DeepSeek provider request infrastructure.
 
-pub mod transport;
-
 pub mod han;
-
+pub mod transport;
+pub mod vision;
 pub mod wire;
 
 pub use arbitrate_core::types::format_hit_ratio;
@@ -16,3 +15,4 @@ mod stream;
 pub use client::{Client, DEFAULT_BASE_URL};
 pub use error::{ApiError, Error};
 pub use stream::{StreamEvent, strip_reasoning_content};
+pub use vision::{ImageLoader, is_vision_model, resolve_images, without_images};
