@@ -8,5 +8,8 @@ pub use provider::{
     TurnDone,
 };
 
+mod compatible;
 mod openai;
+
+pub use compatible::CompatibleProvider;
 pub use openai::OpenAiProvider;
