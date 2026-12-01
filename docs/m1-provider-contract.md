@@ -104,3 +104,17 @@ Linux、macOS、Windows 原生 CI 均通过。Linux 的依赖审计和 musl 检�
 | 重试与取消 | 端点每次开流最多发两次，SSE 泵在首路尚未投递事件且读流失败或干净空流时最多重开一次。503 → 200 空流 → 503 → 200 正常流断言恰四次请求、请求体逐字相同。开流前取消返回 `Error::Cancelled`，开流后取消直接关闭并保留已入队事件。接收器丢弃会释放响应体。 |
 | 请求准备与下游 | 调用方在续轮前使用 `strip_reasoning_content` 处理副本。两轮工具续轮验证保留和工具调用有关的 reasoning 和调用关联 ID。批 C 继续扩展同一编码入口，批 D 复用端点层重试，M2 负责 agent 接线。 |
 | 行为偏差 | SSE 行的 1 MiB 限额计算原始行字节，LF 不计，CR 计入。JSON 解码前严格校验 UTF-8。错误哨兵消息最多 128 字节并回退到 UTF-8 边界，省略号另计。开流期间已收到永久错误状态但正文截断时保留状态。429 和 5xx 正文截断归传输错误。开流后主动取消直接关流。 |
+
+## M1.1 批 C 验收
+
+批 C 以 `74b554c` 为基线，验收实现提交为 `329e33a54f8440de0da2d4b0c5505dae0b22158d`。[执行计划快照](archive/m1-deepseek-batch-c/2026-12-01-m1-plan4-deepseek-batch-c.md)
+
+- 本机 `aarch64-apple-darwin` 使用 Rust 1.90.0，工作区测试 378 项通过、0 项失败、2 项既有生成器用例忽略。格式检查、工作区严格 Clippy、DeepSeek 全目标严格 Clippy、锁定构建、依赖图检查通过，Cargo.lock 与基线一致。
+- Linux、macOS、Windows 原生 CI 通过。Linux 的 musl 与依赖审计通过，Windows 原生构建通过。[Linux](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46602927086/job/142488422648) · [macOS](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46602927086/job/142488422242) · [Windows](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46602927086/job/142488422576)
+
+| 交付 | 契约与验收 |
+| --- | --- |
+| 双形消息与图片解析 | Chat 和 ChatStream 共用出站 codec。纯文本保留原字节，附件依次发送正文、图片 URL、文件 ID。未知入站 part 类型跳过。图片无法加载或 loader 返回空 URL 时追加正文注记。 |
+| Files API | `Client::upload_file` 使用带取消的单层重试，multipart 固定 purpose 在 file 之前，每次尝试重建并保留文件字节。成功响应映射页数和过期时间。无效成功响应归解码错误，重试无法保证服务端只处理一次。 |
+| 文件解析 | `resolve_files` 在副本上使用有效 ID，按资产与归一化 purpose 缓存上传结果。同键并发解析合并成功上传，取消等待者不会终止其他调用，发起方取消后允许重新解析。元组键避免分隔符歧义，上传返回的已过期 ID 降级为正文注记。 |
+| M2 接线 | 回环集成测试对同一份历史完成图片和文件解析后发送 Chat 与 ChatStream，验证只上传一次、两次聊天引用相同的 ID，并保留工具调用关联。真实资产库存储、提交时路由、计费和 agent 接线归 M2。 |
