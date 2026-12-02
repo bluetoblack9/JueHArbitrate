@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
-use std::fmt;
-use std::marker::PhantomData;
 
-use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::sse::WireObject;
 use crate::{ChatRequest, Message, ToolCall, ToolDef, TurnDone};
 
 pub(super) fn encode(request: &ChatRequest) -> Result<Vec<u8>, serde_json::Error> {
@@ -119,30 +117,6 @@ struct FunctionDefBody<'a> {
     name: &'a str,
     description: &'a str,
     parameters: &'a Value,
-}
-
-// Serde's derived struct deserializer also accepts sequences. The wire
-// protocol requires objects, so pass only a map to the derived deserializer.
-struct WireObject<T>(T);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireObject<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ObjectVisitor<T>(PhantomData<T>);
-
-        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
-            type Value = WireObject<T>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
-                T::deserialize(MapAccessDeserializer::new(map)).map(WireObject)
-            }
-        }
-
-        deserializer.deserialize_map(ObjectVisitor(PhantomData))
-    }
 }
 
 #[derive(Deserialize)]

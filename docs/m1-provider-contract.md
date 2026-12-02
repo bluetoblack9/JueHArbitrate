@@ -150,4 +150,18 @@ Linux、macOS、Windows 原生 CI 均通过。Linux 的依赖审计和 musl 检�
 | 流式解码 | 正文按到达顺序投递，工具分片按 index 重组，终态包含最后一个非空结束原因及适用的 Usage。收到 `[DONE]` 或干净 EOF 后完成，读取失败投递 `ErrorEvent`。集合内的对象元素为 null 时产生解码错误。SSE 的 `data:` 负载在 JSON 解码前严格校验 UTF-8。原始行恰好 1 MiB 时允许，超限或无效负载编码归 `InvalidStream`，原始行字节计入 CR，排除 LF。 |
 | 取消与背压 | 通道容量 16，普通事件最多占 15 格，预留 1 格投递终态。回环和单元用例覆盖等响应头、读流和普通事件发送阻塞期间的取消。开流后取消保留已排队事件，并以 `ErrorEvent(Cancelled)` 结束。丢弃接收器停止后台读取。 |
 
-批 E 余下的 Anthropic 和 Gemini 适配器另行验收。OpenCode 真实网关计费资格仍待 M1.4 验证。
+批 E 余下的 Anthropic 和 Gemini 适配器已于第二段完成验收。OpenCode 真实网关计费资格仍待 M1.4 验证。
+
+## M1.2 批 E 第二段验收
+
+批 E 第二段以 `6e5cefe3c6d1aedacb4803dd82265a696de724b2`（PR #6 合并提交）为基线，验收实现提交为 `92db3bcdede862e2e56d6f58fcc7b0bbfc2acab7`（包含 `31cb4cf` 共享 SSE 重构、`dbabc04` Anthropic 适配器、`8db62a2` Gemini 适配器与 `92db3bc` 评审修复）。[执行计划快照](archive/m1-llm-batch-e-anthropic-gemini/2026-12-02-m1-plan7-llm-batch-e-anthropic-gemini.md)
+
+- 本机 `aarch64-apple-darwin` 使用 Rust 1.90.0（`1159e78c4 2025-09-14`）。工作区测试 455 项通过、0 项失败、2 项既有生成器用例忽略；`arbitrate-llm` 共 56 项测试通过（单元 8 项、`anthropic` 9 项、`compatible` 2 项、`gemini` 11 项、`http_fixture` 5 项、`openai` 20 项、`provider_interface` 1 项），覆盖全部四类 Provider 回归。格式检查、工作区严格 Clippy、llm 全目标严格 Clippy、锁定构建与依赖图双向隔离检查全部通过。`Cargo.lock`、`assets` 及其他 `Cargo.toml` 与基线一致，`crates/arbitrate-llm/Cargo.toml` 仅对现有 `serde_json` 启用 `raw_value`。
+- Linux、macOS、Windows 原生 CI（[Run 46807120983](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46807120983)）均 `completed / success`。Linux 的 `cargo-deny` 依赖审计与 musl 检查、Windows 原生构建均通过。[Linux](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46807120983/job/143207829950) · [macOS](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46807120983/job/143207829398) · [Windows](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46807120983/job/143207829764)
+
+| 范围 | 验收记录 |
+| --- | --- |
+| 通用流 | 抽出共享 `sse.rs` 后 OpenAI（20 项）与 Compatible（2 项）及 `http_fixture`（5 项）全部回归通过。单元与回环用例验证 1 MiB 原始行上限（计 CR、排除 LF）、单次 HTTP、URL 脱敏、共享 `sse::decode_error` 诊断脱敏、取消、15+1 有界背压、接收器弃用断连，以及静默 EOF 收尾与取消竞争时取消优先（`decoder_cancellation_wins_during_silent_eof`）。 |
+| Anthropic | `tests/anthropic.rs` 9 项通过：验证首条 `system` 提取与后续保留、连续 `tool` 消息合并为一条包含多个 `tool_result` 块的 `user` 消息、正数 `max_tokens` 校验、启用 `serde_json/raw_value` 保留工具输入长整数/高精度小数与固定请求字节、按 `content_block_stop` 顺序发射 `ToolCallDone`、保留最后一个非空原始 `stop_reason`、缓存计数固定 0、`message_stop` 终态与提前干净 EOF 静默关闭、`type: "error"` 显式错误帧立即断连并转脱敏终态 `ErrorEvent(InvalidStream)`，以及 `[DONE]` / 破损 JSON / 反射凭据解码错误脱敏（覆盖 `Display`、`Debug` 与错误链）与截断正文转终态 `ErrorEvent`。 |
+| Gemini | `tests/gemini.rs` 11 项通过：验证裸模型 ID 校验与单层百分号编码、`key` 与 `alt=sse` 查询参数编码，以及在 HTTP 状态错误、传输/截断错误与 SSE 反射凭据解码错误中的全错误链脱敏。覆盖并发交错流的独立工具 ID（`gemini_0`、`gemini_1`）、最近一次 `usageMetadata` 整体替换与结束原因归一化（`tool_calls` / `length` / `stop`）、暂停 EOF 前不提前终止以及正文截断产生 `ErrorEvent(Transport)`。 |
+| 偏差 | Anthropic 空历史编码为 `messages: []`（替代上游 Go nil 切片的 `null`）、发请求前前置校验正数 `max_tokens`，并将 `type: "error"` 显式 SSE 错误帧转为脱敏终态 `ErrorEvent(InvalidStream)`（替代固定上游忽略该帧并静默关闭的行为，同时保留提前干净 EOF 静默关闭语义）；Gemini 回放工具调用时将 `args: null` 归一为 `{}`（区别于固定上游 Go 的 `json.Unmarshal` 行为）、空 assistant 显式发送 `{"text":""}`、正文截断归 `ErrorEvent(Transport)`（区分干净 EOF 与读流失败）；非 2xx HTTP 状态仅返回状态码且不读取错误正文，Anthropic 与 Gemini 的 SSE 解码错误均经共享 `sse::decode_error` 仅保留错误类别与行列以防止服务端回显凭据经诊断信息泄露。OpenCode 真实网关计费资格仍待 M1.4 独立记录。 |
