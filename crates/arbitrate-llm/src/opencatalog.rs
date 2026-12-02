@@ -5,6 +5,10 @@ use arbitrate_core::{budget, pricing};
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 
+mod wire;
+
+pub use wire::parse;
+
 const FRESH_SECONDS: u64 = 24 * 60 * 60;
 const USABLE_SECONDS: u64 = 7 * FRESH_SECONDS;
 
