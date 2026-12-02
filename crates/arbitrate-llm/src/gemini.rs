@@ -198,20 +198,10 @@ struct GeminiDecoder {
     next_call: usize,
 }
 
-fn decode_error(error: serde_json::Error) -> ProviderError {
-    let safe = <serde_json::Error as serde::de::Error>::custom(format_args!(
-        "invalid Gemini SSE JSON ({:?}) at line {} column {}",
-        error.classify(),
-        error.line(),
-        error.column()
-    ));
-    ProviderError::Decode(safe)
-}
-
 impl sse::Decoder for GeminiDecoder {
     fn ingest(&mut self, payload: &str) -> Result<Vec<Event>, ProviderError> {
-        let Some(WireObject(chunk)) =
-            serde_json::from_str::<Option<WireObject<Chunk>>>(payload).map_err(decode_error)?
+        let Some(WireObject(chunk)) = serde_json::from_str::<Option<WireObject<Chunk>>>(payload)
+            .map_err(|error| sse::decode_error("Gemini", error))?
         else {
             return Ok(Vec::new());
         };

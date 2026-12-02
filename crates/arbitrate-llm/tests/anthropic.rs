@@ -419,3 +419,72 @@ async fn anthropic_stream_error_is_terminal() {
     }
     assert_eq!(server.requests.lock().unwrap().len(), 3);
 }
+
+fn assert_redacted(error: &ProviderError) {
+    use std::error::Error;
+
+    let mut current: Option<&dyn Error> = Some(error);
+    while let Some(cause) = current {
+        let rendered = format!("{cause} {cause:?}");
+        assert!(!rendered.contains(KEY), "{rendered}");
+        current = cause.source();
+    }
+}
+
+#[tokio::test]
+async fn anthropic_error_event_is_terminal_and_redacted() {
+    let error_frame = format!(
+        "event: error\ndata: {}\n\n",
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": KEY}})
+    );
+    let (disconnected_tx, disconnected_rx) = sync_mpsc::channel();
+    let server = MockHttp::start(vec![
+        sse(&[TEXT, &error_frame]),
+        Reply::SseUntilDisconnect {
+            chunks: vec![TEXT.into(), error_frame, TEXT.into()],
+            body_sent: None,
+            disconnected: disconnected_tx,
+        },
+    ]);
+    let provider = provider(&server);
+    let request = request();
+    let (_cancel, watcher) = watch::channel(false);
+
+    for _ in 0..2 {
+        let mut events = open(&provider, &request, watcher.clone()).await.unwrap();
+        assert!(matches!(next(&mut events).await, Some(Event::TextDelta(text)) if text == "first"));
+        match next(&mut events).await {
+            Some(Event::ErrorEvent(error @ ProviderError::InvalidStream(_))) => {
+                assert_redacted(&error)
+            }
+            event => panic!("expected invalid stream error event, got {event:?}"),
+        }
+        assert!(next(&mut events).await.is_none());
+    }
+    tokio::task::spawn_blocking(move || disconnected_rx.recv_timeout(WAIT))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn anthropic_decode_error_redacts_reflected_credentials() {
+    let frame = format!(
+        "data: {}\n\n",
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": KEY}}})
+    );
+    let server = MockHttp::start(vec![sse(&[TEXT, &frame])]);
+    let provider = provider(&server);
+    let request = request();
+    let (_cancel, watcher) = watch::channel(false);
+
+    let mut events = open(&provider, &request, watcher).await.unwrap();
+    assert!(matches!(next(&mut events).await, Some(Event::TextDelta(text)) if text == "first"));
+    match next(&mut events).await {
+        Some(Event::ErrorEvent(error @ ProviderError::Decode(_))) => assert_redacted(&error),
+        event => panic!("expected decode error event, got {event:?}"),
+    }
+    assert!(next(&mut events).await.is_none());
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}

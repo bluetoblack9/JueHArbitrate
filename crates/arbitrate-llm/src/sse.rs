@@ -34,6 +34,16 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for WireObject<T> {
     }
 }
 
+pub(crate) fn decode_error(provider: &str, error: serde_json::Error) -> ProviderError {
+    let safe = <serde_json::Error as serde::de::Error>::custom(format_args!(
+        "invalid {provider} SSE JSON ({:?}) at line {} column {}",
+        error.classify(),
+        error.line(),
+        error.column()
+    ));
+    ProviderError::Decode(safe)
+}
+
 pub(crate) trait Decoder: Send + 'static {
     fn ingest(&mut self, payload: &str) -> Result<Vec<Event>, ProviderError>;
     fn is_finished(&self) -> bool;

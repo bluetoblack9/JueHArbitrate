@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
-use crate::sse::{Decoder, WireObject};
+use crate::sse::{self, Decoder, WireObject};
 use crate::{Event, ProviderError, ToolCall, TurnDone};
 
 #[derive(Deserialize)]
@@ -61,7 +61,7 @@ pub(super) struct AnthropicDecoder {
 impl Decoder for AnthropicDecoder {
     fn ingest(&mut self, payload: &str) -> Result<Vec<Event>, ProviderError> {
         let frame: Option<WireObject<Frame>> =
-            serde_json::from_str(payload).map_err(ProviderError::Decode)?;
+            serde_json::from_str(payload).map_err(|error| sse::decode_error("Anthropic", error))?;
         let Some(WireObject(frame)) = frame else {
             return Ok(Vec::new());
         };
@@ -130,6 +130,11 @@ impl Decoder for AnthropicDecoder {
             Some("message_stop") => {
                 self.finished = true;
                 None
+            }
+            Some("error") => {
+                return Err(ProviderError::InvalidStream(
+                    "Anthropic stream returned error event",
+                ));
             }
             _ => None,
         };
