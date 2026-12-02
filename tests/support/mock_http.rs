@@ -219,7 +219,18 @@ fn handle(
         } => {
             write_sse_headers(&mut stream)?;
             for chunk in chunks {
-                write_sse_chunk(&mut stream, &chunk)?;
+                if let Err(error) = write_sse_chunk(&mut stream, &chunk) {
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                    ) {
+                        let _ = disconnected.send(());
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
             }
             if let Some(body_sent) = body_sent {
                 let _ = body_sent.send(());
@@ -227,7 +238,12 @@ fn handle(
             let closed = match stream.read(&mut [0]) {
                 Ok(0) => true,
                 Ok(_) => false,
-                Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+                Err(error) => matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ),
             };
             if closed {
                 let _ = disconnected.send(());

@@ -35,3 +35,22 @@
 - diff 的 LCS 矩阵占用与两端行数的乘积成正比。在编辑工具接线前确定输入上限。pathop 若引入异步工作或变更写入顺序，再给替身增加完整的操作顺序断言。
 - 本地验收代码 `b9a7009` 在 Rust 1.90.0 的 macOS 工作区通过 290 项测试，1 项原有生成器测试保持忽略。格式、严格 clippy、Windows GNU 目标含测试的 check 与严格 clippy、Linux musl 目标 check 均通过。此处为本地验收阶段记录，后续原生 CI 结果见交付归档。
 - 复评追加的回归使 macOS 工作区测试增至 294 项通过、0 失败、1 项原有忽略。Windows `-install` 接线应处理 `ProcessPathUpdate` 的部分成功状态：注册表若已写入便保留，按请求发出通知，重试可补齐当前进程 PATH。Windows 原生构建和测试已作为 M0.4 签收的一部分通过。
+
+# 延后登记（M1.4 末）
+
+M1（Provider 层）已完成 M1.0–M1.4 全部交付与三平台原生 CI 验收（实现提交 `d9b5066`，详见 [M1.4 交付归档](archive/m1-stage-acceptance/README.md) 与 [M1 Provider 契约与验收](m1-provider-contract.md#m14-阶段验收与签收)）。
+
+## 本阶段已关闭事项
+
+- `opencatalog` 获取、解析、原子磁盘缓存与 `Catalogue` 运行时覆盖表发布 API 已在 M1.3 批 F 交付并验证。
+- `tts_billable_chars` 与 `TTS_MAX_BILLABLE_CHARS` 已在 M1.0 交付并在 M1.1 批 D 接入 TTS 请求预检与计费。
+- `crates/arbitrate-core/Cargo.toml` 尾换行与冗余 `serde_json` dev-dep 均已核实清理完毕。
+- 共享回环测试设施 `tests/support/mock_http.rs` 的 `SseUntilDisconnect` 写端断连竞态与 DeepSeek 工具端点专项超时回归已在 M1.4 关闭。
+
+## 移交后续阶段与手工门控
+
+- **M2（状态 + 工具 + headless agent）**：`buildProvider` / lane 与 endpoint 优先级解析；通用 `llm::Message` 视图投影与附件未透传提示文案；`Anthropic` `max_tokens` 0→16384 归一化；OpenCode lane 强制传递 `x-opencode-session`；`strip_reasoning_content` → `resolve_images` / `resolve_files` 发送前编排；FIM 接入 edit 快路径、Search 接入 websearch 工具；`opencatalog` 启动时读取 `SEEK_OPENCODE_CATALOG`、安装可用缓存与后台刷新；`Tracker` 生产记账与锁定成本持久化恢复；`state` 磁盘 schema、`fileroute` 与资产库。
+- **M3（TUI + upgrade）**：`/model refresh` 与模型选择器 UI 接入 `Catalogue::rows()`；keymap 与 Windows 交互 PATH 提示集成。
+- **M4（编排）**：`Tracker::adopt_child` 接入子代理派生；`schedule_wakeup` 与 `routines`。
+- **M5（表面 + 运维）**：ASR / TTS 接入语音前端；冻结前端契约提取与服务接口适配。
+- **手工在线门控（永不进 CI，当前均为「未运行（未验证）」）**：DeepSeek 5 项（Chat / ChatStream / Files / TTS / ASR，见 `crates/arbitrate-deepseek/tests/smoke_manual.rs`）与 OpenCode 3 项（目录连通 / 聊天用量 / 网关计费资格，见 `crates/arbitrate-llm/tests/opencode_smoke_manual.rs`，须使用 `--release` 并核对控制台账单来源）。未补齐实测证据前不得声称在线或计费行为已确认。
