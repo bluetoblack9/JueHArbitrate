@@ -134,3 +134,20 @@ Linux、macOS、Windows 原生 CI 均通过。Linux 的依赖审计和 musl 检�
 | TTS | `Client::tts` 按 Han 双倍规则预检 10,000 个计费字符上限，完整读取并原样返回 2xx 音频字节。空 2xx 产生 `Error::EmptyAudio` 并使用既有最多两次尝试的预算。回环用例覆盖空体恢复、重试耗尽和读 body 时取消。 |
 
 真实凭据下的在线验证和工具端点专项超时复核归 M1.4。
+
+## M1.2 批 E 首段验收
+
+批 E 首段以 `efa5d52` 为基线，验收实现提交为 `0b26fdd0ca181d037011c021b315b57fdb4ad034`。[执行计划快照](archive/m1-llm-batch-e-openai/2026-12-01-m1-plan6-llm-batch-e-openai.md)
+
+- 本机 `aarch64-apple-darwin` 使用 Rust 1.90.0。工作区测试 433 项通过、0 项失败、2 项既有生成器用例忽略。格式检查、工作区严格 Clippy、llm 全目标严格 Clippy、锁定构建及依赖图检查通过。调试构建和发布构建分别验证 `arbitrate/dev` 和 `arbitrate/<版本>` 请求头。Cargo.lock 仅为 `arbitrate-llm` 增加已有的 `serde` 和 `serde_json` 直接依赖关系。
+- Linux、macOS、Windows 原生 CI 通过。Linux 的 musl 和依赖审计通过，Windows 原生构建通过。[Linux](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46772387527/job/143088985897) · [macOS](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46772387527/job/143088986546) · [Windows](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46772387527/job/143088986513)
+
+| 交付 | 契约与验收 |
+| --- | --- |
+| Provider 接口 | `Provider` 可经 trait object 调用，`chat_stream` 返回带事件接收器的 future。启动失败由调用直接返回，已开流的致命错误通过终态 `ErrorEvent` 投递。通用事件包含正文增量、完整工具调用和带结束原因及计量的 `TurnDone`。 |
+| OpenAI 请求与会话 | 向配置的完整 URL 发送带 Bearer 认证的 JSON POST，保留路径与查询参数。回环用例锁定请求字节，覆盖消息和工具映射、`stream: true`、`stream_options.include_usage: true`、零 `max_tokens` 和空工具列表的省略规则。`x-opencode-session` 由当前请求显式提供，空会话省略该请求头。 |
+| 兼容端点与共享传输 | `CompatibleProvider` 返回配置的名称，并委托 OpenAI 编码、传输和解码。共享 `TransportClient` 禁用自动重试和 HTTP 重定向，此约束也适用于批 F 将复用的目录客户端。OpenAI 将非 2xx 直接映射为仅含状态码的 `HttpStatus`，收到响应头即可返回，无需等待或缓冲错误正文。 |
+| 流式解码 | 正文按到达顺序投递，工具分片按 index 重组，终态包含最后一个非空结束原因及适用的 Usage。收到 `[DONE]` 或干净 EOF 后完成，读取失败投递 `ErrorEvent`。集合内的对象元素为 null 时产生解码错误。SSE 的 `data:` 负载在 JSON 解码前严格校验 UTF-8。原始行恰好 1 MiB 时允许，超限或无效负载编码归 `InvalidStream`，原始行字节计入 CR，排除 LF。 |
+| 取消与背压 | 通道容量 16，普通事件最多占 15 格，预留 1 格投递终态。回环和单元用例覆盖等响应头、读流和普通事件发送阻塞期间的取消。开流后取消保留已排队事件，并以 `ErrorEvent(Cancelled)` 结束。丢弃接收器停止后台读取。 |
+
+批 E 余下的 Anthropic 和 Gemini 适配器另行验收。OpenCode 真实网关计费资格仍待 M1.4 验证。
