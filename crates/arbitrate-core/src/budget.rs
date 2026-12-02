@@ -77,9 +77,15 @@ pub fn set_limits(m: BTreeMap<String, i64>) {
     *g = if clean.is_empty() { None } else { Some(clean) };
 }
 
-/// 模型的显式窗口（覆盖优先，其次编译表），**无** Default 回退。
-/// 必须区分"已编目/猜测"的调用方（主要是目录合并）用此，不与 Default
-/// 比较——真 128K 窗口的模型会被误读。
+/// Returns a compiled limit without consulting runtime overrides.
+pub fn embedded_limit(model: &str) -> Option<i64> {
+    CONTEXT_LIMITS
+        .iter()
+        .find(|(id, _)| *id == model)
+        .map(|(_, limit)| *limit)
+}
+
+/// Returns the installed or compiled limit and whether the model is known.
 pub fn known(model: &str) -> (i64, bool) {
     if let Some(v) = OVERRIDES
         .read()
@@ -89,10 +95,7 @@ pub fn known(model: &str) -> (i64, bool) {
     {
         return (v, true);
     }
-    match CONTEXT_LIMITS.iter().find(|(id, _)| *id == model) {
-        Some((_, v)) => (*v, true),
-        None => (0, false),
-    }
+    embedded_limit(model).map_or((0, false), |limit| (limit, true))
 }
 
 /// 模型上下文窗口大小。未知模型回退 Default。

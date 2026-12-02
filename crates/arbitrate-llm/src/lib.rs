@@ -1,5 +1,6 @@
 //! Provider interfaces, adapters, and shared HTTP transport.
 
+pub mod opencatalog;
 pub mod provider;
 pub mod transport;
 
