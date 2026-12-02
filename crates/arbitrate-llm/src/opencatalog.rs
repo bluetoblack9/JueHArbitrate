@@ -5,8 +5,10 @@ use arbitrate_core::{budget, pricing};
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 
+mod fetch;
 mod wire;
 
+pub use fetch::{CatalogClient, DEFAULT_MODELS_URL, default_client};
 pub use wire::parse;
 
 const FRESH_SECONDS: u64 = 24 * 60 * 60;
