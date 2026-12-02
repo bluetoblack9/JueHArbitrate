@@ -117,7 +117,7 @@ pub fn enabled_from(value: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::opencatalog::{Model, Snapshot};
+    use crate::opencatalog::{Model, Snapshot, parse};
     use arbitrate_core::paths::Paths;
     use std::fs;
     use std::path::PathBuf;
@@ -179,6 +179,22 @@ mod tests {
         save_cached(&path, &second).unwrap();
         assert_eq!(load_cached(&path), Some(second));
         assert_eq!(fs::read_dir(home).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cache_preserves_normalized_rates_exactly() {
+        let root = TempRoot::new();
+        let path = cache_path(&Paths::from_root(&root.0));
+        let parsed = parse(
+            br#"{"data":[{"id":"priced-model","type":"chat","api":{"chat-completions":{}},
+                "cost":{"text":{"input":{"price":0.0012}},"multipliers":[{"factor":1.2}]}}]}"#,
+            20,
+        )
+        .unwrap();
+
+        save_cached(&path, &parsed).unwrap();
+        let cached = load_cached(&path).unwrap();
+        assert_eq!(cached, parsed);
     }
 
     #[test]

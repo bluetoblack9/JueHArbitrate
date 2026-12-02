@@ -53,6 +53,9 @@ impl CatalogClient {
         if api_key.is_empty() {
             return Err(CatalogError::MissingKey);
         }
+        if !api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(CatalogError::RequestConfig);
+        }
         let mut authorization = HeaderValue::try_from(format!("Bearer {api_key}"))
             .map_err(|_| CatalogError::RequestConfig)?;
         authorization.set_sensitive(true);
@@ -123,17 +126,32 @@ async fn error_prefix(response: &mut Response, api_key: &str) -> String {
         cut = true;
     }
 
-    let mut end = before_secret(&raw, api_key.as_bytes(), cut);
-    if cut && end == raw.len() {
-        end = trim_incomplete_utf8_tail(&raw[..end]);
-    }
+    let end = if cut {
+        trim_incomplete_utf8_tail(&raw)
+    } else {
+        raw.len()
+    };
     let text = String::from_utf8_lossy(&raw[..end]);
-    let unescaped_end = before_unescaped_secret(&text, api_key, cut);
-    let mut end = unescaped_end.min(MAX_ERROR_BYTES);
+    if has_percent_escape(&text, cut) {
+        return String::new();
+    }
+    // Lossy decoding cannot introduce characters from the printable ASCII key.
+    let mut end = before_secret(text.as_bytes(), api_key.as_bytes(), cut)
+        .min(before_unescaped_secret(&text, api_key, cut))
+        .min(MAX_ERROR_BYTES);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     text[..end].trim().to_owned()
+}
+
+fn has_percent_escape(text: &str, cut: bool) -> bool {
+    text.match_indices('%')
+        .any(|(start, _)| match &text.as_bytes()[start + 1..] {
+            [first, second, ..] => first.is_ascii_hexdigit() && second.is_ascii_hexdigit(),
+            [first] => cut && first.is_ascii_hexdigit(),
+            [] => cut,
+        })
 }
 
 fn before_secret(bytes: &[u8], secret: &[u8], cut: bool) -> usize {
@@ -220,10 +238,14 @@ fn before_unescaped_secret(text: &str, secret: &str, cut: bool) -> usize {
         push_mapped(&mut decoded, &mut origins, value, start);
     }
 
+    let truncated = cut || stop_at < text.len();
+    if has_percent_escape(&decoded, truncated) {
+        return 0;
+    }
     if let Some(pos) = decoded.find(secret) {
         return origins[pos];
     }
-    if cut {
+    if truncated {
         let max = decoded.len().min(secret.len().saturating_sub(1));
         if let Some(len) = (1..=max)
             .rev()

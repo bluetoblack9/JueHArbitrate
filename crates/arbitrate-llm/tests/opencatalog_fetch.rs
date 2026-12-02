@@ -80,9 +80,17 @@ async fn rejects_missing_or_invalid_key_before_sending() {
             Err(CatalogError::MissingKey)
         ));
     }
-    let err = client.fetch("synthetic\ninvalid").await.unwrap_err();
-    assert!(matches!(err, CatalogError::RequestConfig));
-    assert!(!format!("{err:?} {err}").contains("synthetic"));
+    for key in [
+        "synthetic\ninvalid",
+        "synthetic invalid",
+        "synthetic\tinvalid",
+        "synthetic\u{7f}invalid",
+        "synthetic\u{fffd}invalid",
+    ] {
+        let err = client.fetch(key).await.unwrap_err();
+        assert!(matches!(err, CatalogError::RequestConfig), "key {key:?}");
+        assert!(!format!("{err:?} {err}").contains("synthetic"));
+    }
     assert!(server.requests.lock().unwrap().is_empty());
 }
 
@@ -131,6 +139,11 @@ async fn retains_status_and_sanitizes_a_bounded_error_prefix() {
             status: 403,
             body: "Access denied; check proof".into(),
         },
+        Reply::Truncated {
+            status: 403,
+            prefix: [b"Access \xff denied ".as_slice(), KEY.as_bytes()].concat(),
+            missing: 0,
+        },
     ]);
     let client = fixture_client(&server);
     for (expected_status, expected_body) in [
@@ -140,6 +153,7 @@ async fn retains_status_and_sanitizes_a_bounded_error_prefix() {
         (403, "x".repeat(511)),
         (403, "x".repeat(509)),
         (403, "Access denied; check proof".to_owned()),
+        (403, "Access \u{fffd} denied".to_owned()),
     ] {
         let err = client.fetch(KEY).await.unwrap_err();
         assert!(!format!("{err:?} {err}").contains(KEY));
@@ -154,7 +168,7 @@ async fn retains_status_and_sanitizes_a_bounded_error_prefix() {
         assert_eq!(body_prefix, expected_body);
         assert!(body_prefix.len() <= 512);
     }
-    assert_eq!(server.requests.lock().unwrap().len(), 6);
+    assert_eq!(server.requests.lock().unwrap().len(), 7);
 }
 
 #[tokio::test]
@@ -163,6 +177,7 @@ async fn redacts_json_escaped_bearer_echo() {
     let body = serde_json::json!({"detail": key}).to_string();
     let unicode_escaped = format!(r#"{{"detail":"\u0066{}"}}"#, &KEY[1..]);
     let incomplete_escape = r#"{"detail":"safe \u006"#.to_owned();
+    let non_json_escape_secret = format!(r#"{{"detail":"{}\x6bey"}}"#, &KEY[..KEY.len() - 3]);
     let server = MockHttp::start(vec![
         Reply::Json { status: 403, body },
         Reply::Json {
@@ -173,12 +188,17 @@ async fn redacts_json_escaped_bearer_echo() {
             status: 403,
             body: incomplete_escape,
         },
+        Reply::Json {
+            status: 403,
+            body: non_json_escape_secret,
+        },
     ]);
     let client = fixture_client(&server);
     for (sent_key, expected) in [
         (key, r#"{"detail":""#),
         (KEY, r#"{"detail":""#),
         (KEY, r#"{"detail":"safe"#),
+        (KEY, r#"{"detail":""#),
     ] {
         let err = client.fetch(sent_key).await.unwrap_err();
         let CatalogError::HttpStatus {
@@ -194,9 +214,47 @@ async fn redacts_json_escaped_bearer_echo() {
 }
 
 #[tokio::test]
+async fn suppresses_percent_encoded_bearer_echoes() {
+    let key = "fixture/key+name";
+    for (body, expected_prefix) in [
+        ("denied: fixture%2Fkey%2bname".into(), ""),
+        (r#"{"detail":"fixture\u00252Fkey\u00252Bname"}"#.into(), ""),
+        (format!("{}fixture%2Fkey%2Bname", "x".repeat(503)), ""),
+        (
+            format!(r#"{}fixture\u00252Fkey%2Bname"#, "x".repeat(498)),
+            "",
+        ),
+        ("quota 20% complete".into(), "quota 20% complete"),
+    ] {
+        let server = MockHttp::start(vec![Reply::Json { status: 403, body }]);
+        let err = fixture_client(&server).fetch(key).await.unwrap_err();
+        let CatalogError::HttpStatus {
+            status,
+            body_prefix,
+        } = err
+        else {
+            panic!("expected HTTP status error");
+        };
+        assert_eq!(status, 403);
+        assert_eq!(body_prefix, expected_prefix);
+    }
+}
+
+#[tokio::test]
 async fn reports_timeouts_mid_body_disconnects_and_bad_json() {
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let delayed = MockHttp::start(vec![Reply::PausedHeaders {
+        release: release.clone(),
+    }]);
+    let timed = client(&delayed, Duration::from_secs(1)).fetch(KEY).await;
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    assert!(matches!(timed, Err(CatalogError::Transport(err)) if err.is_timeout()));
+    assert_eq!(delayed.requests.lock().unwrap().len(), 1);
+
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let delayed = MockHttp::start(vec![Reply::PausedSse {
+        first: VALID.into(),
         release: release.clone(),
     }]);
     let timed = client(&delayed, Duration::from_secs(1)).fetch(KEY).await;
