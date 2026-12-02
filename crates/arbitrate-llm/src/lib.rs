@@ -10,9 +10,11 @@ pub use provider::{
 
 mod anthropic;
 mod compatible;
+mod gemini;
 mod openai;
 mod sse;
 
 pub use anthropic::{AnthropicProvider, DEFAULT_ANTHROPIC_BASE_URL};
 pub use compatible::CompatibleProvider;
+pub use gemini::{DEFAULT_GEMINI_BASE_URL, GeminiProvider};
 pub use openai::OpenAiProvider;
