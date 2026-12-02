@@ -402,8 +402,8 @@ const STANDARD_RATES: &[(&str, ModelPricing)] = &[
     ),
 ];
 
-/// 内置表查找（21 行线性 find，可忽略；D3-4）。
-fn standard_rate(model: &str) -> Option<ModelPricing> {
+/// Returns a compiled rate without consulting runtime overrides.
+pub fn embedded_rate(model: &str) -> Option<ModelPricing> {
     STANDARD_RATES
         .iter()
         .find(|(id, _)| *id == model)
@@ -447,7 +447,7 @@ pub fn lookup_rate(model: &str) -> (ModelPricing, bool) {
     {
         return (p, true);
     }
-    match standard_rate(model) {
+    match embedded_rate(model) {
         Some(p) => (p, true),
         None => (ModelPricing::default(), false),
     }
@@ -463,7 +463,7 @@ const OFF_PEAK_DISCOUNT: f64 = 0.5;
 pub fn pricing_for(model: &str, tier: Tier) -> ModelPricing {
     let (mut p, ok) = lookup_rate(model);
     if !ok {
-        p = standard_rate(MODEL_V41_FLASH).expect("flash card embedded");
+        p = embedded_rate(MODEL_V41_FLASH).expect("flash card embedded");
     }
     if tier == Tier::OffPeak && !p.no_off_peak_discount {
         p.input_miss_per_mtok *= OFF_PEAK_DISCOUNT;
