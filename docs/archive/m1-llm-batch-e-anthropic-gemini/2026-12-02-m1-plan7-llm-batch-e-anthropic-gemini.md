@@ -2227,9 +2227,9 @@ git push -u origin "$FEATURE_BRANCH"
 ## 验收记录
 
 - **执行基线**：`6e5cefe3c6d1aedacb4803dd82265a696de724b2`
-- **实现提交 SHA**：`8db62a2d60f87fcad0b62889c8415f17e8f00f72`（包含 `31cb4cf`、`dbabc04`、`8db62a2`）
-- **本地验证**：macOS `aarch64-apple-darwin`，Rust `1.90.0 (1159e78c4 2025-09-14)`；`cargo fmt --check --all`、`cargo clippy --workspace --locked -- -D warnings`、`cargo clippy -p arbitrate-llm --all-targets --locked -- -D warnings`、`cargo build --workspace --locked` 通过；`cargo test --workspace --locked` 453 通过、0 失败、2 项既有显式生成器用例忽略（`arbitrate-llm` 54 通过）；`Cargo.lock`、`assets` 及其他 `Cargo.toml` 无差异，`crates/arbitrate-llm/Cargo.toml` 仅对 `serde_json` 启用 `raw_value`。
-- **三平台原生 CI**（[Run 46800805537](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46800805537)，`headSha = 8db62a2d60f87fcad0b62889c8415f17e8f00f72`）：
-  - `test (ubuntu-latest)`：`completed / success`（含 `cargo-deny` 依赖审计与 `musl` 检查）— [job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46800805537/job/143186449295)
-  - `test (macos-latest)`：`completed / success` — [job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46800805537/job/143186449837)
-  - `test (windows-latest)`：`completed / success`（含 `Windows build`）— [job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46800805537/job/143186449770)
+- **实现提交 SHA**：`92db3bcdede862e2e56d6f58fcc7b0bbfc2acab7`（包含 `31cb4cf`、`dbabc04`、`8db62a2` 及 PR 复评修复 `92db3bc`：处理 Anthropic `type: "error"` 显式错误帧并共享 `sse::decode_error` 脱敏诊断）
+- **本地验证**：macOS `aarch64-apple-darwin`，Rust `1.90.0 (1159e78c4 2025-09-14)`；`cargo fmt --check --all`、`cargo clippy --workspace --locked -- -D warnings`、`cargo clippy -p arbitrate-llm --all-targets --locked -- -D warnings`、`cargo build --workspace --locked` 通过；`cargo test --workspace --locked` 455 通过、0 失败、2 项既有显式生成器用例忽略（`arbitrate-llm` 56 通过，其中 `anthropic` 9 项）；`Cargo.lock`、`assets` 及其他 `Cargo.toml` 无差异，`crates/arbitrate-llm/Cargo.toml` 仅对 `serde_json` 启用 `raw_value`。
+- **三平台原生 CI**（[Run 46807120983](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46807120983)，`headSha = 92db3bcdede862e2e56d6f58fcc7b0bbfc2acab7`）：
+  - `test (ubuntu-latest)`：`completed / success`（含 `cargo-deny` 依赖审计与 `musl` 检查）— [job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46807120983/job/143207829950)
+  - `test (macos-latest)`：`completed / success` — [job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46807120983/job/143207829398)
+  - `test (windows-latest)`：`completed / success`（含 `Windows build`）— [job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46807120983/job/143207829764)
