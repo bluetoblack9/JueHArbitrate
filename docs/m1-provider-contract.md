@@ -165,3 +165,27 @@ Linux、macOS、Windows 原生 CI 均通过。Linux 的依赖审计和 musl 检�
 | Anthropic | `tests/anthropic.rs` 9 项通过：验证首条 `system` 提取与后续保留、连续 `tool` 消息合并为一条包含多个 `tool_result` 块的 `user` 消息、正数 `max_tokens` 校验、启用 `serde_json/raw_value` 保留工具输入长整数/高精度小数与固定请求字节、按 `content_block_stop` 顺序发射 `ToolCallDone`、保留最后一个非空原始 `stop_reason`、缓存计数固定 0、`message_stop` 终态与提前干净 EOF 静默关闭、`type: "error"` 显式错误帧立即断连并转脱敏终态 `ErrorEvent(InvalidStream)`，以及 `[DONE]` / 破损 JSON / 反射凭据解码错误脱敏（覆盖 `Display`、`Debug` 与错误链）与截断正文转终态 `ErrorEvent`。 |
 | Gemini | `tests/gemini.rs` 11 项通过：验证裸模型 ID 校验与单层百分号编码、`key` 与 `alt=sse` 查询参数编码，以及在 HTTP 状态错误、传输/截断错误与 SSE 反射凭据解码错误中的全错误链脱敏。覆盖并发交错流的独立工具 ID（`gemini_0`、`gemini_1`）、最近一次 `usageMetadata` 整体替换与结束原因归一化（`tool_calls` / `length` / `stop`）、暂停 EOF 前不提前终止以及正文截断产生 `ErrorEvent(Transport)`。 |
 | 偏差 | Anthropic 空历史编码为 `messages: []`（替代上游 Go nil 切片的 `null`）、发请求前前置校验正数 `max_tokens`，并将 `type: "error"` 显式 SSE 错误帧转为脱敏终态 `ErrorEvent(InvalidStream)`（替代固定上游忽略该帧并静默关闭的行为，同时保留提前干净 EOF 静默关闭语义）；Gemini 回放工具调用时将 `args: null` 归一为 `{}`（区别于固定上游 Go 的 `json.Unmarshal` 行为）、空 assistant 显式发送 `{"text":""}`、正文截断归 `ErrorEvent(Transport)`（区分干净 EOF 与读流失败）；非 2xx HTTP 状态仅返回状态码且不读取错误正文，Anthropic 与 Gemini 的 SSE 解码错误均经共享 `sse::decode_error` 仅保留错误类别与行列以防止服务端回显凭据经诊断信息泄露。OpenCode 真实网关计费资格仍待 M1.4 独立记录。 |
+
+## M1.3 批 F OpenCode 目录验收
+
+批 F 以 `00fd800be0cab496485039caa4b1ae09b5cb0f0f`（PR #7 合并提交）为基线，验收实现提交为 `29eee5c054a982cf14d8d2be91cd7bf687fa382c`（包含 `47aa7a8` 快照与内置基线、`513ccd8` wire 解析与标签、`49f6bf6` 鉴权 GET 与脱敏、`f8038bf` 原子磁盘缓存与开关、`29eee5c` 单进程 `Catalogue` 发布者），功能分支为 `feat/m1-opencatalog-batch-f`。[执行计划快照](archive/m1-opencatalog-batch-f/2026-12-02-m1-plan8-opencatalog-batch-f.md)
+
+- 本机 `aarch64-apple-darwin` 使用 Rust 1.90.0（`1159e78c4 2025-09-14`）。全工作区测试 476 项通过、0 项失败、2 项既有显式生成器用例忽略；`arbitrate-llm` 共 77 项通过（含批 F 新增 21 项：`fetch` 单元 1 项、`cache` 单元 6 项、`opencatalog_baseline` 2 项、`opencatalog_parse` 4 项、`opencatalog_fetch` 7 项、`opencatalog_lifecycle` 1 项），`arbitrate-core` 全量回归、依赖图检查、四 Provider 回归与锁定成本回归全部通过。格式检查、全工作区严格 Clippy、llm 全目标严格 Clippy 和锁定构建均通过。`Cargo.lock`、`assets` 及所有 `Cargo.toml` 与基线零差异，`crates/arbitrate-core` 改动仅限于 `pricing::embedded_rate` 和 `budget::embedded_limit` 两处编译表只读访问。
+- Linux、macOS、Windows 原生 CI（[Run 46837005235](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46837005235)）均 `completed / success`。Linux 的 `cargo-deny` 依赖审计与 musl 检查、Windows 原生构建及并发缓存替换测试均通过。[Linux](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46837005235/job/143307832651) · [macOS](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46837005235/job/143307832574) · [Windows](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46837005235/job/143307832254)
+
+| 检查项 | 验收证据 |
+| --- | --- |
+| HTTP 请求与错误 | `opencatalog_fetch` 7 项与 `fetch` 单元 1 项通过：默认使用 `DEFAULT_MODELS_URL` 与 5 秒超时；验证单次 keyed `GET /models`、产品 `User-Agent`、`Accept: application/json` 与 `Authorization: Bearer <key>`；前置拒绝空白/非 ASCII/控制字符 key 及非 http(s) 或含凭据/查询/片段的 base URL；成功响应体严格执行 1 MiB 字节预算（即便前段已是合法 JSON，超限 1 字节也归 `BodyTooLarge`）；非 2xx 错误前缀限制 512 字节并按完整 UTF-8 边界截断，支持原始、URL 编码及完整 JSON/Unicode 转义形式（含 `\uXXXX`、代理对及不完整转义保守截断）的凭据脱敏，未截断正文保留正常尾部不误删；传输错误剥离 URL、解码错误仅保留类别与行列。 |
+| 归并与时间 | `opencatalog_baseline` 2 项与 `opencatalog_parse` 4 项通过：解析前先校验整个响应体 UTF-8（拦截 `IgnoredAny` 等未知字段中的非法字节）；按 `type == "chat"` 与 `api.chat-completions` 过滤，价格按 `1e-4` 缩放且拒绝非有限/溢出费率，重复 ID 采用去重稳定序与合并后置顶规则，按标量边界截断显示名称并拼装上下文窗口标签；`Snapshot::fresh`（严格 `< 24h`）与 `Snapshot::usable`（非空且严格 `< 7d`）均拒绝未来时间戳；`embedded()` 直接读取 `pricing::embedded_rate` 与 `budget::embedded_limit` 静态编译表，不受运行时覆盖影响。 |
+| 缓存 | `opencatalog::cache::tests` 6 项通过：Rust 私有 JSON 缓存采用 Unix 秒 `fetched_at`；`save_cached` 在创建目录与临时文件前以与 `load_cached` 共享的 `is_valid_snapshot` 校验非空且费率全有限，失败时不触碰旧文件；经同目录独占随机临时文件原子替换并在 Windows 上对短暂句柄占用（`PermissionDenied` / `os error 32`）执行有界重试；覆盖缺失/损坏/空文件/写失败清理、并发替换一致性与 `SEEK_OPENCODE_CATALOG` 禁用开关（仅识别归一化 `0` / `false` / `off` / `no`）。 |
+| 生效与回落 | `opencatalog_lifecycle` 1 项通过：单进程全局 `Catalogue` 发布者共享所有句柄与克隆；保护 `deepseek-flash`、`deepseek-v4-pro`、`glm-5.3` 三个一等模型不受目录覆盖；空快照拒绝安装并保留当前状态；非空有效快照过滤后清空旧覆盖表并过滤非法/非有限费率与非正上下文；已记录的历史成本锁定不变，后续记账读取新费率；并发 `refresh` 串行化发布与写盘且在写盘前释放读锁；抓取失败保留内存快照、覆盖表与磁盘缓存，磁盘写失败不影响已发布内存状态。 |
+| 阶段边界 | M2/M3 接线仍按阶段规格推进，不在本批引入 CLI/TUI/Agent 接线。真实 OpenCode 网关计费资格与工具端点在线实测按 M1.4 手动门控记录。 |
+
+与固定上游参照的行为差异登记：
+
+- **保护集补全**：安装目录覆盖表时统一保护 `deepseek-flash`、`deepseek-v4-pro`、`glm-5.3` 三个一等模型，禁止远端目录覆盖其内置费率与上下文限额。
+- **严格成功体上限与整体验证**：成功响应严格执行 1 MiB 字节上限（不因前缀已是合法 JSON 而放行尾部超限字节）；解析前先对完整响应体做 UTF-8 校验，确保未知字段或被 `IgnoredAny` 跳过字段中的无效 UTF-8 也返回 `CatalogError::Decode`。
+- **脱敏诊断与截断边界**：传输错误调用 `without_url()`，解码错误仅保留 `Category` 与行列，非 2xx 错误前缀限制 512 字节且回退到完整 UTF-8 标量边界，按解码后字符串值检测原始/URL 编码/JSON 与 `\uXXXX`（含代理对）转义凭据并对不完整转义保守截断，同时避免误伤未截断的正常短错误文本。
+- **自有 Unix 秒缓存与读写校验对齐**：缓存使用 Rust 私有 Unix 秒 `fetched_at` 格式，不兼容旧 Go 缓存文件；读写两端共用 `is_valid_snapshot`（非空且费率全有限），写入失败不会覆盖既有缓存；Windows 替换路径对短暂共享冲突提供有界重试。
+- **时间边界与静态编译表**：`fresh` / `usable` 经 `checked_sub` 明确拒绝未来时间戳；`embedded()` 通过 `pricing::embedded_rate` 与 `budget::embedded_limit` 读取真正的静态编译表，与运行时覆盖解耦。
+- **单进程发布者**：`Catalogue` 以进程级 `LazyLock<Arc<CatalogueInner>>` 保证任意构造实例共享单一发布者与发布顺序，并持有 `publish` 锁序列化写盘同时提前释放 `snapshot` 写锁以免阻塞并发读。
