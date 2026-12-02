@@ -2068,19 +2068,20 @@ git push -u origin "$FEATURE_BRANCH"
 
 - **基线提交（`BASE`）**：`00fd800be0cab496485039caa4b1ae09b5cb0f0f`（PR #7 合并提交）
 - **功能分支**：`feat/m1-opencatalog-batch-f`
-- **实现提交（`IMPLEMENTATION_SHA`）**：`29eee5c054a982cf14d8d2be91cd7bf687fa382c`
+- **实现提交（`IMPLEMENTATION_SHA`）**：`5552f374dff178adef152173b42a107005784339`（初版实现提交 `29eee5c054a982cf14d8d2be91cd7bf687fa382c` + PR #8 评审修复 `5552f37`）
   - `47aa7a8` `feat(llm): 定义 OpenCode 目录快照和内置基线`
   - `513ccd8` `feat(llm): 解析 OpenCode Go 模型目录`
   - `49f6bf6` `feat(llm): 鉴权获取 OpenCode Go 模型目录`
   - `f8038bf` `feat(llm): 添加 OpenCode 目录磁盘缓存和开关`
   - `29eee5c` `feat(llm): 安装并刷新运行时模型目录`
+  - `5552f37` `fix(llm): 补强目录错误脱敏与缓存浮点往返精度`
 - **本机验证（`aarch64-apple-darwin` / Rust `1.90.0 (1159e78c4 2025-09-14)`）**：
-  - `git diff --exit-code 00fd800be0cab496485039caa4b1ae09b5cb0f0f 29eee5c054a982cf14d8d2be91cd7bf687fa382c -- Cargo.lock assets ':(glob)**/Cargo.toml'` 通过（零差异）
-  - `git diff --stat 00fd800be0cab496485039caa4b1ae09b5cb0f0f 29eee5c054a982cf14d8d2be91cd7bf687fa382c -- crates/arbitrate-core` 仅涉及 `budget.rs` 与 `pricing.rs` 编译表只读访问（+14/-11）
+  - `git diff --exit-code 00fd800be0cab496485039caa4b1ae09b5cb0f0f 5552f374dff178adef152173b42a107005784339 -- Cargo.lock assets` 通过（零差异）；`crates/arbitrate-llm/Cargo.toml` 仅为已有直接依赖 `serde_json` 增开 `float_roundtrip` 特性（不引入新 crate，不改动 `Cargo.lock`）
+  - `git diff --stat 00fd800be0cab496485039caa4b1ae09b5cb0f0f 5552f374dff178adef152173b42a107005784339 -- crates/arbitrate-core` 仅涉及 `budget.rs` 与 `pricing.rs` 编译表只读访问（+14/-11）
   - `cargo fmt --check --all`、`cargo clippy --workspace --locked -- -D warnings`、`cargo clippy -p arbitrate-llm --all-targets --locked -- -D warnings`、`cargo build --workspace --locked` 全部通过
-  - `cargo test --workspace --locked`：68 个测试套件共 476 passed、0 failed、2 ignored（既有显式 fixture/Han 生成器测试）；其中 `arbitrate-llm` 共 77 passed（含批 F 新增 21 项）
-- **三平台原生 CI（[Run 46837005235](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46837005235)，`headSha = 29eee5c054a982cf14d8d2be91cd7bf687fa382c`）**：
-  - `test (ubuntu-latest)`：`completed / success`（含 `cargo-deny` 依赖审计与 `musl` 检查）— [Linux job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46837005235/job/143307832651)
-  - `test (macos-latest)`：`completed / success` — [macOS job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46837005235/job/143307832574)
-  - `test (windows-latest)`：`completed / success`（含 `Windows build` 与并发缓存替换测试）— [Windows job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46837005235/job/143307832254)
+  - `cargo test --workspace --locked`：68 个测试套件共 478 passed、0 failed、2 ignored（既有显式 fixture/Han 生成器测试）；其中 `arbitrate-llm` 共 79 passed（含批 F 新增 23 项）
+- **三平台原生 CI（[Run 46842485626](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46842485626)，`headSha = 5552f374dff178adef152173b42a107005784339`；同提交 PR CI [Run 46842495552](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46842495552) 三平台一次通过）**：
+  - `test (ubuntu-latest)`：`completed / success`（含 `cargo-deny` 依赖审计与 `musl` 检查；首轮因既有 `anthropic_error_event_is_terminal_and_redacted` 断连时序偶发失败，单跑复验通过）— [Linux 复跑](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46842485626/job/143329102959) · [Linux 首轮日志](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46842485626/job/143326334034)
+  - `test (macos-latest)`：`completed / success` — [macOS job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46842485626/job/143329105225)
+  - `test (windows-latest)`：`completed / success`（含 `Windows build` 与并发缓存替换测试）— [Windows job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46842485626/job/143329106877)
 - **契约与归档**：已回写 [M1 Provider 契约与验收](../../m1-provider-contract.md) 并生成逐字节一致的归档副本 `docs/archive/m1-opencatalog-batch-f/2026-12-02-m1-plan8-opencatalog-batch-f.md`。
