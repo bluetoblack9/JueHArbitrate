@@ -189,3 +189,91 @@ Linux、macOS、Windows 原生 CI 均通过。Linux 的依赖审计和 musl 检�
 - **自有 Unix 秒缓存与精确往返**：缓存使用 Rust 私有 Unix 秒 `fetched_at` 格式，不兼容旧 Go 缓存文件；启用 `serde_json/float_roundtrip` 与上游 Go `encoding/json` 的精确 `f64` 往返语义保持一致；读写两端共用 `is_valid_snapshot`（非空且费率全有限），写入失败不会覆盖既有缓存；同目录独占临时文件按 `{name}.{pid}.{counter}.tmp` 命名，Windows 替换路径对短暂共享冲突提供有界重试。
 - **时间边界与静态编译表**：`fresh` / `usable` 经 `checked_sub` 明确拒绝未来时间戳；`embedded()` 通过 `pricing::embedded_rate` 与 `budget::embedded_limit` 读取真正的静态编译表，与运行时覆盖解耦。
 - **单进程发布者**：`Catalogue` 以进程级 `LazyLock<Arc<CatalogueInner>>` 保证任意构造实例共享单一发布者与发布顺序，并持有 `publish` 锁序列化写盘同时提前释放 `snapshot` 写锁以免阻塞并发读。
+
+## M1.4 阶段验收与签收
+
+M1.4 以 `bef97c72aec2da6f07547eebeed37a4ee5899f11`（PR #8 合并提交）为基线，功能分支为 `feat/m1-stage-acceptance`，冻结实现提交为 `d9b5066560a5da520653d103affd765f7315ca6a`（包含 `beab795` 修复回环 SSE 写端断连竞争、`9c89664` DeepSeek 工具端点专项超时、`defcd10` 跨 Provider 请求序列化确定性与 `d9b5066` 手动双门控在线冒烟测试入口）。[M1.4 交付归档](archive/m1-stage-acceptance/README.md) · [执行计划快照](archive/m1-stage-acceptance/2026-12-02-m1-plan9-stage-acceptance.md)
+
+- **本机验证（`aarch64-apple-darwin` / Rust `1.90.0 (1159e78c4 2025-09-14)`）**：
+  - `git diff --exit-code bef97c72aec2da6f07547eebeed37a4ee5899f11 d9b5066560a5da520653d103affd765f7315ca6a -- Cargo.lock assets ':(glob)**/Cargo.toml' crates/arbitrate-core` 通过（零差异）。
+  - `cargo fmt --check --all`、`cargo clippy --workspace --locked -- -D warnings`、`cargo clippy -p arbitrate-deepseek --all-targets --locked -- -D warnings`、`cargo clippy -p arbitrate-llm --all-targets --locked -- -D warnings`、`cargo build --workspace --locked` 全部通过。
+  - `cargo test --workspace --locked`：73 个测试套件共 **488 passed / 0 failed / 5 ignored**（既有 2 个显式 fixture/Han 生成器 + M1.4 新增 3 个手动双门控在线冒烟）。
+  - `cargo test -p arbitrate-llm --release --locked --test http_fixture --test opencatalog_fetch`：13 passed / 0 failed，验证 `--release` 产品 UA `arbitrate/0.1.0`。
+- **三平台原生 CI（[Run 46890265298](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46890265298)，`headSha = d9b5066560a5da520653d103affd765f7315ca6a`）**：
+  - `test (ubuntu-latest)`：`completed / success`（含 `cargo-deny` 依赖审计与 `musl` 检查）— [Linux job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46890265298/job/143492145787)
+  - `test (macos-latest)`：`completed / success` — [macOS job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46890265298/job/143492145923)
+  - `test (windows-latest)`：`completed / success`（含 `Windows build`）— [Windows job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46890265298/job/143492145408)
+
+### M1.0–M1.4 全批次验收汇总
+
+| 批次 | 范围 | 验收实现 SHA | PR / 合并提交 | 三平台原生 CI |
+| --- | --- | --- | --- | --- |
+| M1.0 | 共享领域类型、传输/mock 底座、`cargo-deny` 与 Han 表 | `eb2f243a7cf3e244e91712abfc0ffe69b944910e`（复评定稿；初版 `c735b50`） | `dd4bfd4`（基线） | [Run 45556651228](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/45556651228) · [复评 Run 45564046570](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/45564046570) |
+| M1.1 批 A | DeepSeek 基础 `wire` / `client` / `retry` | `0febd64c6bb88725ab76d1f9e8ecaa3b59cc2bec`（复评定稿；初版 `3471226`） | PR #1（`45a9b94`） | [Run 45603344276](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/45603344276) · [复评 Run 45615265786](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/45615265786) |
+| M1.1 批 B | DeepSeek `chat_stream` SSE、双层重试泵与 `strip_reasoning_content` | `4299425ed24c1ad9675481370bba0193903c3644` | PR #2（`637fa11`） | [Run 45757410090](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/45757410090) |
+| M1.1 批 C | DeepSeek 多模态双形 codec、Files API 与 `FileResolver` | `329e33a54f8440de0da2d4b0c5505dae0b22158d` | PR #4（`ce3d57f`） | [Run 46602927086](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46602927086) |
+| M1.1 批 D | DeepSeek 工具 API 族（FIM / Search / ASR / TTS） | `699f4ee7717a331e4e1ea1d2420d1263e9a67da9` | PR #5（`efa5d52`） | [Run 46645811457](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46645811457) |
+| M1.2 批 E（首段） | `Provider` 接口、共享传输、OpenAI 与 Compatible 适配器 | `0b26fdd0ca181d037011c021b315b57fdb4ad034` | PR #6（`6e5cefe`） | [Run 46772387527](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46772387527) |
+| M1.2 批 E（二段） | 共享 SSE 解码、Anthropic 与 Gemini 适配器 | `92db3bcdede862e2e56d6f58fcc7b0bbfc2acab7` | PR #7（`00fd800`） | [Run 46807120983](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46807120983) |
+| M1.3 批 F | OpenCode Go 模型目录、缓存与单进程 `Catalogue` 发布者 | `5552f374dff178adef152173b42a107005784339`（复评定稿；初版 `29eee5c`） | PR #8（`bef97c7`） | [Run 46842485626](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46842485626) · [PR Run 46842495552](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46842495552) |
+| M1.4 签收 | 回环断连竞态修复、工具超时、序列化确定性、手动冒烟入口与阶段归档 | `d9b5066560a5da520653d103affd765f7315ca6a` | PR 待创建 | [Run 46890265298](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46890265298) |
+
+### M1.4 阶段验收清单映射（16 项）
+
+对照父级规格 `plans/m1-providers.md` §2「M1.4 阶段验收」共 16 项判据逐条核验通过：
+
+| # | 验收判据摘要 | Rust 证据位置与命令 |
+| --- | --- | --- |
+| 1 | M1.0 共享领域样例与两端 wire 映射、M0 `Usage` 复用 | `crates/arbitrate-core/tests/{provider_messages,types}.rs`、`crates/arbitrate-deepseek/tests/{wire,vision}.rs`、`crates/arbitrate-llm/tests/{openai,anthropic,gemini}.rs` |
+| 2 | 协议 mock 复用、头/二进制/multipart/2xx 断流、可推进可取消退避与写端断连通知 | `tests/mock_http_selftest.rs`（7 项，含写端断连竞态修复）、`crates/arbitrate-{deepseek,llm}/tests/http_fixture.rs` |
+| 3 | DeepSeek 全端点（Chat/ChatStream/FIM/UploadFile/Search/ASR/TTS）、SSE 边界、错误/超时/重试 | `crates/arbitrate-deepseek/tests/{chat,stream,fim,files,search,asr,tts,tool_timeouts}.rs` |
+| 4 | 重试语义、双层独立预算（503→200 空流→503→200 恰 4 次 HTTP）、JSON 字节一致与 multipart 载荷一致 | `crates/arbitrate-deepseek/tests/{chat,stream,files,asr,tool_timeouts}.rs` |
+| 5 | 三类消息 reasoning 条件保留/清除、`predicted_next` 清除与副本语义 | `crates/arbitrate-deepseek/tests/{stream,wire_determinism}.rs` |
+| 6 | mock server 完整工具续轮、reasoning 回传、附件 content 数组与 cache 元数据字段名 | `crates/arbitrate-deepseek/tests/{stream,chat,resolve,wire_determinism}.rs` |
+| 7 | vision/files 双形 codec、Asset-only 报错、降级注记、`FileResolver` 过期/缓存/purpose 隔离/并发与 `Without*` | `crates/arbitrate-deepseek/tests/{vision,wire,resolve}.rs` |
+| 8 | Files multipart `purpose` 先于 `file` 原始 part 流、五项前置校验与 2xx 计费边界 | `crates/arbitrate-deepseek/tests/files.rs` |
+| 9 | ASR WAV chunk 遍历/magic/Ogg 免预检；TTS 完整 Unicode 17.0.0 `Script=Han` 表、10,000 边界、voice/format 闭集与原始字节响应 | `crates/arbitrate-deepseek/tests/{asr,tts}.rs`、`crates/arbitrate-deepseek/src/han.rs`（单元）、`tests/fixture_manifest.rs` |
+| 10 | LLM 四 Provider 字段映射、SSE 事件机、终态关流、Anthropic 静默 EOF 与 `max_tokens` 正数校验、Gemini 单流合成 ID 与 finish 归一化 | `crates/arbitrate-llm/tests/{provider_interface,openai,compatible,anthropic,gemini}.rs` 与 `crates/arbitrate-llm/src/{sse,openai}.rs`（单元） |
+| 11 | OpenCode lane 产品 UA（debug/release）与 `x-opencode-session` 注入/缺席；在线计费资格显式登记 | `crates/arbitrate-llm/tests/{http_fixture,openai,compatible,wire_determinism,opencatalog_fetch,opencode_smoke_manual}.rs`（含 `--release` 13 项通过） |
+| 12 | `opencatalog` 全流程、三成员保护集、整体替换/清空、零模型保旧、精确浮点往返与刷新失败保旧 | `crates/arbitrate-llm/tests/opencatalog_{baseline,parse,fetch,lifecycle}.rs` 与 `crates/arbitrate-llm/src/opencatalog/{fetch,cache}.rs`（单元） |
+| 13 | 固定输入下跨调用与独立客户端请求序列化确定性（黄金字节与键序固定） | `crates/arbitrate-deepseek/tests/wire_determinism.rs`、`crates/arbitrate-llm/tests/wire_determinism.rs` |
+| 14 | Rust 1.90 `--locked` 构建、`cargo deny --workspace --locked check` 与依赖图隔离（deepseek/llm 仅依赖 core） | `tests/{dependency_graph,workspace_meta}.rs` 与 Linux CI `Audit workspace dependencies` |
+| 15 | 三平台原生 CI 全绿（fmt/clippy/test `--workspace --locked` + Linux `musl` + Windows build）；冒烟永不进 CI | [Run 46890265298](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46890265298) 与 `smoke_manual.rs` / `opencode_smoke_manual.rs` 双门控单测 |
+| 16 | 偏差登记总表评审通过；契约变更记录就绪并待合并后回写父级文档 | 见下节「M1 行为偏差评审总表」与「冻结接口清单」 |
+
+### M1 行为偏差评审总表
+
+| 编号 | 主题 | Rust 实际行为与上游参照差异 | 验收依据 |
+| --- | --- | --- | --- |
+| D-01 | 哨兵错误截断 | `stream_error:` / `decode_error:` 消息上限 ≤128 UTF-8 字节并退至合法字符边界，`…` 计在 128 字节之外（上游 Go 字节切片可能劈裂 UTF-8） | `crates/arbitrate-deepseek/tests/stream.rs` |
+| D-02 | SSE 行上限与 UTF-8 校验 | 原始行 1 MiB 计入 CR、排除 LF；有效 `data:` 负载在 JSON 解码前严格校验 UTF-8；未知/null 集合对象项返回解码错误 | `crates/arbitrate-deepseek/tests/stream.rs`、`crates/arbitrate-llm/src/sse.rs` |
+| D-03 | 开流取消与传输截断 | DeepSeek 开流后主动取消直接关流；4xx 永久状态正文截断保留状态，429/5xx 截断归传输错误；LLM 非 2xx 状态收到响应头即返回 `HttpStatus`（不读错误正文） | `crates/arbitrate-deepseek/tests/{chat,stream}.rs`、`crates/arbitrate-llm/tests/{openai,anthropic,gemini}.rs` |
+| D-04 | 凭据安全与诊断脱敏 | 拒绝 URL 内嵌用户名/密码；传输错误剥离 URL；Anthropic/Gemini SSE 解码错误经 `sse::decode_error` 仅保留类别与行列；OpenCode 目录客户端前置要求 `is_ascii_graphic()` key，错误前缀在有损 UTF-8 解码后脱敏原始/JSON/`\uXXXX`/未知转义与百分号编码 | `crates/arbitrate-deepseek/tests/chat.rs`、`crates/arbitrate-llm/tests/{openai,anthropic,gemini,opencatalog_fetch}.rs` |
+| D-05 | Anthropic `max_tokens` 与显式错误帧 | 空历史编码为 `messages: []`（非 `null`）；发请求前强制校验 `max_tokens > 0`；将 `type: "error"` SSE 帧转为脱敏终态 `ErrorEvent(InvalidStream)` 并立即断连，同时保留提前干净 EOF 静默关闭 | `crates/arbitrate-llm/tests/anthropic.rs` |
+| D-06 | Gemini 工具参数与正文截断 | 回放工具调用时将 `args: null` 归一为 `{}`；空 assistant 显式发 `{"text":""}`；正文截断产生 `ErrorEvent(Transport)` 与干净 EOF 区分 | `crates/arbitrate-llm/tests/gemini.rs` |
+| D-07 | Unicode 17.0.0 `Script=Han` 静态表 | 使用仓库内固定 Unicode 17.0.0 `Scripts.txt` 生成完整 `Script=Han` 区间表（非 CJK 区块近似），与 Go 内置版本可能存在少量码点分歧，以线上账单为准 | `crates/arbitrate-deepseek/src/han.rs`、`tests/fixture_manifest.rs` |
+| D-08 | OpenCode 目录保护集与严格体上限 | 安装层保护 `{deepseek-flash, deepseek-v4-pro, glm-5.3}` 全集（补全上游漏掉的 `deepseek-flash`）；严格 1 MiB 响应体上限；解析前整体验证 UTF-8 | `crates/arbitrate-llm/tests/opencatalog_{parse,fetch,lifecycle}.rs` |
+| D-09 | OpenCode 目录自有缓存与单进程发布者 | Unix 秒 `fetched_at` 私有 JSON 格式，拒绝未来时间；启用 `serde_json/float_roundtrip` 对齐 Go 精确 `f64` 往返；写前 `is_valid_snapshot` 校验与 `{name}.{pid}.{counter}.tmp` 独占替换（Windows 共享冲突重试）；`embedded()` 直读静态编译表；`Catalogue` 为进程级单发布者 | `crates/arbitrate-llm/tests/opencatalog_{baseline,lifecycle}.rs`、`crates/arbitrate-llm/src/opencatalog/cache.rs` |
+| D-10 | 产品 User-Agent | `arbitrate/dev`（debug）与 `arbitrate/<CARGO_PKG_VERSION>`（release）；`x-opencode-session` 协议头原样保留；OpenCode 网关计费资格单列人工门控 | `crates/arbitrate-llm/tests/{http_fixture,opencatalog_fetch,opencode_smoke_manual}.rs` |
+
+### 手工在线门控分项状态（8 项）
+
+本轮自动化验收未注入真实外部 API 凭据，8 项手工门控全部如实登记为 **未运行（未验证）**，不声称在线端点或 OpenCode 网关计费资格已确认。持有真实凭据时按 [执行计划快照](archive/m1-stage-acceptance/2026-12-02-m1-plan9-stage-acceptance.md) Task 4 标准命令手动执行并回填证据。
+
+| # | 门控项 | 手动测试入口 | 本轮状态 | 应记录实测证据 | 后续归属 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | DeepSeek Chat | `crates/arbitrate-deepseek/tests/smoke_manual.rs`（`manual_deepseek_chat_and_stream_smoke`） | 未运行（未验证） | `deepseek_chat_smoke`（非空 choices 与正文长度） | 独立手工实测 / M6 终验前复核 |
+| 2 | DeepSeek ChatStream | 同上 | 未运行（未验证） | `deepseek_stream_smoke`（非空流式正文、正常 `finish_reason`、无哨兵） | 独立手工实测 / M6 终验前复核 |
+| 3 | DeepSeek Files | `crates/arbitrate-deepseek/tests/smoke_manual.rs`（`manual_deepseek_files_asr_tts_smoke`） | 未运行（未验证） | `deepseek_files_smoke`（上传 ID、`bytes > 0` 与页数） | 独立手工实测 / M2 资产链路前复核 |
+| 4 | DeepSeek TTS | 同上 | 未运行（未验证） | `deepseek_tts_smoke`（合法 `RIFF/WAVE` 头部与 WAV 字节数） | 独立手工实测 / M5 语音前端前复核 |
+| 5 | DeepSeek ASR | 同上 | 未运行（未验证） | `deepseek_asr_smoke`（正数 `duration_ms` 与非空转写） | 独立手工实测 / M5 语音前端前复核 |
+| 6 | OpenCode 目录连通 | `crates/arbitrate-llm/tests/opencode_smoke_manual.rs`（`--release`） | 未运行（未验证） | `opencode_catalog_smoke`（`arbitrate/0.1.0` UA、目录模型数、非免费模型确认） | 独立手工实测 / M2 OpenCode lane 接线前复核 |
+| 7 | OpenCode 聊天用量 | 同上（`--release`） | 未运行（未验证） | `opencode_chat_smoke`（正式 `/inference/go/openai/v1/chat/completions` 非空文本与正数 token 用量） | 独立手工实测 / M2 OpenCode lane 接线前复核 |
+| 8 | OpenCode 网关计费资格 | 同上（`--release`）+ OpenCode 控制台账单核对 | 未运行（未验证） | 控制台计费来源确认 Go allowance 识别（若网关要求 `seek/` 前缀则按协议例外决策） | 独立手工实测 / M2–M6 决策门控 |
+
+### 供 M2 消费的冻结接口清单
+
+- `arbitrate-core::{types, pricing, budget}`：`Message`、`ChatResponse`、`Choice`、`ToolCall`、`ImagePart`、`FilePart`、`Usage`、`format_hit_ratio`；`pricing::{embedded_rate, set_model_rates, lookup_rate, pricing_for, OPENCODE_GO_MODELS, MODEL_V41_FLASH, MODEL_V4_PRO, MODEL_GLM_53, MODEL_OPENCODE_V41_FLASH}`；`budget::{embedded_limit, set_limits, known, limit}`。
+- `arbitrate-deepseek`：`Client::{new, with_options, with_sleeper, chat, chat_stream, fim, upload_file, search, asr, tts}`、`StreamEvent`、`strip_reasoning_content`、`wire::*`、`vision::{ImageLoader, is_vision_model, resolve_images, without_images}`、`resolve::{FileResolver, resolve_files, without_files}`、`han::TTS_MAX_BILLABLE_CHARS`、`ApiError`、`Error`。
+- `arbitrate-llm`：`Provider`、`ProviderFuture`、`ChatRequest`、`Message`、`ToolCall`、`ToolDef`、`Event`、`TurnDone`、`ProviderError`、`OpenAiProvider`、`CompatibleProvider`、`AnthropicProvider`、`GeminiProvider`、`transport::{TransportClient, Transport, DEFAULT_REQUEST_TIMEOUT, DEFAULT_CATALOG_TIMEOUT}`。
+- `arbitrate-llm::opencatalog`：`Catalogue::{new, install, rows, snapshot, refresh}`、`CatalogClient::{with_options, fetch}`、`default_client`、`DEFAULT_MODELS_URL`、`parse`、`embedded`、`Model`、`Row`、`Snapshot::{fresh, usable, rows}`、`CatalogError`、`cache_path`、`load_cached`、`save_cached`、`enabled`、`enabled_from`。
