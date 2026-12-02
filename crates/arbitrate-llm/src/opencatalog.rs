@@ -5,9 +5,11 @@ use arbitrate_core::{budget, pricing};
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 
+mod cache;
 mod fetch;
 mod wire;
 
+pub use cache::{cache_path, enabled, enabled_from, load_cached, save_cached};
 pub use fetch::{CatalogClient, DEFAULT_MODELS_URL, default_client};
 pub use wire::parse;
 
