@@ -8,9 +8,11 @@ pub use provider::{
     TurnDone,
 };
 
+mod anthropic;
 mod compatible;
 mod openai;
 mod sse;
 
+pub use anthropic::{AnthropicProvider, DEFAULT_ANTHROPIC_BASE_URL};
 pub use compatible::CompatibleProvider;
 pub use openai::OpenAiProvider;
