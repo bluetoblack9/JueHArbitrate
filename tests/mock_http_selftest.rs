@@ -116,3 +116,44 @@ fn usage_cache_metadata_body_intact() {
     let v: serde_json::Value = serde_json::from_str(&got).unwrap();
     assert_eq!(v["usage"]["prompt_cache_hit_tokens"], 8);
 }
+
+#[test]
+fn sse_until_disconnect_reports_disconnect_during_chunk_writes() {
+    let (body_sent_tx, body_sent_rx) = std::sync::mpsc::channel();
+    let (disconnected_tx, disconnected_rx) = std::sync::mpsc::channel();
+    let mut chunks = vec!["data: first\n\n".to_owned()];
+    chunks.extend((0..128).map(|_| format!("data: {}\n\n", "x".repeat(64 * 1024))));
+    let m = MockHttp::start(vec![Reply::SseUntilDisconnect {
+        chunks,
+        body_sent: Some(body_sent_tx),
+        disconnected: disconnected_tx,
+    }]);
+
+    let mut client = TcpStream::connect(m.addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    client
+        .write_all(b"GET /sse-drop HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+
+    let mut received = Vec::new();
+    let mut buf = [0u8; 256];
+    while !received
+        .windows(b"data: first\n\n".len())
+        .any(|window| window == b"data: first\n\n")
+    {
+        let n = client.read(&mut buf).unwrap();
+        assert!(n > 0, "server closed before sending first SSE chunk");
+        received.extend_from_slice(&buf[..n]);
+    }
+    drop(client);
+
+    disconnected_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("peer disconnect during chunk writes must notify disconnected channel");
+    assert!(matches!(
+        body_sent_rx.recv_timeout(Duration::from_secs(2)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
+}
