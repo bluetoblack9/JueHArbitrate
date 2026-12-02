@@ -10,6 +10,7 @@ pub use provider::{
 
 mod compatible;
 mod openai;
+mod sse;
 
 pub use compatible::CompatibleProvider;
 pub use openai::OpenAiProvider;

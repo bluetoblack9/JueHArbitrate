@@ -1,12 +1,12 @@
 use std::time::Duration;
 
 use reqwest::{Url, header};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
+use crate::sse::{self, Decoder};
 use crate::transport::{DEFAULT_REQUEST_TIMEOUT, Transport, TransportClient};
-use crate::{ChatRequest, Provider, ProviderError, ProviderFuture};
+use crate::{ChatRequest, Event, Provider, ProviderError, ProviderFuture, TurnDone};
 
-mod stream;
 mod wire;
 
 const DEFAULT_ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
@@ -51,42 +51,52 @@ impl OpenAiProvider {
     }
 }
 
+#[derive(Default)]
+struct StreamState {
+    wire: wire::State,
+    stopped: bool,
+}
+
+impl Decoder for StreamState {
+    fn ingest(&mut self, payload: &str) -> Result<Vec<Event>, ProviderError> {
+        if payload == "[DONE]" {
+            self.stopped = true;
+            return Ok(Vec::new());
+        }
+        self.wire
+            .ingest(payload)
+            .map(|text| text.into_iter().map(Event::TextDelta).collect())
+            .map_err(ProviderError::Decode)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.stopped
+    }
+
+    fn finish(self) -> Option<(Vec<Event>, TurnDone)> {
+        let (tools, done) = self.wire.finish();
+        Some((tools.into_iter().map(Event::ToolCallDone).collect(), done))
+    }
+}
+
 impl Provider for OpenAiProvider {
     fn chat_stream<'a>(
         &'a self,
         request: &'a ChatRequest,
-        mut cancel: watch::Receiver<bool>,
+        cancel: watch::Receiver<bool>,
     ) -> ProviderFuture<'a> {
         Box::pin(async move {
             if *cancel.borrow() || cancel.has_changed().is_err() {
                 return Err(ProviderError::Cancelled);
             }
             let body = wire::encode(request).map_err(ProviderError::Encode)?;
-            let send = self
+            let builder = self
                 .transport
                 .openai_request(self.endpoint.clone(), &request.session_id)
                 .header(header::CONTENT_TYPE, "application/json")
                 .bearer_auth(&self.api_key)
-                .body(body)
-                .send();
-            let response = tokio::select! {
-                biased;
-                _ = cancel.wait_for(|value| *value) => return Err(ProviderError::Cancelled),
-                response = send => response.map_err(ProviderError::transport)?,
-            };
-            if !response.status().is_success() {
-                return Err(ProviderError::HttpStatus {
-                    status: response.status().as_u16(),
-                });
-            }
-            let (tx, rx) = mpsc::channel(16);
-            // Keep room for a terminal event even when the consumer stops draining.
-            let terminal =
-                tx.clone().reserve_owned().await.map_err(|_| {
-                    ProviderError::InvalidStream("event receiver closed during setup")
-                })?;
-            tokio::spawn(stream::pump(response, cancel, tx, terminal));
-            Ok(rx)
+                .body(body);
+            sse::open(builder, cancel, StreamState::default()).await
         })
     }
 
