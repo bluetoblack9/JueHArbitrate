@@ -80,6 +80,11 @@ dependencies = [
 [[package]]
 name = "arbitrate-surfaces"
 version = "0.1.0"
+dependencies = [
+ "arbitrate-core",
+ "arbitrate-state",
+ "serde_json",
+]
 
 [[package]]
 name = "arbitrate-tools"
