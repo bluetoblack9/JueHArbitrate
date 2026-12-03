@@ -16,7 +16,7 @@
    - 不读取 XDG 目录；**无** `~/.seek` 或 `.seek` 旧目录回退，不兼容旧 Go 项目数据与记录。
 2. **时间编码**：
    - 所有持久化时间字段统一使用 **Unix epoch 秒（`i64`，UTC）**（延续 M0 `pricing`、`types` 与 `opencatalog` 约定）。
-   - 导出 Markdown 或 CLI 展示需要人类可读时间时，使用纯 `std` 算法格式化为 RFC 3339，不引入 `chrono` 或 `time`。
+   - 导出 Markdown 或 CLI 展示需要人类可读时间时，使用纯 `std` 算法格式化为 RFC 3339，不引入 `chrono` 或 `time`；超出公历 `0000..=9999` 年范围时，展示层回退输出 `Unix seconds: <secs>`（不 panic，磁盘持久化字段仍保持 `i64`）。
 3. **权限与原子写原语**：
    - 权限（Unix）：新建持久化目录统一 `0700`，敏感文件（会话、信任库、审计日志等）统一 `0600`。
    - 原子写流程：在目标文件同目录创建排他临时文件 `<filename>.<pid>.<counter>.tmp`（`OpenOptions::new().write(true).create_new(true)`）→ `write_all` → `sync_all` → `rename` 替换目标文件。
@@ -126,8 +126,11 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
      3. **在持锁内**检查 `<sessions-dir>/<id>.jsonl` 是否已存在（若已存在则立即返回 `SessionError::AlreadyExists` 并释放锁，严禁覆写已有会话）；
      4. 仍持锁执行 §1 原子写流程（同目录排他 `.tmp` → 写入完整 Line 1 Header JSON + `\n` [`committed_message_count = 0`] → `sync_all` → `rename` 为 `<sessions-dir>/<id>.jsonl`）完成首次发布，杜绝进程在创建阶段中断后在 `sessions/` 目录留下空文件或半条首行（若崩溃仅留 `.tmp` 孤儿临时文件，不影响 `list`/`latest`/`load`）。
      M2.1 批 A 须使用同一会话 ID 覆盖两类测试：**① 持锁期间第二写者调用 `create()` 被 `SessionError::Locked` 拒绝**；**② 首位创建者发布并释放锁后，再用同一 ID 调用 `create()` 被 `SessionError::AlreadyExists` 拒绝且原有会话字节保持不变**；并验证 `create()` 后无锁 `load`/`load_header` 立即可读完整首行。
-   - `append_message`：在已持锁的 `SessionWriter` 上向当前路径 `<id>.jsonl` 追加 1 条单行 JSON + `\n` + `flush()`，**不修改** Line 1 的 `committed_message_count`。
-   - `save_atomic`：在 `TurnEnd`（更新 `committed_message_count`、`turns`、`tool_calls`、`usage`、`cumulative_cost_usd`、`updated_at`）以及 `AgentEnd` 后写入非空 `predicted_next` 时，执行 §1 原子写流程重写 `<id>.jsonl`。
+   - `append_message`：在已持锁的 `SessionWriter` 上向当前路径 `<id>.jsonl` 追加 1 条单行 JSON + `\n` + `flush()`，**不修改** Line 1 的 `committed_message_count`。对于经 `create()` 建盘但内存中已预置消息的会话（如 `fork()` 产出的预填充会话，磁盘首行 `committed_message_count = 0`），必须先执行一次 `save_atomic` 提交预置消息后才允许调用 `append_message`，否则返回 `SessionError::AppendRecoveryRequired`。
+   - `save_atomic`：在 `TurnEnd`（更新 `committed_message_count`、`turns`、`tool_calls`、`usage`、`cumulative_cost_usd`、`updated_at`）、`AgentEnd` 后写入非空 `predicted_next`、以及分叉/预填充会话首次提交时，执行 §1 原子写流程重写 `<id>.jsonl`。
+4. **托管会话与独立 Transcript 写入分工及保留文件名规则**：
+   - **托管会话写入口**：托管会话 `<sessions-dir>/<id>.jsonl` 仅允许由绑定到该 `(id, path)` 的 `SessionWriter`（经 `Store::create()` 或 `Store::open_for_resume()` 获取 `<id>.lock`）通过 `append_message` / `save_atomic` 改写；`SessionWriter` 不暴露可篡改 `id` 或目标路径的可变借用。
+   - **独立 Transcript 写入口（`save_to` / `save_to_at` 与 `load_from`）**：用于向自定义独立路径（非托管会话目录文件）原子写入与读取会话副本。写入时在目标同目录获取相邻独占锁 `<filename>.lock`（同样遵循 `TryLockError::WouldBlock → SessionError::Locked`、其他 I/O 失败保留 `SessionError::Io`、不删除锁文件），并**明确拒绝**以 `.lock` 结尾的路径、带尾随路径分隔符的路径、以及任何规范托管会话文件名 `<id>.jsonl`（含指向托管 `<id>.jsonl` 的符号链接、硬链接或大小写/平台别名），确保独立保存入口无法绕过托管会话的 `<id>.lock` 覆盖在写会话。
 
 ### 2.6 四类读取 / 恢复行为矩阵
 
@@ -137,6 +140,8 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
 | `load_committed_prefix_readonly`（无盘续作，供 `--no-save -resume`/`-continue`） | 否（零写入、不清理尾段） | 报错 | 报错 | 明确告警，仅返回已提交前缀 | 明确告警，越过未提交残尾并仅返回已提交前缀（不触碰磁盘） |
 | `open_for_resume`（持久化续作） | 是（获取 `<id>.lock` 并持续持有至写者退出） | 报错 | 报错 | 告警并原子截断重写至已提交前缀 | 告警并原子截断重写至已提交前缀 |
 | `read_messages_page`（无锁分页） | 否 | 报错 | 报错 | 正常返回进行中完整记录 | 仅跳过 EOF 无换行未完行；完整坏行报错 |
+
+- **最近会话选择规则（`latest_id` / `latest` / `latest_readonly`）**：先按 `list()` 扫描合法 Line 1 Header 并按 `updated_at` 降序（同秒按 `id` 降序）选定最近会话 ID，再直接交由对应入口（`load` 或 `load_committed_prefix_readonly`）读取或恢复；若该最近会话存在消息行损坏，直接返回该入口的错误，**不静默回退到更旧的会话 ID**。
 
 ---
 
