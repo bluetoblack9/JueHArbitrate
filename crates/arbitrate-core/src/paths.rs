@@ -71,6 +71,33 @@ pub fn project_hooks_toml(abs_project: &Path) -> PathBuf {
     abs_project.join(ROOT_DIR_NAME).join("hooks.toml")
 }
 
+/// 项目级 MCP 配置文件：<project>/.arbitrate/mcp.json（在项目内，启动前须经信任门控）。
+pub fn project_mcp_json(abs_project: &Path) -> PathBuf {
+    abs_project.join(ROOT_DIR_NAME).join("mcp.json")
+}
+
+/// 剥离 Windows `std::fs::canonicalize` 产生的 `\\?\` 与 `\\?\UNC\` 逐字前缀，
+/// 避免与常规绝对路径在 `project_id` 逐字节哈希时产生不同标识。
+pub fn normalize_canonical_path(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(local) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(local);
+    }
+    path.to_path_buf()
+}
+
+/// 将工作目录解析为规范化物理路径（解析符号链接与 `..`，并去除 Windows 逐字前缀）。
+/// M2 所有项目域调用方在首次进入项目时调用一次，再传入 `project_id` / `Paths::project_*`。
+pub fn canonical_project_root(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path)?;
+    Ok(normalize_canonical_path(&canonical))
+}
+
 /// 已解析根下的全部路径组合。
 pub struct Paths {
     root: PathBuf,

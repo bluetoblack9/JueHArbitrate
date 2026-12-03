@@ -1,5 +1,6 @@
 use arbitrate_core::paths::{
-    Paths, PathsError, ROOT_DIR_NAME, home_from, project_hooks_toml, project_id,
+    Paths, PathsError, ROOT_DIR_NAME, canonical_project_root, home_from, normalize_canonical_path,
+    project_hooks_toml, project_id, project_mcp_json,
 };
 use std::path::{Path, PathBuf};
 
@@ -158,4 +159,63 @@ fn project_hooks_toml_lives_inside_project() {
         project_hooks_toml(Path::new("/abs/path/to/project")),
         PathBuf::from("/abs/path/to/project/.arbitrate/hooks.toml")
     );
+}
+
+#[test]
+fn project_mcp_json_lives_under_dot_arbitrate() {
+    let project = Path::new("/abs/path/to/project");
+    assert_eq!(
+        project_mcp_json(project),
+        project.join(ROOT_DIR_NAME).join("mcp.json")
+    );
+    assert_eq!(
+        project_hooks_toml(project).parent(),
+        project_mcp_json(project).parent()
+    );
+}
+
+#[test]
+fn normalize_canonical_path_strips_windows_verbatim_prefixes() {
+    assert_eq!(
+        normalize_canonical_path(Path::new(r"\\?\C:\Users\dev\repo")),
+        PathBuf::from(r"C:\Users\dev\repo")
+    );
+    assert_eq!(
+        normalize_canonical_path(Path::new(r"\\?\UNC\server\share\repo")),
+        PathBuf::from(r"\\server\share\repo")
+    );
+    assert_eq!(
+        normalize_canonical_path(Path::new("/private/tmp/repo")),
+        PathBuf::from("/private/tmp/repo")
+    );
+}
+
+#[test]
+fn canonical_project_root_resolves_real_directory_and_symlinks() {
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let base =
+        std::env::temp_dir().join(format!("arbitrate-paths-canonical-{}", std::process::id()));
+    let _guard = CleanupDir(base.clone());
+    let nested = base.join("a").join("b");
+    std::fs::create_dir_all(&nested).unwrap();
+    let dotdot = nested.join("..").join("b");
+    let first = canonical_project_root(&nested).unwrap();
+    let second = canonical_project_root(&dotdot).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(project_id(&first), project_id(&second));
+
+    #[cfg(unix)]
+    {
+        let link = base.join("alias-b");
+        std::os::unix::fs::symlink(&nested, &link).unwrap();
+        let resolved_link = canonical_project_root(&link).unwrap();
+        assert_eq!(resolved_link, first);
+        assert_eq!(project_id(&resolved_link), project_id(&first));
+    }
 }
