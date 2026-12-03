@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+冻结实现 `1abbd12` 已通过 Linux、macOS、Windows 原生 Push CI。复评修复与验收结果见 [Plan 2 归档](../../archive/m2-plan2-session-assets/README.md)。
+
 **Goal:** 在 `arbitrate-state` 与 `arbitrate-surfaces` 交付 M2.1 批 A 上半（`atomic` 共享原子写与纯 `std` 时间/CSPRNG 原语、`assets` 内容寻址图片/文档资产库、`session` Rust 自有 v1 单写者 JSONL 会话存储与四入口读取恢复矩阵、`sessionexport` 确定性 Markdown 渲染），满足 `docs/m2-state-schema.md` §1/§2/§7/§9、`docs/m2-test-matrix.md` `#1`/`#2`（state 层）/`#6`（session 域）/`#7` 以及三平台原生 CI 门禁。
 
 **Architecture:** 基于 `main` 的评审基线 `71b15cbe9a9af53a3ea159501a485369d1730b78` 创建 `feat/m2-plan2-session-assets`，与并行的 Plan 3 保持模块边界。Task 1 提供原子写、目录权限、UTC 时间与 OS CSPRNG，Task 2 提供类型检查和限读的资产库，Task 3 提供会话 DTO、规范 ID、修复与分叉，Task 4 提供托管会话单写者、独立 transcript 保存及四入口恢复，Task 5 提供确定性 Markdown 导出，Task 6 完成验证和归档。
