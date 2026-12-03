@@ -1,0 +1,370 @@
+# M2 持久化 Schema、单写者提交边界与禁写矩阵规范
+
+本文档为 M2.1–M2.5 共同遵循的单一事实源磁盘 Schema 与持久化行为规范。所有字段名、数据类型、默认值、原子写协议、锁生命周期与读取恢复语义均在此固化。
+
+- 共享领域类型来源：`crates/arbitrate-core/src/types.rs`（`Usage`、`Message`、`ToolCall`、`ImagePart`、`FilePart`）
+- 路径布局唯一事实源：`crates/arbitrate-core/src/paths.rs`（`Paths`、`project_id`、`canonical_project_root`、`normalize_canonical_path`）
+- 状态层解耦契约：`crates/arbitrate-state/src/{checkpoint.rs,skillmgr.rs}`
+
+---
+
+## §1 通用持久化不变量
+
+1. **数据根与项目目录解析**：
+   - 用户数据根：`SEEK_HOME`（非空时原样采用）`>` `<OS home>/.arbitrate`（`arbitrate_core::paths::{ENV_HOME, ROOT_DIR_NAME, home_from, home, Paths}`）。
+   - 项目本地目录：`<canonical_cwd>/.arbitrate`（由 `canonical_project_root` 首次进入项目时解析一次物理路径，解析符号链接与 `..` 并剥离 Windows `\\?\` / `\\?\UNC\` 逐字前缀）。
+   - 不读取 XDG 目录；**无** `~/.seek` 或 `.seek` 旧目录回退，不兼容旧 Go 项目数据与记录。
+2. **时间编码**：
+   - 所有持久化时间字段统一使用 **Unix epoch 秒（`i64`，UTC）**（延续 M0 `pricing`、`types` 与 `opencatalog` 约定）。
+   - 导出 Markdown 或 CLI 展示需要人类可读时间时，使用纯 `std` 算法格式化为 RFC 3339，不引入 `chrono` 或 `time`。
+3. **权限与原子写原语**：
+   - 权限（Unix）：新建持久化目录统一 `0700`，敏感文件（会话、信任库、审计日志等）统一 `0600`。
+   - 原子写流程：在目标文件同目录创建排他临时文件 `<filename>.<pid>.<counter>.tmp`（`OpenOptions::new().write(true).create_new(true)`）→ `write_all` → `sync_all` → `rename` 替换目标文件。
+   - Windows 替换兼容：`rename` 遇到共享冲突（`std::io::ErrorKind::PermissionDenied` 或 `raw_os_error() == Some(32)`）时执行有界重试；若最终失败则清理 `.tmp` 文件并返回明确错误。
+4. **序列化键序不变量**：
+   - Workspace 严禁开启 `serde_json/preserve_order`，保证 `serde_json::Value` 基于 `BTreeMap` 的确定性键序，防止前缀缓存键序漂移。
+5. **版本策略（`schema_version: u32 = 1`）与异常处理优先级**：
+   - 全部 JSON 与 JSONL 格式独立从 `schema_version: u32 = 1` 起步（`soul.md` 与 `.arbitrate/project-id` 的独立版本形式见 §3 与 §7）。
+   - **Session JSONL 与按行独立 JSONL 的版本位置区分**：
+     - **Session JSONL（`<id>.jsonl`）**：`schema_version: 1` **仅存在于 Line 1 Header**；Lines 2..N 消息行继承首行版本，**不重复携带 `schema_version`**。
+     - **其余按行独立 schema 的 JSONL**（`memory.jsonl`、`archived.jsonl`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.stats.jsonl`、`hooks-audit.jsonl`）：**每行各自携带 `schema_version: 1`**。
+   - **异常处理优先级（通用硬报错 vs 显式域特例）**：
+     1. **默认强一致域（hard error）**：除下方两项显式特例及 Session 未提交尾段外，强一致文件遇到版本、语法或结构异常一律按 **hard error** 明确报错，禁止静默忽略或降级猜读：
+        - **Session JSONL（`<id>.jsonl`）**：`schema_version` **仅在 Line 1 Header 校验**（缺省或非 `1`、JSON 损坏或 `committed_message_count` 越界均 hard error）；**已提交消息行（`0..committed_message_count`）不校验 `schema_version`**，只校验 JSON 语法、消息内容与 DTO 结构合法性（损坏或结构非法均 hard error）；**未提交尾段（`committed_message_count` 之后的完整行或 EOF 截断半行/坏行）**不适用此条统一硬报错，严格按 §2.6 四类读取/恢复行为矩阵差异化处理（例如 `load` 对残尾硬报错、`load_committed_prefix_readonly` 告警越过残尾只读已提交前缀、`open_for_resume` 告警并原子截断重写至已提交前缀、`read_messages_page` 仅跳过 EOF 未完行）。
+        - **其余强一致文件**（`manifest.json`、`memory.jsonl`、`archived.jsonl`、`observe-stats.json`、`soul.md`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.install.json`、`hooks-audit.jsonl`）：缺省 `schema_version`、非 `1` 的未知版本或损坏 JSON/结构一律 hard error。
+     2. **遥测统计特例 `.stats.jsonl`（§5.2）**：单行缺失/未知 `schema_version`（非 `1`）与损坏 JSON **同等按坏行处理**——跳过该行、计入损坏计数并发出告警，不因单条遥测异常阻断其余统计读取。
+     3. **安全信任库特例 `trusted-projects.json`（§6.1，fail-closed 优先）**：文件缺失/未知 `schema_version`（非 `1`）与 JSON 损坏 **同等触发 fail-closed 降级**——明确告警并将项目信任集合降级为**空集合**（绝不隐式信任任何项目，也不阻塞启动或用户级配置；且仅在用户显式执行 `approve`/`reset` 等写命令时才按 `schema_version = 1` 原子重写，不静默覆写未知版本文件）。
+
+---
+
+## §2 Session JSONL（`schema_version = 1`）与单写者提交边界
+
+### 2.1 存储路径与会话 ID 规则
+
+- 目录优先级：`SEEK_SESSIONS_DIR`（非空原样）`>` `<root>/sessions`（`Paths::sessions()`）。
+- 数据文件：`<sessions-dir>/<id>.jsonl`。
+- 独立稳定锁文件：`<sessions-dir>/<id>.lock`。
+- 会话 ID 格式：`YYYYMMDD-HHMMSS-<16 lowercase hex>`（后缀为 8 字节 CSPRNG 随机值）。
+- ID 校验：严格拒绝空串、`.`、`..`、`/`、`\` 及任何非规范字符，防止路径穿越。
+
+### 2.2 Line 1 Header JSON 精确字段表
+
+Line 1 为单行 JSON 对象，包含以下 18 个字段：
+
+| 字段 | 类型 | 必填 / 默认 | 语义 |
+|---|---|---|---|
+| `schema_version` | `u32` | 必填，恒为 `1` | 未知值 hard error |
+| `id` | `String` | 必填，与文件名匹配 | 会话 ID |
+| `created_at` | `i64` | 必填 | Unix 秒 |
+| `updated_at` | `i64` | 必填 | 最近一次原子提交 Unix 秒 |
+| `model` | `String` | 默认 `""` | 最近生效模型 ID |
+| `yolo` | `bool` | 默认 `false` | 会话保存的 yolo 标记 |
+| `plan` | `bool` | 默认 `false` | 会话保存的 plan 标记 |
+| `goal` | `String` | 默认 `""` | 目标摘要 |
+| `cwd` | `String` | 默认 `""` | 规范化物理工作目录 |
+| `system_prompt` | `String` | 默认 `""` | 启动冻结的 system prompt |
+| `turns` | `u64` | 默认 `0` | 已提交轮次 |
+| `tool_calls` | `u64` | 默认 `0` | 已提交工具调用总数 |
+| `usage` | `Usage` | 默认全 0 | `arbitrate_core::types::Usage` 累计值 |
+| `cumulative_cost_usd` | `f64` | 默认 `0.0` | 锁定累计成本（含平价调用，经 `Tracker::set_base_locked` 恢复） |
+| `committed_message_count` | `usize` | 必填，初始 `0` | 已提交消息前缀条数（`Lines 2..(2 + committed_message_count)`） |
+| `parent_id` | `String` | 默认 `""` | `fork()` 来源会话 ID |
+| `effort` | `String` | 默认 `""` | 最近生效 effort |
+| `tools` | `Vec<String>` | 默认 `[]` | 启动冻结工具名有序列表（`-resume` 变更告警用） |
+
+### 2.3 Lines 2..N Message DTO 精确字段表
+
+Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不携带 `schema_version`，仅 Line 1 Header 含 `schema_version: 1`。**
+
+| 字段 | 类型 | 必填 / 默认与序列化规则 | 语义 |
+|---|---|---|---|
+| `role` | `String` | 必填，非空 | 消息角色（`user`/`assistant`/`tool`/`system` 等） |
+| `content` | `String` | 默认 `""`，空串可省略（`skip_serializing_if = "String::is_empty"`） | 文本内容 |
+| `name` | `String` | 默认 `""`，省略空串 | 工具名/参与者名 |
+| `tool_call_id` | `String` | 默认 `""`，省略空串 | `tool` 角色对应的调用 ID |
+| `tool_calls` | `Vec<DiskToolCall>` | 默认 `[]`，省略空数组 | assistant 发出的工具调用列表 |
+| `images` | `Vec<DiskImageRef>` | 默认 `[]`，省略空数组 | 图片资产引用列表 |
+| `files` | `Vec<DiskFileRef>` | 默认 `[]`，省略空数组 | 文件资产/Files API 引用列表 |
+| `reasoning_content` | `String` | 默认 `""`，省略空串 | 推理内容 |
+| `predicted_next` | `String` | 默认 `""`，省略空串 | `AgentEnd` 后预测的下一步建议 |
+
+### 2.4 消息嵌套 DTO 精确字段表
+
+与 `arbitrate_core::types::{ToolCall, ImagePart, FilePart}` 对齐，且明确剥离瞬态流式索引与内联图片数据 URL：
+
+| DTO | 字段 | 类型 | 必填 / 默认与序列化规则 | 语义 |
+|---|---|---|---|---|
+| `DiskToolCall` | `id` | `String` | 必填，非空 | 工具调用 ID（**不落盘**流式 `index`，恢复时 `ToolCall::index` 置 `None`） |
+| `DiskToolCall` | `kind` | `String` | 默认 `""`，省略空串（典型值 `"function"`） | 调用类型 |
+| `DiskToolCall` | `name` | `String` | 必填，非空 | 工具名 |
+| `DiskToolCall` | `arguments` | `String` | 默认 `""`，省略空串 | 原始 JSON 参数文本 |
+| `DiskImageRef` | `asset` | `String` | 必填，非空 | 本地图片资产相对引用（**不落盘** `ImagePart::url`/base64 data URL） |
+| `DiskFileRef` | `asset` | `String` | 默认 `""`，省略空串 | 本地文档资产相对引用（纯远端 `file_id` 时可空） |
+| `DiskFileRef` | `file_id` | `String` | 默认 `""`，省略空串 | 远端 Files API 返回的文件 ID |
+| `DiskFileRef` | `expires_at` | `i64` | 默认 `0`，`0` 时省略（`0` 表示永不过期或未知） | 远端 `file_id` 过期 Unix 秒 |
+| `DiskFileRef` | `purpose` | `String` | 默认 `""`，省略空串 | 远端上传用途 |
+
+### 2.5 单写者生命周期独占锁、数据文件句柄生命周期与写入原语
+
+1. **全生命周期独占锁（`<sessions-dir>/<id>.lock`）**：
+   - 持久化会话通过写者句柄 `SessionWriter` 在 **`create()` 或 `open_for_resume()` 时获取独立稳定锁文件 `<sessions-dir>/<id>.lock`**（Rust 1.90 `std::fs::File::try_lock()`），并持续持锁覆盖整个写者生命周期——跨越所有 `append_message` → `TurnEnd` `save_atomic` → `AgentEnd` `predicted_next` `save_atomic` 直至句柄 drop 或进程退出。
+   - **严禁**按单次方法调用临时加解锁，防止两进程在追加与提交之间交替成为写者。
+   - **锁错误语义精确区分**：**仅**当 `std::fs::File::try_lock()` 因锁争用返回 `std::fs::TryLockError::WouldBlock` 时，立即返回 `SessionError::Locked`；打开/创建 `<id>.lock` 失败或 `try_lock()` 返回 `TryLockError::Error(io_err)` 等底层 I/O 失败（如权限不足、只读文件系统等）**必须保留原始 `std::io::Error`（映射为 `SessionError::Io`）**，严禁误报为 `SessionError::Locked`。
+   - 句柄释放或进程异常退出时由 OS 自动释放文件锁，**且保留稳定 `<id>.lock` 文件不删除**（避免 unlink 造成新旧 inode 锁分裂竞争）。
+   - **M2.1 批 A 必测用例**：两进程争用测试——进程 A 在 `append_message` 与 `TurnEnd` `save_atomic` 之间持锁期间，进程 B 尝试续作必须被 `SessionError::Locked` 拒绝。
+2. **数据文件 `<id>.jsonl` 句柄生命周期（严禁跨 `save_atomic` 复用旧句柄）**：
+   - `<id>.lock` 句柄在 `SessionWriter` 生命周期内保持打开不动，但 `<id>.jsonl` 会在 `save_atomic` 时经 `tmp + sync_all + rename` 替换为新 inode（且 Windows 上未关闭的自身写句柄会阻挡 `rename`）。
+   - 因此 `SessionWriter` **严禁**跨 `save_atomic` 复用旧的 `<id>.jsonl` 句柄，必须严格二选一实现：
+     1. **按次重开（推荐）**：不在 `SessionWriter` 内常驻 `<id>.jsonl` 句柄；每次 `append_message` 按当前路径 `<sessions-dir>/<id>.jsonl` 以 `OpenOptions::new().create(false).append(true)` 重新打开、写入单行 JSON + `\n` + `flush()` 后立即关闭。
+     2. **原子替换后重绑**：若缓存数据句柄，则在 `save_atomic` 执行 `rename` 前先关闭旧句柄，并在 `rename` 成功后立即按当前路径以 `append` 模式重新绑定到新文件。
+   - **M2.1 批 A 必测多轮端到端用例**：
+     「**Turn 1 `append_message` → `save_atomic` → Turn 2 `append_message` → 无锁 `read_messages_page` 立即可见 Turn 2 消息 → Turn 2 `save_atomic` → 释放句柄后重启 `load`/`open_for_resume` 完整恢复两轮消息**」。
+3. **写入原语语义（含 `create()` 锁内判重与首次原子发布）**：
+   - `create()`：严格按以下顺序执行，消除检查-加锁之间的覆盖竞态（TOCTOU）：
+     1. 校验会话 ID 合法性（纯内存规则校验）；
+     2. 打开并获取 `<sessions-dir>/<id>.lock` 独占锁并持续持有（仅 `TryLockError::WouldBlock` 锁争用返回 `SessionError::Locked`；打开锁文件或 `TryLockError::Error(io_err)` 等 I/O 失败保留原始错误 `SessionError::Io`）；
+     3. **在持锁内**检查 `<sessions-dir>/<id>.jsonl` 是否已存在（若已存在则立即返回 `SessionError::AlreadyExists` 并释放锁，严禁覆写已有会话）；
+     4. 仍持锁执行 §1 原子写流程（同目录排他 `.tmp` → 写入完整 Line 1 Header JSON + `\n` [`committed_message_count = 0`] → `sync_all` → `rename` 为 `<sessions-dir>/<id>.jsonl`）完成首次发布，杜绝进程在创建阶段中断后在 `sessions/` 目录留下空文件或半条首行（若崩溃仅留 `.tmp` 孤儿临时文件，不影响 `list`/`latest`/`load`）。
+     M2.1 批 A 须使用同一会话 ID 覆盖两类测试：**① 持锁期间第二写者调用 `create()` 被 `SessionError::Locked` 拒绝**；**② 首位创建者发布并释放锁后，再用同一 ID 调用 `create()` 被 `SessionError::AlreadyExists` 拒绝且原有会话字节保持不变**；并验证 `create()` 后无锁 `load`/`load_header` 立即可读完整首行。
+   - `append_message`：在已持锁的 `SessionWriter` 上向当前路径 `<id>.jsonl` 追加 1 条单行 JSON + `\n` + `flush()`，**不修改** Line 1 的 `committed_message_count`。
+   - `save_atomic`：在 `TurnEnd`（更新 `committed_message_count`、`turns`、`tool_calls`、`usage`、`cumulative_cost_usd`、`updated_at`）以及 `AgentEnd` 后写入非空 `predicted_next` 时，执行 §1 原子写流程重写 `<id>.jsonl`。
+
+### 2.6 四类读取 / 恢复行为矩阵
+
+| 入口 | 持锁与生命周期 | 非法首行 / 未知版本 / `committed_message_count` 越界 | 已提交前缀（`0..committed_message_count`）坏行 | 未提交尾段（完整 JSON 行） | 未提交尾段（EOF 截断半行 / 坏行） |
+|---|---|---|---|---|---|
+| `load`（严格只读，供 `session export` / 完整性检查） | 否 | 报错 | 报错 | 明确告警，仅返回已提交前缀 | 报错（不静默置空） |
+| `load_committed_prefix_readonly`（无盘续作，供 `--no-save -resume`/`-continue`） | 否（零写入、不清理尾段） | 报错 | 报错 | 明确告警，仅返回已提交前缀 | 明确告警，越过未提交残尾并仅返回已提交前缀（不触碰磁盘） |
+| `open_for_resume`（持久化续作） | 是（获取 `<id>.lock` 并持续持有至写者退出） | 报错 | 报错 | 告警并原子截断重写至已提交前缀 | 告警并原子截断重写至已提交前缀 |
+| `read_messages_page`（无锁分页） | 否 | 报错 | 报错 | 正常返回进行中完整记录 | 仅跳过 EOF 无换行未完行；完整坏行报错 |
+
+---
+
+## §3 Memory（`schema_version = 1`）与 Soul（`soul.md`）
+
+### 3.1 `manifest.json`
+
+位置：`<root>/projects/<memory_pid>/memory/manifest.json`（其中 `<memory_pid>` 解析规则见 §7）。
+
+| 字段 | 类型 | 必填 / 默认 | 语义 |
+|---|---|---|---|
+| `schema_version` | `u32` | 必填，恒为 `1` | 未知值 hard error |
+| `project_id` | `String` | 必填 | 16 位小写 hex 项目标识 |
+| `abs_path` | `String` | 必填 | 最近一次观测到的规范化物理项目路径 |
+| `created_at` | `i64` | 必填 | Unix 秒 |
+| `updated_at` | `i64` | 必填 | Unix 秒 |
+
+### 3.2 `memory.jsonl` 与 `archived.jsonl`
+
+- 单行硬上限：**`4 MiB`（`4 * 1024 * 1024` 字节）**；超限按损坏输入明确报错。
+- 非法 JSON 或 `schema_version != 1` 明确报错，不静默置空或跳过。
+- 每行 JSON 对象字段：
+
+| 字段 | 类型 | 必填 / 默认 | 语义 |
+|---|---|---|---|
+| `schema_version` | `u32` | 必填，恒为 `1` | 按行版本号 |
+| `name` | `String` | 必填，非空 | 记忆条目唯一键名 |
+| `tagline` | `String` | 必填 | 单行摘要 |
+| `content` | `String` | 必填 | 完整记忆正文 |
+| `tags` | `Vec<String>` | 默认 `[]` | 标签列表 |
+| `pinned` | `bool` | 默认 `false` | 置顶免疫 decay-GC 标记 |
+| `auto_sourced` | `bool` | 默认 `false` | 是否由自动提炼（distill/observe）产生 |
+| `observe_count` | `u64` | 默认 `0` | 观察累计次数 |
+| `recall_count` | `u64` | 默认 `0` | 召回累计次数 |
+| `created_at` | `i64` | 必填 | 创建时间（Unix 秒） |
+| `updated_at` | `i64` | 必填 | 更新时间（Unix 秒） |
+| `last_recalled_at` | `i64` | 默认 `0` | 最近召回时间（Unix 秒） |
+| `stale_since` | `Option<i64>` | 默认 `None` | 判定陈旧起始 Unix 秒 |
+| `archived_at` | `Option<i64>` | 默认 `None` | 归档 Unix 秒（`archived.jsonl` 使用） |
+| `archive_reason` | `Option<String>` | 默认 `None` | 归档原因 |
+
+### 3.3 `observe-stats.json`
+
+| 字段 | 类型 | 必填 / 默认 | 语义 |
+|---|---|---|---|
+| `schema_version` | `u32` | 必填，恒为 `1` | 未知值 hard error |
+| `sessions_observed` | `u64` | 默认 `0` | 已观察会话计数 |
+| `candidates_seen` | `u64` | 默认 `0` | 见到的候选记忆条数 |
+| `candidates_saved` | `u64` | 默认 `0` | 实际入库条数 |
+| `updated_at` | `i64` | 必填 | 最近更新 Unix 秒 |
+
+### 3.4 `soul.md`
+
+- 位置：`Paths::soul()`（`<root>/soul.md`）。
+- 格式：Markdown 文件顶部含 YAML frontmatter，必须包含 `schema_version: 1`；未知或非 `1` 的 `schema_version` 明确报错。
+- 正文结构：保留 `## Stable` 与 `## Pending` 章节及用户自定义其他段落；更新写回时不得破坏用户自定义段落，仅按提示词预算（~500 token 上限）管理对应区段。
+
+---
+
+## §4 Checkpoint（`schema_version = 1`）
+
+- **固定存储目录**：`Paths::session_checkpoint_dir(canonical_cwd, sid)`（即 `<root>/projects/<pid>/sessions/<sid>/`）。
+- **Git 层 `checkpoints.jsonl`**：位于 `<checkpoint-dir>/checkpoints.jsonl`，每行携带 `schema_version: 1`：
+
+| 字段 | 类型 | 必填 / 默认 | 语义 |
+|---|---|---|---|
+| `schema_version` | `u32` | 必填，恒为 `1` | 按行版本号 |
+| `turn` | `u64` | 必填 | 关联轮次序号 |
+| `ref_name` | `String` | 必填 | Git ref 名称 |
+| `commit_sha` | `String` | 必填 | Git 提交 SHA |
+| `kind` | `ChangeKind` | 必填 | `arbitrate_state::checkpoint::ChangeKind`（`write` \| `edit` \| `mutating_bash`） |
+| `label` | `String` | 默认 `""` | 动作摘要标签 |
+| `created_at` | `i64` | 必填 | Unix 秒 |
+
+- **File CAS 层 `checkpoints/index.jsonl`**：位于 `<checkpoint-dir>/checkpoints/index.jsonl`，每行携带 `schema_version: 1`：
+
+| 字段 | 类型 | 必填 / 默认 | 语义 |
+|---|---|---|---|
+| `schema_version` | `u32` | 必填，恒为 `1` | 按行版本号 |
+| `seq` | `u64` | 必填 | 单调递增快照序号（用于 `undo`/`redo`） |
+| `path` | `String` | 必填 | 规范化文件路径 |
+| `before_sha` | `String` | 必填 | 修改前内容 SHA-256 hex（文件不存在时为 `ZeroSHA = "0"`） |
+| `after_sha` | `String` | 必填 | 修改后内容 SHA-256 hex（删除时为 `ZeroSHA = "0"`） |
+| `binary` | `bool` | 默认 `false` | 是否二进制文件 |
+| `created_at` | `i64` | 必填 | Unix 秒 |
+
+- **CAS 常量与 Blob 路径**：
+  - `ZeroSHA = "0"`：精确表示目标文件在该状态点不存在。
+  - Blob 存储路径：`<checkpoint-dir>/checkpoints/blobs/sha256/<aa>/<bb>/<rest>`（其中 `<aa>` 为 64 位 SHA-256 hex 第 0..2 字符，`<bb>` 为第 2..4 字符，`<rest>` 为第 4..64 字符）。
+
+---
+
+## §5 Skill（`schema_version = 1`）
+
+### 5.1 `.install.json` 与私有暂存边界
+
+- 位置：用户级 skill 安装目录下 `<skill-dir>/.install.json`。
+- 约束：
+  - `--project` 安装到项目内时**不写** `.install.json`。
+  - `skill_fetch` 暂存使用会话私有 `stage_id` 与内容摘要核验，**不暴露裸暂存路径给外部契约**。
+- 精确字段：
+
+| 字段 | 类型 | 必填 / 默认 | 语义 |
+|---|---|---|---|
+| `schema_version` | `u32` | 必填，恒为 `1` | 未知值 hard error |
+| `name` | `String` | 必填，非空 | Skill 名称 |
+| `source_type` | `String` | 必填（`"local"` \| `"git"` \| `"https"`） | 安装来源类型 |
+| `source` | `String` | 必填 | 来源路径或 URL |
+| `subpath` | `Option<String>` | 默认 `None` | Git 子路径 |
+| `resolved_commit` | `Option<String>` | 默认 `None` | 已解析 Git 提交 SHA |
+| `sha256` | `Option<String>` | 默认 `None` | 归档/内容 SHA-256 摘要 |
+| `installed_at` | `i64` | 必填 | 首次安装 Unix 秒 |
+| `updated_at` | `i64` | 必填 | 最近更新 Unix 秒 |
+
+### 5.2 `.stats.jsonl`
+
+- 位置：`Paths::user_skill_stats()`（`<root>/skills/.stats.jsonl`）。
+- 读取语义：跳过空行；**按 §1.5 显式特例**，单行 JSON 损坏以及缺失/非 `1` 的未知 `schema_version` **同等视为坏行**——跳过该行并计入损坏计数与告警，不因单条遥测异常阻断统计汇总读取。
+- 每行精确字段：
+
+| 字段 | 类型 | 必填 / 默认 | 语义 |
+|---|---|---|---|
+| `schema_version` | `u32` | 必填，恒为 `1` | 按行版本号 |
+| `ts` | `i64` | 必填 | 事件 Unix 秒 |
+| `skill` | `String` | 必填 | Skill 名称 |
+| `session_id` | `String` | 必填 | 会话 ID |
+| `project_id` | `String` | 必填 | 项目 ID |
+| `model` | `String` | 默认 `""` | 模型 ID |
+| `provider` | `String` | 默认 `""` | Provider 标识 |
+| `stage` | `String` | 必填 | 使用阶段 |
+| `verdict` | `String` | 必填 | 评估结论 |
+
+---
+
+## §6 Hooks 与 MCP 项目信任库（`schema_version = 1`）
+
+### 6.1 `trusted-projects.json`
+
+- 位置：`Paths::trusted_projects_json()`（`<root>/trusted-projects.json`）。
+- 顶层结构：`{ schema_version: u32 (恒为 1), entries: BTreeMap<String, TrustRecord> }`。
+- 键格式：资源域前缀 + 规范化物理项目路径：
+  - Hooks 配置：`hooks:<canonical_project_path>`（对应 `<project>/.arbitrate/hooks.toml`）
+  - MCP 配置：`mcp:<canonical_project_path>`（对应 `<project>/.arbitrate/mcp.json`）
+- `TrustRecord` 精确字段：
+
+| 字段 | 类型 | 必填 / 默认 | 语义 |
+|---|---|---|---|
+| `scope` | `String` | 必填（`"hooks"` \| `"mcp"`） | 信任资源域 |
+| `project_path` | `String` | 必填 | 规范化物理项目路径 |
+| `sha256` | `String` | 必填 | 已授权配置文件字节的 SHA-256 hex |
+| `approved_at` | `i64` | 必填 | 授权时间（Unix 秒） |
+
+- **单缓冲区不变量（防 TOCTOU）**：
+  - 校验项目级 `hooks.toml` 或 `mcp.json` 时，必须**一次读取配置文件全部字节至内存**，对**同一内存缓冲区**计算 SHA-256 并与 `TrustRecord.sha256` 比对，校验通过后**将同一缓冲区交由 TOML/JSON 解析器消费**；**严禁**校验后再从磁盘重读一次。
+- **损坏与版本异常降级策略（§1.5 安全特例 — fail-closed 优先）**：
+  - `trusted-projects.json` 发生 JSON 损坏、无法解析，或**缺失 / 非 `1` 的未知 `schema_version`** 时，同等触发 fail-closed 降级：明确输出告警并将项目信任集合降级为空集合，**绝不隐式信任**任何项目配置，也不阻塞进程启动或用户级配置；且仅在用户后续显式执行 `approve`/`reset` 等写命令时才按 `schema_version = 1` 原子重写，不静默覆写未知版本文件。
+
+### 6.2 `hooks-audit.jsonl`
+
+- 位置：`Paths::hooks_audit_log()`（`<root>/hooks-audit.jsonl`）。
+- 每行携带 `schema_version: 1`：
+
+| 字段 | 类型 | 必填 / 默认 | 语义 |
+|---|---|---|---|
+| `schema_version` | `u32` | 必填，恒为 `1` | 按行版本号 |
+| `ts` | `i64` | 必填 | 审计时间（Unix 秒） |
+| `session_id` | `String` | 必填 | 会话 ID |
+| `event` | `String` | 必填 | 触发 hook 事件名 |
+| `hook` | `String` | 必填 | Hook 名称/标识 |
+| `tool` | `String` | 默认 `""` | 关联工具名 |
+| `exit_code` | `i32` | 必填 | Hook 进程退出码 |
+| `denied` | `bool` | 必填 | 是否拒绝执行 |
+| `duration_ms` | `u64` | 必填 | 执行耗时（毫秒） |
+| `reason` | `String` | 默认 `""` | 拒绝或状态说明 |
+| `injected_bytes` | `Option<usize>` | 默认 `None` | 注入上下文的字节数 |
+
+---
+
+## §7 跨域项目身份与项目移动矩阵
+
+### 7.1 `.arbitrate/project-id`
+
+- 位置：`<canonical_cwd>/.arbitrate/project-id`。
+- 格式：独立纯文本 v1 标记，精确格式为 **`16 位小写 hex + "\n"`**（共 17 字节，仅兼容 Rust 创建）。
+
+### 7.2 跨域项目移动矩阵
+
+| 存储域 | 身份键来源 | 目录移动（重命名/迁移工作区）后行为 |
+|---|---|---|
+| `memory`（`manifest.json` / `memory.jsonl` / `archived.jsonl` / `observe-stats.json`） | 优先读取 `<canonical_cwd>/.arbitrate/project-id`；不存在时回退 `project_id(canonical_cwd)` 并在写路径下生成标记 | **记忆随目录移动**：通过 `.arbitrate/project-id` 命中原记忆目录，并在持久化写操作时将 `manifest.json.abs_path` 更新为新规范化路径 |
+| `assets` / `plans` / `checkpoints` / `subagents_index` | 锚定 `arbitrate_core::paths::project_id(canonical_cwd)`（逐字节 SHA-256 前 8 字节） | 移动后进入新路径 `<pid>` 命名空间，与旧路径隔离 |
+| `hooks` & `mcp` 项目信任记录（`trusted-projects.json`） | 键为 `"hooks:<canonical_project_path>"` 与 `"mcp:<canonical_project_path>"` | 移动后不再匹配旧路径信任条目，**强制重新信任**，绝不继承旧路径授权 |
+| 全局 `sessions/`（`<sessions-dir>/<id>.jsonl`） | 会话 ID 自包含全局存储 | 移动后仍可通过 `-resume <id>` 恢复对话历史；原路径下不再可达的本地资产由 `resolve_images` / `resolve_files`（及 `resolve_files_owned`）执行 never-error 降级注记 |
+
+---
+
+## §8 Plan Markdown 快照
+
+- 位置：`Paths::project_plans(canonical_cwd).join(format!("{slug}.md"))`（即 `<root>/projects/<pid>/plans/<slug>.md`）。
+- 文件头部（YAML frontmatter）必须包含：
+  - `schema_version: 1`
+  - `session_id`: 关联会话 ID
+  - `created_at`: Unix epoch 秒（`i64`，UTC）
+  - `source: "propose"`
+- **权威性边界**：Plan Markdown 快照仅作人类可读归档；任何会话恢复（`-resume`/`-continue`）与计划步骤状态重建均以已提交会话 transcript 为唯一权威来源。
+
+---
+
+## §9 `--no-save` 自动写入禁令矩阵与 Linux musl CI 演进计划
+
+### 9.1 `--no-save` 自动写入禁令矩阵
+
+启用 `--no-save`（CLI `-no-save`）时，程序必须保证以下 7 类持久化目标的零自动落盘语义：
+
+| 持久化目标 | `--no-save` 行为 | 允许的只读 / 内存操作 |
+|---|---|---|
+| `sessions/` 与 `SEEK_SESSIONS_DIR` | 禁止创建/追加/重写任何 `.jsonl` 或 `.lock` | 内存生成稳定会话 ID（供 OpenCode `x-opencode-session`）；`-resume`/`-continue` 走 `load_committed_prefix_readonly`（告警并越过未提交残尾，零磁盘写入） |
+| `memory`（`manifest.json`/`memory.jsonl`/`.arbitrate/project-id`/`observe-stats.json`） | 禁止注册 `memory_*` 工具、禁止 GC 与统计写盘 | 允许只读 `LoadReadOnly` 构建提示 |
+| `plans/` 快照、`skillstats`、无会话 `checkpoint` | 禁止写盘 | — |
+| `<project-dir>/assets/` | 禁止落盘图片/文档资产 | 附件走内存态或行内降解注记 |
+| `trusted-projects.json` & `hooks-audit.jsonl` | 禁止写盘（不弹窗授权、不追加审计） | 只读查询既有授权 |
+| `opencode-catalog.json` | `Catalogue::refresh` 传 `cache_path = None` | 仅在内存中发布新快照 |
+| 显式获批工具（如 `-yolo` 下 `write`/`edit`/`bash`）与已信任 hook 自身外部副作用 | 按各自权限/信任契约独立处理，不属产品自动持久化 | — |
+
+### 9.2 M2.4 / M2.5 Linux musl CI 演进计划
+
+- **M2.0–M2.3 阶段**：维持 `.github/workflows/ci.yml` 的 `cargo check --workspace --locked --target x86_64-unknown-linux-musl` 交叉编译门禁。
+- **M2.4 / M2.5 阶段**（交付首个可用 `arbitrate` CLI 二进制时）：升级 musl CI 门禁为完整链接与静态性验证：
+  1. 执行 `cargo build --bin arbitrate --locked --target x86_64-unknown-linux-musl`；
+  2. 校验生成的 ELF 产物不包含 `PT_INTERP` 段、动态段不包含 `DT_NEEDED` 依赖（确保纯静态单二进制）；
+  3. 直接运行 musl 产物执行 `-version` 冒烟检查并断言零退出码与版本输出。

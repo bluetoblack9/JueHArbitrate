@@ -90,12 +90,14 @@ impl Provider for OpenAiProvider {
                 return Err(ProviderError::Cancelled);
             }
             let body = wire::encode(request).map_err(ProviderError::Encode)?;
-            let builder = self
+            let mut builder = self
                 .transport
                 .openai_request(self.endpoint.clone(), &request.session_id)
-                .header(header::CONTENT_TYPE, "application/json")
-                .bearer_auth(&self.api_key)
-                .body(body);
+                .header(header::CONTENT_TYPE, "application/json");
+            if !self.api_key.is_empty() {
+                builder = builder.bearer_auth(&self.api_key);
+            }
+            let builder = builder.body(body);
             sse::open(builder, cancel, StreamState::default()).await
         })
     }

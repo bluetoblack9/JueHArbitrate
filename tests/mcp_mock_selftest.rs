@@ -192,3 +192,100 @@ fn stalled_peer_is_killed_and_reaped() {
         "截止时间后未及时回收"
     );
 }
+
+#[test]
+fn scripted_tools_call_dispatches_by_tool_name() {
+    let script = serde_json::json!([
+        {
+            "match_method": "tools/call",
+            "match_tool": "alpha",
+            "respond": {"jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": "from-alpha"}]}}
+        },
+        {
+            "match_method": "tools/call",
+            "match_tool": "beta",
+            "respond": {"jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": "from-beta"}]}}
+        }
+    ])
+    .to_string();
+
+    run_peer(&script, Duration::from_secs(5), |io| {
+        io.send(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "beta", "arguments": {}}
+        }))?;
+        let first = io.recv()?;
+        assert_eq!(first["id"], 10);
+        assert_eq!(first["result"]["content"][0]["text"], "from-beta");
+
+        io.send(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "alpha", "arguments": {}}
+        }))?;
+        let second = io.recv()?;
+        assert_eq!(second["id"], 11);
+        assert_eq!(second["result"]["content"][0]["text"], "from-alpha");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn reordered_tools_list_scripts_preserve_script_order() {
+    let script_ab = serde_json::json!([{
+        "match_method": "tools/list",
+        "respond": {"jsonrpc": "2.0", "result": {"tools": [{"name": "alpha"}, {"name": "beta"}]}}
+    }])
+    .to_string();
+    let script_ba = serde_json::json!([{
+        "match_method": "tools/list",
+        "respond": {"jsonrpc": "2.0", "result": {"tools": [{"name": "beta"}, {"name": "alpha"}]}}
+    }])
+    .to_string();
+
+    for (script, expected) in [
+        (script_ab, ["alpha", "beta"]),
+        (script_ba, ["beta", "alpha"]),
+    ] {
+        run_peer(&script, Duration::from_secs(5), move |io| {
+            io.send(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))?;
+            let resp = io.recv()?;
+            let names: Vec<&str> = resp["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, expected);
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn malformed_json_returns_parse_error_and_keeps_peer_alive() {
+    let script = serde_json::json!([{
+        "match_method": "initialize",
+        "respond": {"jsonrpc": "2.0", "result": {"ok": true}}
+    }])
+    .to_string();
+
+    run_peer(&script, Duration::from_secs(5), |io| {
+        writeln!(io.input, "{{not-valid-json").map_err(|e| e.to_string())?;
+        let err = io.recv()?;
+        assert!(err["id"].is_null());
+        assert_eq!(err["error"]["code"], -32700);
+
+        io.send(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "initialize"}))?;
+        let ok = io.recv()?;
+        assert_eq!(ok["id"], 2);
+        assert_eq!(ok["result"]["ok"], true);
+        Ok(())
+    })
+    .unwrap();
+}

@@ -10,13 +10,37 @@ fn main() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
-        let req: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let req: serde_json::Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => {
+                let err = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": serde_json::Value::Null,
+                    "error": {"code": -32700, "message": "Parse error"}
+                });
+                if writeln!(stdout, "{err}").is_err() || stdout.flush().is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
         let Some(id) = req.get("id") else { continue }; // notification 不回包。
         let method = req["method"].as_str().unwrap_or("");
-        let resp = if let Some(entry) = script
-            .iter()
-            .find(|e| e["match_method"].as_str() == Some(method))
-        {
+        let tool_name = req
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str());
+        let resp = if let Some(entry) = script.iter().find(|e| {
+            e["match_method"].as_str() == Some(method)
+                && match e.get("match_tool").and_then(|t| t.as_str()) {
+                    Some(expected) => tool_name == Some(expected),
+                    None => true,
+                }
+        }) {
             if entry["stall"].as_bool() == Some(true) {
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(60));
@@ -29,7 +53,8 @@ fn main() {
         } else {
             serde_json::json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Method not found"}})
         };
-        writeln!(stdout, "{resp}").unwrap();
-        stdout.flush().unwrap();
+        if writeln!(stdout, "{resp}").is_err() || stdout.flush().is_err() {
+            break;
+        }
     }
 }

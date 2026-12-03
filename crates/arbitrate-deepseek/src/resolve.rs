@@ -16,6 +16,8 @@ use crate::{Client, Error};
 
 pub type FileLoader<'a> = dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync + 'a;
 pub type FileClock<'a> = dyn Fn() -> i64 + Send + Sync + 'a;
+pub type OwnedFileLoader = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
+pub type OwnedFileClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub type UploadFuture<'a> = Pin<Box<dyn Future<Output = Result<FileObject, Error>> + Send + 'a>>;
 
 pub trait FileUploader: Send + Sync {
@@ -65,7 +67,39 @@ impl<'a> FileResolver<'a> {
             cache: Mutex::new(HashMap::new()),
         }
     }
+}
 
+/// Owned, `Send + Sync + 'static` file resolver suitable for long-lived `AgentConfig`.
+pub struct OwnedFileResolver {
+    load: Option<OwnedFileLoader>,
+    upload: Option<Arc<dyn FileUploader>>,
+    now: Option<OwnedFileClock>,
+    cache: Mutex<UploadCache>,
+}
+
+impl OwnedFileResolver {
+    pub fn new(
+        load: Option<OwnedFileLoader>,
+        upload: Option<Arc<dyn FileUploader>>,
+        now: Option<OwnedFileClock>,
+    ) -> Self {
+        Self {
+            load,
+            upload,
+            now,
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+struct ResolverParts<'a> {
+    cache: &'a Mutex<UploadCache>,
+    load: Option<&'a FileLoader<'a>>,
+    upload: Option<&'a dyn FileUploader>,
+    now: Option<&'a FileClock<'a>>,
+}
+
+impl ResolverParts<'_> {
     async fn materialize(
         &self,
         part: &mut FilePart,
@@ -148,13 +182,13 @@ fn is_expired(expires_at: i64, now: i64) -> bool {
     expires_at > 0 && now >= expires_at
 }
 
-/// Return a request copy, keeping live IDs and annotating unusable attachments in-band.
-pub async fn resolve_files(
+async fn resolve_messages_with(
     messages: &[Message],
-    resolver: Option<&FileResolver<'_>>,
+    parts: Option<ResolverParts<'_>>,
     cancel: &mut watch::Receiver<bool>,
 ) -> Vec<Message> {
-    let now = resolver
+    let now = parts
+        .as_ref()
         .and_then(|resolver| resolver.now)
         .map_or_else(unix_seconds, |clock| clock());
     let mut output = messages.to_vec();
@@ -164,7 +198,7 @@ pub async fn resolve_files(
                 message.files.push(part);
                 continue;
             }
-            let result = match resolver {
+            let result = match &parts {
                 Some(resolver) => resolver.materialize(&mut part, now, cancel).await,
                 None => Err("no file resolver wired".into()),
             };
@@ -182,6 +216,36 @@ pub async fn resolve_files(
         }
     }
     output
+}
+
+/// Return a request copy, keeping live IDs and annotating unusable attachments in-band.
+pub async fn resolve_files(
+    messages: &[Message],
+    resolver: Option<&FileResolver<'_>>,
+    cancel: &mut watch::Receiver<bool>,
+) -> Vec<Message> {
+    let parts = resolver.map(|resolver| ResolverParts {
+        cache: &resolver.cache,
+        load: resolver.load,
+        upload: resolver.upload,
+        now: resolver.now,
+    });
+    resolve_messages_with(messages, parts, cancel).await
+}
+
+/// Return a request copy using an owned resolver, keeping live IDs and annotating failures in-band.
+pub async fn resolve_files_owned(
+    messages: &[Message],
+    resolver: Option<&OwnedFileResolver>,
+    cancel: &mut watch::Receiver<bool>,
+) -> Vec<Message> {
+    let parts = resolver.map(|resolver| ResolverParts {
+        cache: &resolver.cache,
+        load: resolver.load.as_deref().map(|load| load as &FileLoader<'_>),
+        upload: resolver.upload.as_deref(),
+        now: resolver.now.as_deref().map(|clock| clock as &FileClock<'_>),
+    });
+    resolve_messages_with(messages, parts, cancel).await
 }
 
 /// Clear document attachments on a copy, preserving text and other fields.

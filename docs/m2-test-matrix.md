@@ -1,0 +1,90 @@
+# M2 测试矩阵与事件/CLI 投影覆盖规范
+
+本文档将 [M2 场景清单](m2-scenarios.md)、`tests/event_fixtures.rs` 全部 15 类内部事件与 `arbitrate -p -json` 10 类公开 NDJSON 输出精确映射到 M2.1–M2.5 的责任 crate、测试文件与强制断言，供各批次直接实施与门禁核对。
+
+- 上游场景清单：[docs/m2-scenarios.md](m2-scenarios.md)
+- 持久化契约事实源：[docs/m2-state-schema.md](m2-state-schema.md)
+- 内部事件基准：`tests/event_fixtures.rs` 与 `tests/fixtures/events/*.jsonl`
+- 测试底座：`tests/support/mod.rs`（`TempRoot`、`FsEntry`、`snapshot_tree`、`ScriptedRunner`、`mock_http`）与 `src/bin/mcp-mock.rs`
+
+---
+
+## 表 1：`docs/m2-scenarios.md` `#1`–`#12` 完整场景映射表
+
+> 注：下表“目标测试文件”列为各阶段在对应 crate 或根包下新增/扩展的规划测试文件路径，实际运行以对应批次交付为准。
+
+| 场景编号 | `docs/m2-scenarios.md` 场景摘要 | 目标批次 | 责任 crate | 目标测试文件 | 核心断言与替身要求 |
+|---|---|---|---|---|---|
+| `#1` | session：新建→首行元数据→流式追加→重启→resume 重物化（含图片/文档资产按名引用） | M2.1（批 A）<br>M2.3（批 C 联动） | `arbitrate-state`<br>（`arbitrate-agent` 联动） | `crates/arbitrate-state/tests/session.rs` | 1. **全生命周期独占锁与 `create()` 同 ID 双场景**：① 两进程争用测试——进程 A 在 `create()` 或 `append_message` 与 `TurnEnd` `save_atomic` 之间持 `<id>.lock` 期间，进程 B 用同一 ID 调用 `create`/`open_for_resume` 立即被 `SessionError::Locked` 拒绝；释放后 `<id>.lock` 文件保留不删除；② 锁内判重与首行原子发布——进程 A `create()` 原子发布完整首行并释放锁后，再用同一 ID 调用 `create()` 必须被 `SessionError::AlreadyExists` 拒绝且原有会话字节不变。<br>2. **`save_atomic` 后句柄不复用**：多轮端到端测试验证 Turn 1 `append_message` → `save_atomic` → Turn 2 `append_message` → 无锁 `read_messages_page` 立即可见 Turn 2 消息 → Turn 2 `save_atomic` → 释放句柄后重启 `load`/`open_for_resume` 完整恢复两轮消息。<br>3. **`open_for_resume` 清理未提交尾段**：截断/未提交尾段原子截断回退至 `committed_message_count`；重物化 `DiskImageRef`/`DiskFileRef`（恢复 `ToolCall.index = None`，不落盘 `ImagePart::url`）。 |
+| `#2` | session：continue 取最近更新；-list 输出；no-save 不落盘 | M2.1（批 A 单元）<br>M2.4 / M2.5（批 D 端到端） | `arbitrate-state`<br>`arbitrate`（CLI 根包） | `crates/arbitrate-state/tests/session_nosave.rs`<br>`tests/cli_session_nosave.rs` | 1. `-continue` 精确挑选 `updated_at` 最近会话；`-list` 按约定格式输出会话列表。<br>2. **`--no-save` 无盘验收（三处 `snapshot_tree` 同时对照 + 分支实际执行断言）**：必须同时对 **`$SEEK_HOME`**（覆盖 `projects/<pid>/assets/`、`plans/`、`checkpoints/`、`memory/`、`trusted-projects.json`、`hooks-audit.jsonl`、`opencode-catalog.json`、`skillstats` 与默认 `sessions/`）、**`SEEK_SESSIONS_DIR`**、以及**项目元数据目录 `<canonical_project>/.arbitrate`**（覆盖 `.arbitrate/project-id` 等项目标记）做 `snapshot_tree` 前后对照，并显式区分两类基线职责，防止配置被静默跳过导致的假通过：<br>   - **(a) 初始不存在基线（验证启动与运行零建目录）**：经 `TempRoot::seek_home_uncreated_env()` 与 `TempRoot::seek_sessions_dir_uncreated_env()` 注入（且项目下无 `.arbitrate` 目录），构造含**图片/文档附件引用输入**并启用 **OpenCode 目录刷新**（`Catalogue::refresh` `cache_path = None`）的 Rust 替身；断言 **(i) OpenCode mock HTTP 端确实收到目录刷新请求**（证明刷新分支实际运行），且 **(ii) 运行前后三处 `snapshot_tree` 均为 `None`**（杜绝静默创建任何空目录、项目标记、附件或 `opencode-catalog.json`）。<br>   - **(b) 既有数据 + 已匹配信任授权基线（验证 hooks / MCP / OpenCode 三分支真实执行且零自动写盘）**：经 `TempRoot::seek_home_env()`、`TempRoot::seek_sessions_dir_env()` 与预置 `<canonical_project>/.arbitrate` 预置既有会话 `.jsonl`（含 `--no-save -resume` 未提交残尾）、既有记忆、过期 `opencode-catalog.json`，以及项目级 `hooks.toml` 与 `mcp.json`，**同时在 `trusted-projects.json` 中预置与二者字节 SHA-256 精确匹配的 `"hooks:<canonical_project_path>"` 与 `"mcp:<canonical_project_path>"` 授权记录**；驱动含图片/文档附件引用输入的 `--no-save` 运行，必须同时断言：<br>     1. **Hook 分支确实执行**（例如 `pre_prompt_inject` 注入文本出现在 mock provider 收到的出站请求中，或外部旁路探针观测到执行）；<br>     2. **MCP 分支确实连接并生效**（`mcp-mock` / 连接替身实际收到 `initialize` 与 `tools/list` 请求，且模型工具列表包含发现的 MCP 工具）；<br>     3. **OpenCode 目录刷新分支确实执行**（mock HTTP 端实际收到 catalog 刷新请求）；<br>     4. **三处零落盘**：上述三分支与附件输入全部执行后，运行前后 `$SEEK_HOME`、`SEEK_SESSIONS_DIR`、`<canonical_project>/.arbitrate` 三处 `snapshot_tree` 的目录树、空目录与所有文件原始字节完全一致（`hooks-audit.jsonl` 无追加、`trusted-projects.json` 无重写、`opencode-catalog.json` 字节不变、`assets/` 无新增、`load_committed_prefix_readonly` 告警并越过未提交残尾且零磁盘写入）。 |
+| `#3` | memory/soul：写入→decay-GC→重启读取；soul ~500 token 上限（M5 dream 接线） | M2.1（批 A）<br>M2.3（批 C 联动） | `arbitrate-state`<br>（`arbitrate-agent`） | `crates/arbitrate-state/tests/memory_soul.rs` | 1. 验证 `manifest.json`、`memory.jsonl`、`archived.jsonl`、`observe-stats.json` 读写与原子更新；`pinned: true` 免疫 decay-GC，陈旧条目按阈值归档至 `archived.jsonl` 并在重启后精确重读。<br>2. 验证 `soul.md` YAML frontmatter `schema_version: 1`、保留 `## Stable` / `## Pending` 及用户自定义段落、强制执行 ~500 token 上限（M5 dream 生产接线边界预留）。 |
+| `#4` | checkpoint：创建/restore/prune；keep-checkpoints 跨 session 保留；undo/redo | M2.1（批 A）<br>M2.2（批 B 注入）<br>M2.4 / M2.5（批 D CLI） | `arbitrate-state`<br>`arbitrate-tools`<br>`arbitrate` | `crates/arbitrate-state/tests/checkpoint.rs`<br>`crates/arbitrate-tools/tests/snapshotter.rs`<br>`tests/cli_checkpoint.rs` | 1. 验证固定目录 `Paths::session_checkpoint_dir(canonical_cwd, sid)` 写入 `checkpoints.jsonl` 与 `checkpoints/index.jsonl`（`ZeroSHA = "0"` 表示不存在，blob 落 `checkpoints/blobs/sha256/<aa>/<bb>/<rest>`）。<br>2. 验证 `ScriptedRunner` 驱动的 Git checkpoint 创建/restore/prune、`keep-checkpoints` 跨 session 保留、以及 File CAS `undo`/`redo` 往返与恢复。 |
+| `#5` | plan 快照：transcript 重建（analyze 拒写/approve 执行/resume 重建） | M2.1（批 A）<br>M2.3（批 C） | `arbitrate-state`<br>`arbitrate-agent` | `crates/arbitrate-state/tests/plan_snapshot.rs`<br>`crates/arbitrate-agent/tests/plan_mode.rs` | 1. `PlanAnalyze` 阶段拒绝所有写/破坏性工具；仅 `PlanProposalApproved` 后切换执行。<br>2. `<root>/projects/<pid>/plans/<slug>.md` 含 `schema_version: 1`、`session_id`、`created_at`、`source: "propose"`；验证篡改/删改快照 Markdown 后 `-resume` 仍严格以已提交 transcript 重建计划状态。 |
+| `#6` | 损坏输入：截断 JSONL、未知 schema 版本、非法首行 → 明确报错不静默置空 | M2.1（批 A） | `arbitrate-state` | `crates/arbitrate-state/tests/corruption.rs` | 1. 逐项覆盖 §2.6 四入口（`load` / `load_committed_prefix_readonly` / `open_for_resume` / `read_messages_page`）对非法首行、未知 `schema_version`、`committed_message_count` 越界、已提交前缀坏行、未提交尾段完整行/截断半行的差异化契约。<br>2. 覆盖 `memory.jsonl` 超 `4 MiB` 单行上限与非法 JSON/未知版本、`soul.md` 未知 `schema_version`、`.stats.jsonl` 坏行计入损坏计数、`trusted-projects.json` 损坏降级为空集合并告警（绝不隐式信任）。 |
+| `#7` | 资产：缺失引用报错；名穿越（../、分隔符）拒绝；32MiB 上限；原子写失败恢复 | M2.1（批 A） | `arbitrate-state` | `crates/arbitrate-state/tests/assets.rs` | 1. 缺失本地资产引用明确报错（与消息发送层 `resolve_images`/`resolve_files` never-error 降级区隔清楚）。<br>2. 资产名含 `..`、`/`、`\` 等路径穿越字符一律拒绝。<br>3. 图片超 `32 MiB` / 文档超 `100 MiB` 上限拒绝写入；模拟原子写 `rename`/临时文件失败时原资产与目录保持一致且清理 `.tmp`。 |
+| `#8` | 项目标识：规范化路径稳定、项目隔离、无旧哈希兼容 | M2.1（批 A） | `arbitrate-state`<br>（协同 `arbitrate-core`） | `crates/arbitrate-state/tests/project_identity.rs` | 1. 经 `canonical_project_root`（含 symlink、`..`、Windows `\\?\` 剥离）验证 `project_id` 跨别名稳定性与不同项目隔离性。<br>2. 验证 `.arbitrate/project-id` 精确格式 `16 hex + "\n"`、无 `~/.seek`/`.seek` 旧哈希兼容。<br>3. 验证 §7 项目移动矩阵：记忆随 `.arbitrate/project-id` 移动并更新 `manifest.json.abs_path`；`assets`/`plans`/`checkpoints`/`subagents_index` 与 `hooks`/`mcp` 信任记录锚定新路径哈希并强制重新信任。 |
+| `#9` | 权限：双轴全组合矩阵；拒绝即工具结果；子代理收紧（M4） | M2.2（批 B） | `arbitrate-tools` | `crates/arbitrate-tools/tests/permission.rs` | 1. 覆盖 **`Preference(Deny / Ask / Yolo) × Workflow(None / PlanAnalyze / PlanExecute)`** 双轴正交全组合矩阵（Workflow 冲突时恒优先于 Preference），覆盖 7 类 `Kind`（`bash`/`write`/`edit`/`read`/`memory_remember`/`skill_install`/`git`）与 `ApprovalCallback`（`AllowOnce` / `AllowKindForSession` / `Deny`）。<br>2. 断言权限拒绝映射为正常工具结果（`ToolExecEnd { err: null, result: "...permission denied..." }`，与 `tests/event_fixtures.rs` 一致）而非中止代理循环。<br>3. 验证 `PlanAnalyze` 拒写且被拒 `bash`/`git` 子进程零启动（`ScriptedRunner::assert_zero_calls`）、单缓冲区信任门控（`trusted-projects.json` + `hooks-audit.jsonl`）；M4 子代理 `tighten` 收紧契约入口预留。 |
+| `#10` | 工具：24 静态工具注册裁剪；-tools 白名单未知名 exit 2；MCP schema 冻结 | M2.2（批 B）<br>M2.4 / M2.5（批 D CLI） | `arbitrate-tools`<br>`arbitrate`（CLI） | `crates/arbitrate-tools/tests/registry_mcp.rs`<br>`tests/cli_tools_whitelist.rs` | 1. 验证 24 个静态内建工具注册与按模型/模式（如 plan/`--no-save`）裁剪后的确定性 `Vec<ToolSpec>` 顺序。<br>2. CLI `-tools` 传入未知工具名（并逐一覆盖 M4 四保留名 `agent`/`enter_worktree`/`exit_worktree`/`schedule_wakeup`）时向 stderr 输出明确错误并返回 **exit 2**。<br>3. **`mcptool` `NoPrefix` M4 四保留名守卫**：当 `prefix = false` 时，MCP 宣告 `agent`/`enter_worktree`/`exit_worktree`/`schedule_wakeup` 或已注册重名均强制回退 `<server>__<tool>`，绝不占用裸名。<br>4. **`mcp-mock` 乱序与分发测试**：使用 `src/bin/mcp-mock.rs` 验证 `tools/list` 不同顺序脚本仍产出确定性排序与跨启动字节一致的冻结 schema、`match_tool` 按名分发及坏 JSON `-32700` 恢复。 |
+| `#11` | distill 基础能力：mock provider 提炼→写入→重启读取 | M2.3（批 C） | `arbitrate-agent`<br>（依赖 `arbitrate-state`） | `crates/arbitrate-agent/tests/distill.rs` | 1. 使用 `mock_http` 替身驱动 distill / observe 管线从历史对话提炼候选记忆并写入 `memory.jsonl` 与 `observe-stats.json`。<br>2. 释放上下文后重启重新读取 `memory.jsonl`，断言提炼结果、元数据与统计计数完整保留。 |
+| `#12` | -install：Windows PATH 幂等/错误、非 Windows 拒绝、无 key 短路（pathop 替身） | M2.4 / M2.5（批 D） | `arbitrate`（CLI）<br>（依赖 `arbitrate-core::pathop`） | `tests/cli_install.rs` | 1. 在无任何 API key 环境变量下执行 `-install` 短路进入安装逻辑（不触发 provider 初始化报错）。<br>2. 非 Windows 平台返回明确拒绝信息（`install: adding ... to PATH is only supported on Windows`）并退出码 `1`。<br>3. Windows 逻辑经 `arbitrate_core::pathop::WindowsBackend` 内存替身验证重复执行幂等、已写注册表但进程 PATH 失败的 `PathopError::ProcessPathUpdate` 部分成功恢复、以及后端拒绝报错（不改动真实注册表或 PATH）。 |
+
+---
+
+## 表 2：15 类内部事件（`tests/event_fixtures.rs`）全量覆盖映射表
+
+`tests/event_fixtures.rs` 冻结了全部 15 类内部事件 `KINDS`。既有 4 份 M0 fixture（`tests/fixtures/events/{plain-text,tool-call,permission-denied,plan}.jsonl`）共覆盖 **11 类**事件；缺失的 **4 类**事件（`ToolDelta`、`ErrorEvent`、`PlanProposalAdjustRequested`、`PlanProposalCancelled`）必须在 **M2.3（批 C，`arbitrate-agent`）** 显式补充测试，并在测试中**断言 M0 fixture 与批 C 新增测试的合并覆盖集合严格等于 `tests/event_fixtures.rs` 的全部 15 类 `KINDS`**。
+
+| 序号 | 内部事件 `kind`（严格匹配 `KINDS`） | `tests/event_fixtures.rs` `required_fields` | M0 Fixture 覆盖情况 | 批 C（`arbitrate-agent`）补充测试与核心断言 |
+|---|---|---|---|---|
+| 1 | `AgentStart` | `[]` | 已覆盖（4 份全含） | `arbitrate-agent` 循环启动首事件断言 |
+| 2 | `AgentEnd` | `[]` | 已覆盖（4 份全含，含 `turns`, `tool_calls`） | `arbitrate-agent` 循环结束尾事件断言 |
+| 3 | `TurnStart` | `["index"]` | 已覆盖（4 份全含） | 多轮驱动验证 `index` 递增 |
+| 4 | `TurnEnd` | `["index"]` | 已覆盖（`plain-text`/`tool-call`/`permission-denied`） | 每轮结束触发提交边界并携带 `index` |
+| 5 | `MessageStart` | `[]` | 已覆盖（`plain-text`） | 流式消息开始事件断言 |
+| 6 | `MessageDelta` | `["delta", "reasoning"]` | 已覆盖（`plain-text`、`tool-call`） | 分别覆盖 `reasoning: false`（正文）与 `reasoning: true`（推理） |
+| 7 | `MessageEnd` | `[]` | 已覆盖（`plain-text`/`tool-call`/`permission-denied`） | 携带或不携带 `has_tool_calls` 结束标记 |
+| 8 | `ToolExecStart` | `["call_id", "name"]` | 已覆盖（`tool-call`/`permission-denied`/`plan`） | 工具执行开始，含 `call_id`、`name`、`args` |
+| 9 | `ToolDelta` | `[]` | **M0 未覆盖（缺失 1/4）** | **批 C 必补（`crates/arbitrate-agent/tests/events_coverage.rs`）**：驱动实现 `StreamingTool` 的 `think` 工具，断言在 `ToolExecStart` 与 `ToolExecEnd` 之间发射增量 `ToolDelta` 事件 |
+| 10 | `ToolExecEnd` | `["call_id", "name"]` | 已覆盖（`tool-call`/`permission-denied`/`plan`） | 正常结果与权限拒绝均保持 `err: null`（`permission denied` 写入 `result`） |
+| 11 | `ErrorEvent` | `[]` | **M0 未覆盖（缺失 2/4）** | **批 C 必补（`crates/arbitrate-agent/tests/events_coverage.rs`）**：驱动流中断、未确认孤儿 `tool_calls` 或 `finish_reason == "length"` 截断场景，断言发射 `ErrorEvent`（且孤儿 `tool_calls` 不提交历史） |
+| 12 | `PlanProposalApproved` | `["steps"]` | 已覆盖（`plan.jsonl`） | `AskUserCallback` 批准后发射并进入执行 |
+| 13 | `PlanProposalAdjustRequested` | `[]` | **M0 未覆盖（缺失 3/4）** | **批 C 必补（`crates/arbitrate-agent/tests/events_coverage.rs`）**：注入 `AskUserCallback` 返回 `adjust`（附调整意见），断言发射 `PlanProposalAdjustRequested` 且保持 `PlanAnalyze` |
+| 14 | `PlanProposalCancelled` | `[]` | **M0 未覆盖（缺失 4/4）** | **批 C 必补（`crates/arbitrate-agent/tests/events_coverage.rs`）**：注入 `AskUserCallback` 返回 `cancel`，断言发射 `PlanProposalCancelled`、清空计划审批状态并退出 `PlanAnalyze` |
+| 15 | `PlanStepUpdated` | `["steps", "current_idx"]` | 已覆盖（`plan.jsonl`） | 步骤推进与状态迁移断言 |
+
+- **全量覆盖门禁断言**：批 C 测试套件须读取 `tests/fixtures/events/*.jsonl` 收集的 11 类事件，与批 C 运行时捕获的事件 `BTreeSet` 求并集，显式 `assert_eq!` 该并集严格等于 `tests/event_fixtures.rs` 中定义的全部 15 类 `KINDS`（不多不少）。
+
+---
+
+## 表 3：10 类 CLI 公开 NDJSON 投影映射表（`arbitrate -p -json`）
+
+在批 D & M2.5（`arbitrate -p -json` 无头 JSON 输出模式）中，内部代理事件向 stdout 单行 JSON（NDJSON）的投影遵循以下严格契约：
+
+| 序号 | CLI stdout NDJSON `type` | 对应内部事件来源 | stdout NDJSON 字段形状 | 责任批次 & 测试定位 |
+|---|---|---|---|---|
+| 1 | `agent_start` | `AgentStart` | `{"type":"agent_start"}`（可附带会话元数据字段，如 `session_id`） | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
+| 2 | `turn_start` | `TurnStart { index }` | `{"type":"turn_start","index":<usize>}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
+| 3 | `text_delta` | `MessageDelta { delta, reasoning: false }` | `{"type":"text_delta","delta":"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
+| 4 | `reasoning_delta` | `MessageDelta { delta, reasoning: true }` | `{"type":"reasoning_delta","delta":"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
+| 5 | `tool_start` | `ToolExecStart { call_id, name, args }` | `{"type":"tool_start","call_id":"...","name":"...","args":"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
+| 6 | `tool_delta` | `ToolDelta` | `{"type":"tool_delta","call_id":"...","name":"...","delta":"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
+| 7 | `tool_end` | `ToolExecEnd { call_id, name, result, err }` | `{"type":"tool_end","call_id":"...","name":"...","result":...,"err":null\|"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
+| 8 | `turn_end` | `TurnEnd { index, tool_calls }` | `{"type":"turn_end","index":<usize>,"tool_calls":<u64>}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
+| 9 | `agent_end` | `AgentEnd { turns, tool_calls }` | `{"type":"agent_end","turns":<u64>,"tool_calls":<u64>}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
+| 10 | `error` | `ErrorEvent` / 运行时致命错误 | `{"type":"error","message":"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
+
+### 投影隐藏与流/退出码隔离规则
+
+1. **隐藏不发射事件**：以下 6 类内部事件**不得**作为独立 CLI stdout NDJSON 行发射：
+   - `MessageStart`
+   - `MessageEnd`
+   - `PlanProposalApproved`
+   - `PlanProposalAdjustRequested`
+   - `PlanProposalCancelled`
+   - `PlanStepUpdated`
+   （`MessageDelta { delta, reasoning }` 固定按 `reasoning` 布尔值拆分为 `text_delta` 或 `reasoning_delta`；计划审批与步骤更新通过内部工具结果与状态持久化体现，不产生独立 stdout 行。）
+2. **stdout / stderr 严格隔离**：
+   - `stdout` 仅允许逐行输出合法的上述 10 类 NDJSON 对象，严禁混入日志、banner、进度提示或恢复告警。
+   - 所有诊断日志、`load_committed_prefix_readonly` / `open_for_resume` 告警与 CLI 报错详情**仅输出到 `stderr`**。
+3. **非零退出码语义**：
+   - 发生致命错误或 `ErrorEvent` 导致运行失败时：向 `stdout` 发射 `{"type":"error", ...}`，向 `stderr` 输出诊断文本，并返回非零退出码（运行时错误返回 `1`；参数/工具白名单错误如未知 `-tools` 返回 `2`）。
