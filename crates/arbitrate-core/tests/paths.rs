@@ -175,10 +175,14 @@ fn project_mcp_json_lives_under_dot_arbitrate() {
 }
 
 #[test]
-fn normalize_canonical_path_strips_windows_verbatim_prefixes() {
+fn normalize_canonical_path_strips_only_win32_equivalent_verbatim_prefixes() {
     assert_eq!(
         normalize_canonical_path(Path::new(r"\\?\C:\Users\dev\repo")),
         PathBuf::from(r"C:\Users\dev\repo")
+    );
+    assert_eq!(
+        normalize_canonical_path(Path::new(r"\\?\C:\")),
+        PathBuf::from(r"C:\")
     );
     assert_eq!(
         normalize_canonical_path(Path::new(r"\\?\UNC\server\share\repo")),
@@ -188,6 +192,118 @@ fn normalize_canonical_path_strips_windows_verbatim_prefixes() {
         normalize_canonical_path(Path::new("/private/tmp/repo")),
         PathBuf::from("/private/tmp/repo")
     );
+
+    // 尾随点或空格的合法 NTFS 目录在普通 Win32 路径下会被截尾指向同名普通目录，必须保留 verbatim 前缀
+    for preserved in [
+        r"\\?\C:\Users\dev\repo.",
+        r"\\?\C:\Users\dev\repo ",
+        r"\\?\C:\Users\dev.\repo",
+        r"\\?\C:\Users\dev \repo",
+        r"\\?\UNC\server\share\repo.",
+        r"\\?\UNC\server\share\repo ",
+        // Win32 保留设备名在去前缀后会路由至 DOS 设备而非目录，必须保留 verbatim 前缀
+        r"\\?\C:\Users\dev\NUL\repo",
+        r"\\?\C:\Users\dev\com1.dir",
+        r"\\?\C:\Users\dev\lpt9",
+        // 非盘符/非 UNC 的卷 GUID 路径去前缀后会变成非法相对路径，必须保留
+        r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\repo",
+    ] {
+        assert_eq!(
+            normalize_canonical_path(Path::new(preserved)),
+            PathBuf::from(preserved),
+            "must preserve verbatim prefix for {preserved}"
+        );
+    }
+
+    // 超长路径（>= 248 UTF-16 单元，逼近 Win32 MAX_PATH）保留 verbatim 前缀避免后续拼接失效
+    let long_verbatim = format!(r"\\?\C:\{}", "a".repeat(250));
+    assert_eq!(
+        normalize_canonical_path(Path::new(&long_verbatim)),
+        PathBuf::from(&long_verbatim)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn canonical_project_root_preserves_verbatim_for_trailing_dot_and_space_dirs() {
+    use std::ffi::OsStr;
+
+    struct CleanupVerbatim {
+        base: PathBuf,
+        verbatim_dirs: Vec<PathBuf>,
+    }
+    impl Drop for CleanupVerbatim {
+        fn drop(&mut self) {
+            for dir in &self.verbatim_dirs {
+                let _ = std::fs::remove_dir_all(dir);
+                let _ = std::fs::remove_dir(dir);
+            }
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!(
+        "arbitrate-paths-win-verbatim-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let base_canonical = std::fs::canonicalize(&base).unwrap();
+    let base_text = base_canonical.to_str().unwrap();
+    assert!(
+        base_text.starts_with(r"\\?\"),
+        "expected canonicalized Windows path to have verbatim prefix, got {base_text}"
+    );
+
+    let normal_dir = base_canonical.join("repo");
+    let dot_dir = PathBuf::from(format!(r"{base_text}\repo."));
+    let space_dir = PathBuf::from(format!(r"{base_text}\repo "));
+    let _guard = CleanupVerbatim {
+        base: base.clone(),
+        verbatim_dirs: vec![dot_dir.clone(), space_dir.clone()],
+    };
+
+    std::fs::create_dir_all(&normal_dir).unwrap();
+    std::fs::create_dir_all(&dot_dir).unwrap();
+    std::fs::create_dir_all(&space_dir).unwrap();
+
+    let normal_mcp = project_mcp_json(&normal_dir);
+    let dot_mcp = project_mcp_json(&dot_dir);
+    let space_mcp = project_mcp_json(&space_dir);
+    std::fs::create_dir_all(normal_mcp.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(dot_mcp.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(space_mcp.parent().unwrap()).unwrap();
+    std::fs::write(&normal_mcp, b"normal").unwrap();
+    std::fs::write(&dot_mcp, b"trailing-dot").unwrap();
+    std::fs::write(&space_mcp, b"trailing-space").unwrap();
+
+    let resolved_normal = canonical_project_root(&normal_dir).unwrap();
+    let resolved_dot = canonical_project_root(&dot_dir).unwrap();
+    let resolved_space = canonical_project_root(&space_dir).unwrap();
+
+    // 普通安全目录可安全剥离 \\?\
+    assert!(!resolved_normal.to_str().unwrap().starts_with(r"\\?\"));
+    // 尾随点与尾随空格目录必须保留 \\?\，且读取各自 .arbitrate/mcp.json 不串目录
+    assert!(resolved_dot.to_str().unwrap().starts_with(r"\\?\"));
+    assert!(resolved_space.to_str().unwrap().starts_with(r"\\?\"));
+    assert_eq!(resolved_dot.file_name(), Some(OsStr::new("repo.")));
+    assert_eq!(resolved_space.file_name(), Some(OsStr::new("repo ")));
+
+    assert_eq!(
+        std::fs::read(project_mcp_json(&resolved_normal)).unwrap(),
+        b"normal"
+    );
+    assert_eq!(
+        std::fs::read(project_mcp_json(&resolved_dot)).unwrap(),
+        b"trailing-dot"
+    );
+    assert_eq!(
+        std::fs::read(project_mcp_json(&resolved_space)).unwrap(),
+        b"trailing-space"
+    );
+
+    assert_ne!(project_id(&resolved_normal), project_id(&resolved_dot));
+    assert_ne!(project_id(&resolved_normal), project_id(&resolved_space));
+    assert_ne!(project_id(&resolved_dot), project_id(&resolved_space));
 }
 
 #[test]

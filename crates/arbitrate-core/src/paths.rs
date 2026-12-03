@@ -76,26 +76,106 @@ pub fn project_mcp_json(abs_project: &Path) -> PathBuf {
     abs_project.join(ROOT_DIR_NAME).join("mcp.json")
 }
 
-/// 剥离 Windows `std::fs::canonicalize` 产生的 `\\?\` 与 `\\?\UNC\` 逐字前缀，
-/// 避免与常规绝对路径在 `project_id` 逐字节哈希时产生不同标识。
+/// Win32 普通目录路径的保守 UTF-16 安全长度上限（低于 MAX_PATH=260，为 `.arbitrate/...` 留余量）。
+const WIN32_SAFE_DIR_MAX_UTF16: usize = 248;
+
+fn is_win32_reserved_device_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
+}
+
+fn is_win32_safe_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.ends_with('.')
+        && !segment.ends_with(' ')
+        && !segment.contains('/')
+        && !segment.contains(':')
+        && !is_win32_reserved_device_name(segment)
+}
+
+fn all_win32_safe_segments(rest: &str) -> bool {
+    if rest.is_empty() {
+        return true;
+    }
+    // 保留尾部单反斜杠（如根盘符之后），但拒绝空段与任何非 Win32 等价段。
+    let trimmed = rest.strip_suffix('\\').unwrap_or(rest);
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.split('\\').all(is_win32_safe_segment)
+}
+
+/// 仅在确认普通 Win32 路径与 verbatim 路径语义等价时，剥离 Windows `std::fs::canonicalize`
+/// 产生的 `\\?\`（盘符路径）或 `\\?\UNC\` 前缀，避免与常规绝对路径在 `project_id` 逐字节哈希时漂移。
+///
+/// 对含尾随点/尾随空格的 NTFS 目录名、Win32 保留设备名、卷 GUID 路径或超长路径，
+/// 必须原样保留 verbatim 前缀，防止普通 Win32 API 截尾或重定向到同名普通目录。
 pub fn normalize_canonical_path(path: &Path) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path.to_path_buf();
     };
     if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{unc}"));
+        let mut parts = unc.splitn(3, '\\');
+        let Some(server) = parts.next() else {
+            return path.to_path_buf();
+        };
+        let Some(share) = parts.next() else {
+            return path.to_path_buf();
+        };
+        let rest = parts.next().unwrap_or("");
+        if !is_win32_safe_segment(server)
+            || !is_win32_safe_segment(share)
+            || !all_win32_safe_segments(rest)
+        {
+            return path.to_path_buf();
+        }
+        let candidate = format!(r"\\{unc}");
+        if candidate.encode_utf16().count() >= WIN32_SAFE_DIR_MAX_UTF16 {
+            return path.to_path_buf();
+        }
+        return PathBuf::from(candidate);
     }
     if let Some(local) = text.strip_prefix(r"\\?\") {
+        let bytes = local.as_bytes();
+        let has_drive_root = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        if !has_drive_root {
+            return path.to_path_buf();
+        }
+        let rest = &local[3..];
+        if !all_win32_safe_segments(rest)
+            || local.encode_utf16().count() >= WIN32_SAFE_DIR_MAX_UTF16
+        {
+            return path.to_path_buf();
+        }
         return PathBuf::from(local);
     }
     path.to_path_buf()
 }
 
-/// 将工作目录解析为规范化物理路径（解析符号链接与 `..`，并去除 Windows 逐字前缀）。
+/// 将工作目录解析为规范化物理路径（解析符号链接与 `..`，并仅在确认语义等价时去除 Windows 逐字前缀）。
 /// M2 所有项目域调用方在首次进入项目时调用一次，再传入 `project_id` / `Paths::project_*`。
 pub fn canonical_project_root(path: &Path) -> std::io::Result<PathBuf> {
     let canonical = std::fs::canonicalize(path)?;
-    Ok(normalize_canonical_path(&canonical))
+    let candidate = normalize_canonical_path(&canonical);
+    if candidate != canonical {
+        match std::fs::canonicalize(&candidate) {
+            Ok(roundtripped) if roundtripped == canonical => return Ok(candidate),
+            _ => return Ok(canonical),
+        }
+    }
+    Ok(canonical)
 }
 
 /// 已解析根下的全部路径组合。
