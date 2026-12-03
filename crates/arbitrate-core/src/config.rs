@@ -318,7 +318,7 @@ pub fn path() -> Result<PathBuf, ConfigError> {
 
 /// 从指定路径加载。文件不存在 → 默认 Config；读/解析/schema 错误 → 报错。
 pub fn load_from(path: &Path) -> Result<Config, ConfigError> {
-    let data = match std::fs::read(path) {
+    let data = match file_operation(|| std::fs::read(path)) {
         Ok(d) => d,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
         Err(e) => {
@@ -426,7 +426,7 @@ pub fn save_to(path: &Path, cfg: &Config) -> Result<(), ConfigError> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = file_operation(|| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(ConfigError::Write {
             path: path.to_path_buf(),
@@ -439,4 +439,98 @@ pub fn save_to(path: &Path, cfg: &Config) -> Result<(), ConfigError> {
 /// 读真实环境的薄包装（不直接测试）。
 pub fn save(cfg: &Config) -> Result<(), ConfigError> {
     save_to(&path()?, cfg)
+}
+
+#[cfg(any(windows, test))]
+fn retry_windows_file_operation<T>(
+    mut operation: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    // Replacing an open destination can briefly deny reads or competing renames
+    // on Windows. Keep the atomic rename and retry only its sharing/access errors.
+    // Persistent permission failures retain their last OS error after at most
+    // 100 ms of sleep; other errors (including NotFound) return immediately.
+    let mut retries = 0;
+    loop {
+        match operation() {
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32)) && retries < 20 => {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
+
+fn file_operation<T>(operation: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(windows)]
+    {
+        retry_windows_file_operation(operation)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut operation = operation;
+        operation()
+    }
+}
+
+#[cfg(test)]
+mod windows_file_retry_tests {
+    use super::retry_windows_file_operation;
+    use std::io;
+
+    #[test]
+    fn recovers_from_transient_windows_access_and_sharing_errors() {
+        let mut errors = [5, 32].into_iter();
+        let bytes = retry_windows_file_operation(|| match errors.next() {
+            Some(code) => Err(io::Error::from_raw_os_error(code)),
+            None => Ok(b"complete config".to_vec()),
+        })
+        .unwrap();
+        assert_eq!(bytes, b"complete config");
+    }
+
+    #[test]
+    fn persistent_windows_denial_is_bounded_and_preserves_last_error() {
+        let mut attempts = 0;
+        let error = retry_windows_file_operation::<()>(|| {
+            attempts += 1;
+            assert!(
+                attempts < 100,
+                "persistent denial must not retry indefinitely"
+            );
+            Err(io::Error::from_raw_os_error(if attempts == 1 {
+                32
+            } else {
+                5
+            }))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 21);
+        assert_eq!(error.raw_os_error(), Some(5));
+    }
+
+    #[test]
+    fn unrelated_errors_are_returned_without_retry() {
+        for code in [2, 3, 13, 33] {
+            let mut attempts = 0;
+            let error = retry_windows_file_operation::<()>(|| {
+                attempts += 1;
+                Err(io::Error::from_raw_os_error(code))
+            })
+            .unwrap_err();
+            assert_eq!(attempts, 1);
+            assert_eq!(error.raw_os_error(), Some(code));
+        }
+        let mut attempts = 0;
+        let error = retry_windows_file_operation::<()>(|| {
+            attempts += 1;
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "permanent denial",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(error.to_string(), "permanent denial");
+    }
 }
