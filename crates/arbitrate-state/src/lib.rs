@@ -3,4 +3,5 @@
 pub mod assets;
 pub mod atomic;
 pub mod checkpoint;
+pub mod session;
 pub mod skillmgr;
