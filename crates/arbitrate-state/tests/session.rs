@@ -217,7 +217,7 @@ fn save_to_rejects_managed_transcript_and_lock_destinations() {
     let target = tmp.path.as_path().join(format!("{id}.jsonl"));
     let lock = tmp.path.as_path().join(format!("{id}.lock"));
     let before_bytes = std::fs::read(&target).unwrap();
-    let lock_before = std::fs::read(&lock).unwrap();
+    assert!(lock.exists());
 
     // 包括大小写及 Windows 尾随点号别名，所有受保留路径都提前拒绝。
     let mut intruder =
@@ -256,13 +256,15 @@ fn save_to_rejects_managed_transcript_and_lock_destinations() {
     );
     assert!(out.status.success());
     drop(writer);
+    // 锁释放后可在 Windows（强制锁）与 Unix 上安全读取并验证 .lock 未被改写。
+    assert_eq!(std::fs::read(&lock).unwrap(), b"");
     // 释放锁后，另一个 ID 的会话也不能覆盖原有托管记录。
     assert!(matches!(
         save_to(&target, &mut intruder),
         Err(SessionError::InvalidDestination { .. })
     ));
     assert_eq!(std::fs::read(&target).unwrap(), before_bytes);
-    assert_eq!(std::fs::read(&lock).unwrap(), lock_before);
+    assert_eq!(std::fs::read(&lock).unwrap(), b"");
 }
 
 #[test]
@@ -769,6 +771,8 @@ fn save_atomic_leaves_no_tmp_and_sets_0600_mode() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(!entries.iter().any(|n| n.ends_with(".tmp")));
+    assert!(sessions_dir.join(format!("{id}.jsonl")).is_file());
+    assert!(sessions_dir.join(format!("{id}.lock")).is_file());
 
     #[cfg(unix)]
     {
