@@ -29,8 +29,8 @@
      - **Session JSONL（`<id>.jsonl`）**：`schema_version: 1` **仅存在于 Line 1 Header**；Lines 2..N 消息行继承首行版本，**不重复携带 `schema_version`**。
      - **其余按行独立 schema 的 JSONL**（`memory.jsonl`、`archived.jsonl`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.stats.jsonl`、`hooks-audit.jsonl`）：**每行各自携带 `schema_version: 1`**。
    - **异常处理优先级（通用硬报错 vs 显式域特例）**：
-     1. **默认强一致域（hard error）**：除下方两项显式特例外，所有持久化文件（Session JSONL、`manifest.json`、`memory.jsonl`、`archived.jsonl`、`observe-stats.json`、`soul.md`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.install.json`、`hooks-audit.jsonl`）遇到缺省 `schema_version`、非 `1` 的未知版本或损坏 JSON，一律按 **hard error** 明确报错，禁止静默忽略或降级猜读。
-     2. **遥测统计特例 `.stats.jsonl`（§5.2）**：单行缺失/未知 `schema_version`（非 `1`）与损坏 JSON **同等按坏行处理**——跳过该行、计入损坏计数并发出告警，不阻断其余统计读取。
+     1. **默认强一致域（hard error）**：除下方两项显式特例及 Session 未提交尾段外，所有持久化文件——包括 **Session JSONL 首行 Header（含 `schema_version` 与 `committed_message_count` 越界校验）与已提交前缀（`0..committed_message_count`）**，以及 `manifest.json`、`memory.jsonl`、`archived.jsonl`、`observe-stats.json`、`soul.md`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.install.json`、`hooks-audit.jsonl`——遇到缺省 `schema_version`、非 `1` 的未知版本或损坏 JSON，一律按 **hard error** 明确报错，禁止静默忽略或降级猜读。**Session JSONL 的未提交尾段（`committed_message_count` 之后的完整行或 EOF 截断半行/坏行）**不适用此条统一硬报错，严格按 §2.6 四类读取/恢复行为矩阵差异化处理（例如 `load` 对残尾硬报错、`load_committed_prefix_readonly` 告警越过残尾只读已提交前缀、`open_for_resume` 告警并原子截断重写至已提交前缀、`read_messages_page` 仅跳过 EOF 未完行）。
+     2. **遥测统计特例 `.stats.jsonl`（§5.2）**：单行缺失/未知 `schema_version`（非 `1`）与损坏 JSON **同等按坏行处理**——跳过该行、计入损坏计数并发出告警，不因单条遥测异常阻断其余统计读取。
      3. **安全信任库特例 `trusted-projects.json`（§6.1，fail-closed 优先）**：文件缺失/未知 `schema_version`（非 `1`）与 JSON 损坏 **同等触发 fail-closed 降级**——明确告警并将项目信任集合降级为**空集合**（绝不隐式信任任何项目，也不阻塞启动或用户级配置；且仅在用户显式执行 `approve`/`reset` 等写命令时才按 `schema_version = 1` 原子重写，不静默覆写未知版本文件）。
 
 ---
@@ -117,8 +117,13 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
      2. **原子替换后重绑**：若缓存数据句柄，则在 `save_atomic` 执行 `rename` 前先关闭旧句柄，并在 `rename` 成功后立即按当前路径以 `append` 模式重新绑定到新文件。
    - **M2.1 批 A 必测多轮端到端用例**：
      「**Turn 1 `append_message` → `save_atomic` → Turn 2 `append_message` → 无锁 `read_messages_page` 立即可见 Turn 2 消息 → Turn 2 `save_atomic` → 释放句柄后重启 `load`/`open_for_resume` 完整恢复两轮消息**」。
-3. **写入原语语义（含 `create()` 首次原子发布）**：
-   - `create()`：先校验会话 ID 与目标不存在，获取并持续持有 `<sessions-dir>/<id>.lock` 独占锁，随后**必须通过 §1 原子写流程**（同目录排他 `.tmp` → 写入完整 Line 1 Header JSON + `\n` [`committed_message_count = 0`] → `sync_all` → `rename` 为 `<sessions-dir>/<id>.jsonl`）完成首次发布；严禁直接向 `<id>.jsonl` 非原子裸写首行，杜绝进程在创建阶段中断后在 `sessions/` 目录留下空文件或半条首行（若崩溃仅留 `.tmp` 孤儿临时文件，不影响 `list`/`latest`/`load`）。M2.1 批 A 须验证 `create()` 后无锁 `load`/`load_header` 立即可读完整首行，且 `create()` 持锁期间第二写者被 `SessionError::Locked` 拒绝。
+3. **写入原语语义（含 `create()` 锁内判重与首次原子发布）**：
+   - `create()`：严格按以下顺序执行，消除检查-加锁之间的覆盖竞态（TOCTOU）：
+     1. 校验会话 ID 合法性（纯内存规则校验）；
+     2. 获取并持续持有 `<sessions-dir>/<id>.lock` 独占锁（失败立即返回 `SessionError::Locked`）；
+     3. **在持锁内**检查 `<sessions-dir>/<id>.jsonl` 是否已存在（若已存在则立即返回 `SessionError::AlreadyExists` 并释放锁，严禁覆写已有会话）；
+     4. 仍持锁执行 §1 原子写流程（同目录排他 `.tmp` → 写入完整 Line 1 Header JSON + `\n` [`committed_message_count = 0`] → `sync_all` → `rename` 为 `<sessions-dir>/<id>.jsonl`）完成首次发布，杜绝进程在创建阶段中断后在 `sessions/` 目录留下空文件或半条首行（若崩溃仅留 `.tmp` 孤儿临时文件，不影响 `list`/`latest`/`load`）。
+     M2.1 批 A 须使用同一会话 ID 覆盖两类测试：**① 持锁期间第二写者调用 `create()` 被 `SessionError::Locked` 拒绝**；**② 首位创建者发布并释放锁后，再用同一 ID 调用 `create()` 被 `SessionError::AlreadyExists` 拒绝且原有会话字节保持不变**；并验证 `create()` 后无锁 `load`/`load_header` 立即可读完整首行。
    - `append_message`：在已持锁的 `SessionWriter` 上向当前路径 `<id>.jsonl` 追加 1 条单行 JSON + `\n` + `flush()`，**不修改** Line 1 的 `committed_message_count`。
    - `save_atomic`：在 `TurnEnd`（更新 `committed_message_count`、`turns`、`tool_calls`、`usage`、`cumulative_cost_usd`、`updated_at`）以及 `AgentEnd` 后写入非空 `predicted_next` 时，执行 §1 原子写流程重写 `<id>.jsonl`。
 
