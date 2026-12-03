@@ -9,7 +9,8 @@ use arbitrate_llm::{
     ChatRequest, CompatibleProvider, Event, OpenAiProvider, Provider, ProviderError,
 };
 use mock_http::{MockHttp, Reply};
-use reqwest::{Url, header::HeaderMap};
+use reqwest::Url;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
@@ -114,10 +115,16 @@ async fn keyless_compatible_endpoint_omits_authorization_header() {
         ],
         delay_ms: 0,
     }]);
+    let mut defaults = HeaderMap::new();
+    defaults.insert(
+        AUTHORIZATION,
+        HeaderValue::from_static("Bearer inherited-default-secret"),
+    );
+    defaults.insert("x-fixture-default", HeaderValue::from_static("kept"));
     let inner = OpenAiProvider::with_options(
         String::new(),
         Url::parse(&format!("http://{}{TARGET}", server.addr)).unwrap(),
-        TransportClient::new(HeaderMap::new(), false).unwrap(),
+        TransportClient::new(defaults, false).unwrap(),
         Duration::from_secs(10),
     )
     .unwrap();
@@ -141,13 +148,75 @@ async fn keyless_compatible_endpoint_omits_authorization_header() {
     let entry = &recorded[0];
     assert!(
         !entry.headers.iter().any(|(key, _)| key == "authorization"),
-        "expected no Authorization header for empty api_key, got {:?}",
+        "expected no Authorization header for empty api_key even when TransportClient had defaults, got {:?}",
         entry.headers
     );
     assert!(
         entry
             .headers
             .iter()
+            .any(|(key, value)| key == "x-fixture-default" && value == b"kept")
+    );
+    assert!(
+        entry
+            .headers
+            .iter()
             .any(|(key, value)| key == "x-opencode-session" && value == b"fixture-session")
+    );
+}
+
+#[tokio::test]
+async fn keyed_compatible_endpoint_sends_own_bearer_and_strips_default_authorization() {
+    let server = MockHttp::start(vec![Reply::Sse {
+        chunks: vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"authed-ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                .into(),
+            "data: [DONE]\n\n".into(),
+        ],
+        delay_ms: 0,
+    }]);
+    let mut defaults = HeaderMap::new();
+    defaults.insert(
+        AUTHORIZATION,
+        HeaderValue::from_static("Bearer inherited-default-secret"),
+    );
+    defaults.insert("x-fixture-default", HeaderValue::from_static("kept"));
+    let inner = OpenAiProvider::with_options(
+        "synthetic-compatible-key".into(),
+        Url::parse(&format!("http://{}{TARGET}", server.addr)).unwrap(),
+        TransportClient::new(defaults, false).unwrap(),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let compatible = CompatibleProvider::new("fixture-compatible".into(), inner);
+    let provider: &dyn Provider = &compatible;
+    let (_sender, cancel) = watch::channel(false);
+    let request = request();
+    let mut events = timeout(WAIT, provider.chat_stream(&request, cancel))
+        .await
+        .expect("stream startup timed out")
+        .expect("stream startup failed");
+
+    let event = timeout(WAIT, events.recv()).await.unwrap();
+    assert!(matches!(event, Some(Event::TextDelta(text)) if text == "authed-ok"));
+    let event = timeout(WAIT, events.recv()).await.unwrap();
+    assert!(matches!(event, Some(Event::TurnDone(done)) if done.finish_reason == "stop"));
+    assert!(timeout(WAIT, events.recv()).await.unwrap().is_none());
+
+    let recorded = server.requests.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    let entry = &recorded[0];
+    let auth_values: Vec<&[u8]> = entry
+        .headers
+        .iter()
+        .filter(|(key, _)| key == "authorization")
+        .map(|(_, value)| value.as_slice())
+        .collect();
+    assert_eq!(auth_values, [b"Bearer synthetic-compatible-key"]);
+    assert!(
+        entry
+            .headers
+            .iter()
+            .any(|(key, value)| key == "x-fixture-default" && value == b"kept")
     );
 }
