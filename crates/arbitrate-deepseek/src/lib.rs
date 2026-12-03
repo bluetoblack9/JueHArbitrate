@@ -27,7 +27,10 @@ pub use files::{
 };
 pub use fim::{FimChoice, FimRequest, FimResponse};
 pub use han::TTS_MAX_BILLABLE_CHARS;
-pub use resolve::{FileResolver, resolve_files, without_files};
+pub use resolve::{
+    FileResolver, OwnedFileClock, OwnedFileLoader, OwnedFileResolver, resolve_files,
+    resolve_files_owned, without_files,
+};
 pub use search::{
     SEARCH_COUNT_MAX, SEARCH_QUERY_MAX_CHARS, SearchRequest, SearchResponse, SearchResult,
 };

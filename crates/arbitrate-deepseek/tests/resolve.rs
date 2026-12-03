@@ -518,3 +518,79 @@ async fn owner_cancellation_releases_the_same_key_for_another_caller() {
     assert_eq!(waiter[0].files[0].file_id, "fresh");
     assert_eq!(uploader.calls.load(Ordering::Relaxed), 2);
 }
+
+#[tokio::test]
+async fn owned_file_resolver_is_send_sync_static_and_reuses_cache_across_turns() {
+    use std::sync::Arc;
+
+    use arbitrate_deepseek::{OwnedFileResolver, resolve_files_owned};
+
+    fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+    assert_send_sync_static::<OwnedFileResolver>();
+
+    let uploader = Arc::new(Uploader(AtomicUsize::new(0)));
+    let time = Arc::new(AtomicI64::new(10));
+    let clock_time = Arc::clone(&time);
+    let resolver = Arc::new(OwnedFileResolver::new(
+        Some(Arc::new(|_: &str| Ok(b"doc".to_vec()))),
+        Some(uploader.clone()),
+        Some(Arc::new(move || clock_time.load(Ordering::Relaxed))),
+    ));
+
+    let (_tx, mut cancel) = watch::channel(false);
+    let mut other_cancel = cancel.clone();
+    let input_default = history("");
+    let input_alias = history(FILE_PURPOSE_TEXT_RECOGNITION);
+    // 并发两路共享同一 Arc<OwnedFileResolver> 应合并为单次上传
+    let (turn1_a, turn1_b) = tokio::join!(
+        resolve_files_owned(&input_default, Some(resolver.as_ref()), &mut cancel),
+        resolve_files_owned(&input_alias, Some(resolver.as_ref()), &mut other_cancel),
+    );
+    assert_eq!(turn1_a, turn1_b);
+    assert_eq!(turn1_a[0].files[0].file_id, "file-1");
+    assert_eq!(turn1_a[0].files[0].expires_at, 50);
+    assert_eq!(uploader.0.load(Ordering::Relaxed), 1);
+
+    // 跨 turn 复用内存缓存，不重复上传
+    let turn2 = resolve_files_owned(&input_default, Some(resolver.as_ref()), &mut cancel).await;
+    assert_eq!(turn2[0].files[0].file_id, "file-1");
+    assert_eq!(uploader.0.load(Ordering::Relaxed), 1);
+
+    // 过期后重新上传
+    time.store(50, Ordering::Relaxed);
+    let turn3 = resolve_files_owned(&input_default, Some(resolver.as_ref()), &mut cancel).await;
+    assert_eq!(turn3[0].files[0].file_id, "file-2");
+    assert_eq!(uploader.0.load(Ordering::Relaxed), 2);
+
+    // 已取消上下文触发降级注记而非发起新上传
+    let (cancel_tx, mut cancelled) = watch::channel(true);
+    let _keep_tx = cancel_tx;
+    let fresh_resolver = OwnedFileResolver::new(
+        Some(Arc::new(|_: &str| Ok(b"doc".to_vec()))),
+        Some(uploader.clone()),
+        Some(Arc::new(|| 10)),
+    );
+    let cancelled_out =
+        resolve_files_owned(&input_default, Some(&fresh_resolver), &mut cancelled).await;
+    assert!(cancelled_out[0].files.is_empty());
+    assert!(cancelled_out[0].content.contains("附件不可用"));
+    assert_eq!(uploader.0.load(Ordering::Relaxed), 2);
+
+    // 无上传器车道：活跃 file_id 透传，过期/缺失资产降级注记不 panic
+    let read_only_resolver = OwnedFileResolver::new(None, None, Some(Arc::new(|| 10)));
+    let mut mixed = history("");
+    mixed[0].files.push(FilePart {
+        asset: "live.pdf".into(),
+        file_id: "live-id".into(),
+        expires_at: 100,
+        purpose: FILE_PURPOSE_TEXT_RECOGNITION.into(),
+    });
+    let degraded = resolve_files_owned(&mixed, Some(&read_only_resolver), &mut cancel).await;
+    assert_eq!(degraded[0].files.len(), 1);
+    assert_eq!(degraded[0].files[0].file_id, "live-id");
+    assert!(
+        degraded[0]
+            .content
+            .contains("[file: scan.pdf — 附件不可用: no Files API upload path on this lane]")
+    );
+}
