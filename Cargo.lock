@@ -69,6 +69,7 @@ dependencies = [
  "arbitrate-core",
  "base64 0.22.1",
  "flate2",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
@@ -79,6 +80,11 @@ dependencies = [
 [[package]]
 name = "arbitrate-surfaces"
 version = "0.1.0"
+dependencies = [
+ "arbitrate-core",
+ "arbitrate-state",
+ "serde_json",
+]
 
 [[package]]
 name = "arbitrate-tools"
