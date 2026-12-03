@@ -69,6 +69,7 @@ dependencies = [
  "arbitrate-core",
  "base64 0.22.1",
  "flate2",
+ "libc",
  "serde",
  "serde_json",
  "sha2",
