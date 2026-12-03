@@ -1,0 +1,57 @@
+# MIGRATION.md — 迁移进度与 Go → Rust 模块映射
+
+> **定位**：全项目唯一实时进度、开工入口与上游包级导航入口。
+> **上游核对与行为覆盖记录原则**：下表上游路径是**导航起点而非阅读上限**——编写与实施子计划时从映射路径起读，遇到跨包调用、配置解析、同包测试、fixture 或上游 `docs/prd/` 设计文档时沿引用核对（避免漫无目的地重扫无关阶段）。每个子计划在签收前须复用既有测试矩阵（如 [m2-test-matrix.md](m2-test-matrix.md)）或在子计划文档内形成一份可复用的行为覆盖记录：**「上游测试或设计锚点 → 对应 Rust 验收用例（或已登记的偏差与负责阶段）」**（覆盖该计划全部上游模块细节，如 Plan 2 除会话/资产外须覆盖 `sessionexport` 的工具摘要折叠、Unicode 截断、内嵌代码围栏等场景）；归档 README 仅链接该记录并附实际 CI 证据，里程碑收口直接汇总核对。参照上游固定提交 `cb27b90d2979f5f840526100b28ade586d034df9`（[UPSTREAM-REFERENCE.txt](../UPSTREAM-REFERENCE.txt)）。
+
+## 1. 主阶段与当前进度总览
+
+- 状态口径区分：**待开工** → **进行中** → **CI 已通过（待合并，实现 SHA ...）** → **已签收（PR #N，合并 SHA ...）**。实时进度与当前开工入口统一维护于本节与 §3，其他文档不再重复手写副本。
+
+| 阶段 / 计划 | 主题 | 状态 | 签收记录 / 详细计划 |
+| --- | --- | --- | --- |
+| **M0** | 脚手架 + `arbitrate-core`（15 叶子包） | **已签收** | `527ec07` · [plans/m0-scaffold-core.md](plans/m0-scaffold-core.md) · [归档](archive/m0-plan4/README.md) |
+| **M1** | Provider 层（`deepseek` + `llm` + `opencatalog`） | **已签收**（8 项手工在线门控未验证） | PR #9 `a9cb906` · [plans/m1-providers.md](plans/m1-providers.md) · [契约](m1-provider-contract.md) |
+| **M2.0（Plan 1）** | 前置契约、Schema 规范、依赖锁定、测试底座 | **已签收** | PR #10 `8c25b9b`（冻结实现 `63c5cf9`）· [m2-state-schema.md](m2-state-schema.md) · [m2-test-matrix.md](m2-test-matrix.md) · [归档](archive/m2-foundation-contracts/README.md) |
+| **M2.1（Plan 2 / Plan 3）** | 批 A：Plan 2（`assets`/`session`/`sessionexport`）+ Plan 3（`memory`/`checkpoint`/`skill`） | **待开工（当前入口）** | [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §M2.1 |
+| **M2.2（Plan 4 / Plan 5）** | 批 B：Plan 4（B1 权限与底座）+ Plan 5（B2 24 工具 + B3 MCP） | **待开工**（Plan 4 计划与 B1 实现仅依赖 `core` 及 M2.0 已固化契约，可与 Plan 2/3 并行；Plan 5 依赖批 A） | [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §M2.2 |
+| **M2.3（Plan 6）** | 批 C：`arbitrate-agent`（循环/hooks/suggester/fileroute/distill/friction） | **待开工**（依赖批 A + 批 B） | [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §M2.3 |
+| **M2.4–M2.5（Plan 7）** | 批 D：Headless CLI、7 子命令、`-install`、Stub 与 M2 全量阶段验收 | **待开工**（依赖批 A–C） | [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §M2.4–§M2.5 |
+| **M3** | TUI + `clipimage` + `skilldistill` + `upgrade` | 占位概要 | [plans/m3-tui.md](plans/m3-tui.md) |
+| **M4** | 编排（`subagent`/`worktree`/`goal`/`autopilot`/`routines` + 4 工具 + CLI） | 占位概要 | [plans/m4-orchestration.md](plans/m4-orchestration.md) |
+| **M5** | 表面与运维（`rpc`/`acp`/`controlplane`/`servecli`/`keyscli`/`dream`/`benchmark`） | 占位概要 | [plans/m5-surfaces.md](plans/m5-surfaces.md) |
+| **M6** | Rust 全量验收、缓存正对照与三平台发布构建 | 占位概要 | [plans/m6-acceptance-release.md](plans/m6-acceptance-release.md) |
+
+## 2. 已签收模块映射（M0 + M1 + M2.0）
+
+| 上游 Go 包 | Rust Crate / 模块 | 阶段 | 状态 |
+| --- | --- | --- | --- |
+| `internal/{paths,config,pricing,budget,cache,childenv,pathop,diff,frontmatter,imgrefs,filerefs,keymap,i18n,projectmd,agenttypes}` | `crates/arbitrate-core/src/*`（含 `types.rs`；M2.0 补 `project_mcp_json` / `canonical_project_root`） | M0 / M2.0 | 已签收 |
+| `pkg/deepseek`（含 stream/retry/files/fim/search/vision/asr/tts/resolve） | `crates/arbitrate-deepseek/src/*`（M2.0 补 `OwnedFileResolver`） | M1 / M2.0 | 已签收 |
+| `pkg/llm` + `internal/opencatalog` | `crates/arbitrate-llm/src/*`（M2.0 补空 key 省略与默认 `Authorization` 隔离） | M1 / M2.0 | 已签收 |
+| 跨层解耦契约 + 测试底座 | `arbitrate-state::{checkpoint,skillmgr}`、`arbitrate-tools::{callbacks,spawner}`、`tests/support/`、`src/bin/mcp-mock.rs` | M2.0 | 已签收 |
+
+## 3. M2 待实现模块精确映射（Plan 2 – Plan 7）
+
+> 下表列出各子计划的**上游起读入口**（含关键同包测试文件）；实施中遇到跨包调用、配置解析、fixture 或上游 `docs/prd/` 时沿引用核对。
+
+| 子计划 | 上游 Go 起读入口（位于 `UPSTREAM-REFERENCE.txt` `local_reference`） | 目标 Rust 路径 | 状态 | 规范与测试锚点 |
+| --- | --- | --- | --- | --- |
+| **Plan 2**（M2.1 上） | `internal/assets`、`internal/session`、`internal/sessionexport`（含工具摘要折叠、Unicode 截断、内嵌代码围栏等导出单测） | `crates/arbitrate-state/src/{atomic,assets,session}.rs`<br>`crates/arbitrate-surfaces/src/sessionexport.rs` | 待开工 | [m2-state-schema.md](m2-state-schema.md) §1/§2/§7/§9、[m2-test-matrix.md](m2-test-matrix.md) `#1`/`#2`/`#6`/`#7` + Plan 2 覆盖记录 |
+| **Plan 3**（M2.1 下） | `internal/memory`（存储与 soul 子集）、`internal/checkpoint`、`internal/skill`、`internal/skillmgr`、`internal/skillstats` | `crates/arbitrate-state/src/{memory,soul,checkpoint,skill,skillmgr,skillstats}.rs` | 待开工 | [m2-state-schema.md](m2-state-schema.md) §1/§3/§4/§5/§7/§9、[m2-test-matrix.md](m2-test-matrix.md) `#3`/`#4`/`#6`/`#8` |
+| **Plan 4**（M2.2 上） | `internal/permission`、`internal/askuser`、`internal/sandbox`、`internal/bgjob`、`internal/fsobserve`、`internal/lspclient`、`internal/tools`（核心/注册表/repeatguard） | `crates/arbitrate-tools/src/{permission,askuser,sandbox,bgjob,fsobserve,lspclient,registry,repeatguard}.rs` | 待开工（可与 Plan 2/3 并行：仅依赖 `core` 与 M2.0 已合入的 `state::checkpoint` / `tools::{callbacks,spawner}`） | [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §B1、[m2-test-matrix.md](m2-test-matrix.md) `#9` |
+| **Plan 5**（M2.2 下） | `internal/tools/{read,grep,listdir,write,edit,bash,git,webfetch,websearch,think,fimcomplete,askuser,monitor,propose,plan,references,skilltool,skillinstall,memorytool,mcptool}`、`internal/mcpconfig`、`pkg/mcp`（含 `docs/prd/feature-mcp-client.md` 提示优先级） | `crates/arbitrate-tools/src/{tools/*,mcpconfig,mcp,mcptool}.rs` | 待开工（依赖批 A 与 Plan 4） | [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §B2–§B3、[m2-state-schema.md](m2-state-schema.md) §6/§8、[m2-test-matrix.md](m2-test-matrix.md) `#5`/`#10` |
+| **Plan 6**（M2.3） | `internal/hooksconfig`、`internal/hooks`、`internal/sysprompt`、`internal/suggester`、`internal/fileroute`、`internal/memory/{hook,distill}.go`、`pkg/agent`、`internal/friction` | `crates/arbitrate-agent/src/{hooksconfig,hooks,sysprompt,suggester,fileroute,memory_hook,distill,agent,events,translate,friction}.rs` | 待开工（依赖批 A + 批 B） | [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §C、[m2-state-schema.md](m2-state-schema.md) §6、[m2-test-matrix.md](m2-test-matrix.md) 表 2 / `#5`/`#11` |
+| **Plan 7**（M2.4 + M2.5） | `cmd/seek/{main,setup,visioninput,pathprompt,hooks_trust}.go` 及同包 CLI 测试（`cmd/seek/{main,envgate,fileresolve,hooks_trust,json,pathprompt,setup,tools_flag,visioninput}_test.go`）、`internal/{sessioncli,memorycli,checkpointcli,skillcli,hookscli}` | `src/{main.rs,cli/*}`、`tests/cli_*.rs` | 待开工（依赖批 A–C；**开工前须对照 `cmd/seek/json_test.go` 核定 `-json` 公开 NDJSON 字段名、省略条件与偏差依据**） | [cli-source-audit.md](cli-source-audit.md)、[plans/m2-headless-agent.md](plans/m2-headless-agent.md) §D–§M2.5、[m2-test-matrix.md](m2-test-matrix.md) 表 1–3 / `#2`/`#12` |
+
+## 4. 后续阶段目录索引（M3 – M6，已核对上游实际路径）
+
+- **M3（TUI + Upgrade）**：`internal/tui`、`internal/clipimage`、`internal/skilldistill`、`internal/upgrade`（含 `checkcache.go` / `checkcache_test.go` 升级检查缓存）→ `crates/arbitrate-tui/`、根 CLI，详见 [plans/m3-tui.md](plans/m3-tui.md)。
+- **M4（编排）**：`internal/subagent`、`internal/worktree`、`internal/goal`、`internal/autopilot`、`internal/routines`、`internal/agentsmgr`、`internal/{agentscli,worktreecli,routinescli}`、`internal/tools/{agent,enterworktree,exitworktree,wakeup}` 及 `cmd/seek/{subagent_route_test,subagent_transcript_test}.go` → `arbitrate-tools` / `arbitrate-agent` / 根 CLI，详见 [plans/m4-orchestration.md](plans/m4-orchestration.md)。
+- **M5（表面 + 运维）**：`internal/rpc`、`internal/acp`、`internal/controlplane`、`internal/{servecli,keyscli}`、`internal/memory/dream.go`、`cmd/seek/{dream.go,benchmark.go,benchmark_test.go,acp_test.go}` → `crates/arbitrate-surfaces/`、根 CLI，详见 [plans/m5-surfaces.md](plans/m5-surfaces.md)。
+- **M6（全量验收 + 发布）**：Rust eval/benchmark、缓存正对照、三平台发布构建，详见 [plans/m6-acceptance-release.md](plans/m6-acceptance-release.md)。
+
+## 5. 状态回写与契约同步约定（与 `AGENTS.md` 对齐）
+
+1. **三平台原生 CI 通过后、发 PR 前**：在功能分支将 **§3 对应子计划行**的状态更新为 **`CI 已通过（待合并，实现 SHA ...）`**，确保该子计划的「上游测试或设计锚点 → Rust 用例 / 已登记偏差」行为覆盖记录已落盘于既有测试矩阵或子计划文档，并编写 `docs/archive/<batch>/README.md`（仅链接该覆盖记录与计划原件并附实际 CI 证据）；凡涉及任何全局契约或跨层接口变更的，在**变更发生的同一 PR** 立即同步回写对应的权威文档（全局契约回写 [seek-rust-rewrite-plan.md](seek-rust-rewrite-plan.md) Global Constraints，跨模块决策回写 [DECISIONS.md](DECISIONS.md)，存储 Schema 回写 [m2-state-schema.md](m2-state-schema.md)，阶段契约回写 `docs/plans/m*.md` §3）。
+2. **PR 合并进 `main` 后**：在后续同步或收口提交中将 **§3 对应子计划行**补记为 **`已签收（PR #N，合并 SHA ...）`**；对于包含多个子计划的阶段（如 M2.1 含 Plan 2 与 Plan 3、M2.2 含 Plan 4 与 Plan 5），部分子计划合入时可将 **§1 阶段汇总行**标为「进行中（含已完成子计划说明）」，待该阶段**全部子计划签收后**再将 §1 对应阶段汇总行更新为 **`已签收`**。
+3. **大里程碑收口时**（如 M2.5、M3、M4）：**汇总各子计划行为覆盖记录并复用现有测试矩阵（如 [m2-test-matrix.md](m2-test-matrix.md)）对照本阶段上游能力做全阶段覆盖核对**，逐项核验上游能力、关键场景、对应 Rust 验收证据以及已登记的延后项与有意偏差，确认无遗漏未分配能力后再签收，并同步更新 [seek-rust-rewrite-plan.md](seek-rust-rewrite-plan.md) 阶段进度表与 [deferred.md](deferred.md) 汇总。
