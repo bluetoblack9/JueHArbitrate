@@ -17,7 +17,7 @@ regex = "1"
 base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = "0.4"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 landlock = "0.4"
 arbitrate-core = { path = "crates/arbitrate-core" }
 arbitrate-state = { path = "crates/arbitrate-state" }
