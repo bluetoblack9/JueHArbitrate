@@ -23,12 +23,15 @@
    - Windows 替换兼容：`rename` 遇到共享冲突（`std::io::ErrorKind::PermissionDenied` 或 `raw_os_error() == Some(32)`）时执行有界重试；若最终失败则清理 `.tmp` 文件并返回明确错误。
 4. **序列化键序不变量**：
    - Workspace 严禁开启 `serde_json/preserve_order`，保证 `serde_json::Value` 基于 `BTreeMap` 的确定性键序，防止前缀缓存键序漂移。
-5. **版本策略（`schema_version: u32 = 1`）**：
-   - 全部 JSON 与 JSONL 格式独立从 `schema_version: u32 = 1` 起步。
-   - 缺省 `schema_version` 或值非 `1` 一律按未知版本明确报错（hard error），禁止静默忽略或降级猜读（`soul.md` 与 `.arbitrate/project-id` 的独立版本形式见 §3 与 §7）。
+5. **版本策略（`schema_version: u32 = 1`）与异常处理优先级**：
+   - 全部 JSON 与 JSONL 格式独立从 `schema_version: u32 = 1` 起步（`soul.md` 与 `.arbitrate/project-id` 的独立版本形式见 §3 与 §7）。
    - **Session JSONL 与按行独立 JSONL 的版本位置区分**：
      - **Session JSONL（`<id>.jsonl`）**：`schema_version: 1` **仅存在于 Line 1 Header**；Lines 2..N 消息行继承首行版本，**不重复携带 `schema_version`**。
      - **其余按行独立 schema 的 JSONL**（`memory.jsonl`、`archived.jsonl`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.stats.jsonl`、`hooks-audit.jsonl`）：**每行各自携带 `schema_version: 1`**。
+   - **异常处理优先级（通用硬报错 vs 显式域特例）**：
+     1. **默认强一致域（hard error）**：除下方两项显式特例外，所有持久化文件（Session JSONL、`manifest.json`、`memory.jsonl`、`archived.jsonl`、`observe-stats.json`、`soul.md`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.install.json`、`hooks-audit.jsonl`）遇到缺省 `schema_version`、非 `1` 的未知版本或损坏 JSON，一律按 **hard error** 明确报错，禁止静默忽略或降级猜读。
+     2. **遥测统计特例 `.stats.jsonl`（§5.2）**：单行缺失/未知 `schema_version`（非 `1`）与损坏 JSON **同等按坏行处理**——跳过该行、计入损坏计数并发出告警，不阻断其余统计读取。
+     3. **安全信任库特例 `trusted-projects.json`（§6.1，fail-closed 优先）**：文件缺失/未知 `schema_version`（非 `1`）与 JSON 损坏 **同等触发 fail-closed 降级**——明确告警并将项目信任集合降级为**空集合**（绝不隐式信任任何项目，也不阻塞启动或用户级配置；且仅在用户显式执行 `approve`/`reset` 等写命令时才按 `schema_version = 1` 原子重写，不静默覆写未知版本文件）。
 
 ---
 
@@ -114,7 +117,8 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
      2. **原子替换后重绑**：若缓存数据句柄，则在 `save_atomic` 执行 `rename` 前先关闭旧句柄，并在 `rename` 成功后立即按当前路径以 `append` 模式重新绑定到新文件。
    - **M2.1 批 A 必测多轮端到端用例**：
      「**Turn 1 `append_message` → `save_atomic` → Turn 2 `append_message` → 无锁 `read_messages_page` 立即可见 Turn 2 消息 → Turn 2 `save_atomic` → 释放句柄后重启 `load`/`open_for_resume` 完整恢复两轮消息**」。
-3. **写入原语语义**：
+3. **写入原语语义（含 `create()` 首次原子发布）**：
+   - `create()`：先校验会话 ID 与目标不存在，获取并持续持有 `<sessions-dir>/<id>.lock` 独占锁，随后**必须通过 §1 原子写流程**（同目录排他 `.tmp` → 写入完整 Line 1 Header JSON + `\n` [`committed_message_count = 0`] → `sync_all` → `rename` 为 `<sessions-dir>/<id>.jsonl`）完成首次发布；严禁直接向 `<id>.jsonl` 非原子裸写首行，杜绝进程在创建阶段中断后在 `sessions/` 目录留下空文件或半条首行（若崩溃仅留 `.tmp` 孤儿临时文件，不影响 `list`/`latest`/`load`）。M2.1 批 A 须验证 `create()` 后无锁 `load`/`load_header` 立即可读完整首行，且 `create()` 持锁期间第二写者被 `SessionError::Locked` 拒绝。
    - `append_message`：在已持锁的 `SessionWriter` 上向当前路径 `<id>.jsonl` 追加 1 条单行 JSON + `\n` + `flush()`，**不修改** Line 1 的 `committed_message_count`。
    - `save_atomic`：在 `TurnEnd`（更新 `committed_message_count`、`turns`、`tool_calls`、`usage`、`cumulative_cost_usd`、`updated_at`）以及 `AgentEnd` 后写入非空 `predicted_next` 时，执行 §1 原子写流程重写 `<id>.jsonl`。
 
@@ -243,7 +247,7 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
 ### 5.2 `.stats.jsonl`
 
 - 位置：`Paths::user_skill_stats()`（`<root>/skills/.stats.jsonl`）。
-- 读取语义：跳过空行；容忍损坏单行并计入损坏计数，不因单条统计损坏阻断读取。
+- 读取语义：跳过空行；**按 §1.5 显式特例**，单行 JSON 损坏以及缺失/非 `1` 的未知 `schema_version` **同等视为坏行**——跳过该行并计入损坏计数与告警，不因单条遥测异常阻断统计汇总读取。
 - 每行精确字段：
 
 | 字段 | 类型 | 必填 / 默认 | 语义 |
@@ -280,8 +284,8 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
 
 - **单缓冲区不变量（防 TOCTOU）**：
   - 校验项目级 `hooks.toml` 或 `mcp.json` 时，必须**一次读取配置文件全部字节至内存**，对**同一内存缓冲区**计算 SHA-256 并与 `TrustRecord.sha256` 比对，校验通过后**将同一缓冲区交由 TOML/JSON 解析器消费**；**严禁**校验后再从磁盘重读一次。
-- **损坏降级策略**：
-  - `trusted-projects.json` 损坏或无法解析时，降级为空信任集合并发出告警，**绝不隐式信任**任何项目配置。
+- **损坏与版本异常降级策略（§1.5 安全特例 — fail-closed 优先）**：
+  - `trusted-projects.json` 发生 JSON 损坏、无法解析，或**缺失 / 非 `1` 的未知 `schema_version`** 时，同等触发 fail-closed 降级：明确输出告警并将项目信任集合降级为空集合，**绝不隐式信任**任何项目配置，也不阻塞进程启动或用户级配置；且仅在用户后续显式执行 `approve`/`reset` 等写命令时才按 `schema_version = 1` 原子重写，不静默覆写未知版本文件。
 
 ### 6.2 `hooks-audit.jsonl`
 
