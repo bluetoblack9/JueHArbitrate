@@ -201,10 +201,14 @@ fn normalize_canonical_path_strips_only_win32_equivalent_verbatim_prefixes() {
         r"\\?\C:\Users\dev \repo",
         r"\\?\UNC\server\share\repo.",
         r"\\?\UNC\server\share\repo ",
-        // Win32 保留设备名在去前缀后会路由至 DOS 设备而非目录，必须保留 verbatim 前缀
+        // Win32 保留设备名（含上标数字 COM¹/²/³、LPT¹/²/³ 与词干尾随空格）在去前缀后会路由至 DOS 设备，必须保留 verbatim 前缀
         r"\\?\C:\Users\dev\NUL\repo",
         r"\\?\C:\Users\dev\com1.dir",
         r"\\?\C:\Users\dev\lpt9",
+        "\\\\?\\C:\\Users\\dev\\COM\u{00B9}",
+        "\\\\?\\C:\\Users\\dev\\lpt\u{00B2}.dir",
+        "\\\\?\\C:\\Users\\dev\\COM\u{00B3}\\repo",
+        r"\\?\C:\Users\dev\NUL .txt",
         // 非盘符/非 UNC 的卷 GUID 路径去前缀后会变成非法相对路径，必须保留
         r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\repo",
     ] {

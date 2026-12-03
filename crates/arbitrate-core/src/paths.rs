@@ -80,15 +80,29 @@ pub fn project_mcp_json(abs_project: &Path) -> PathBuf {
 const WIN32_SAFE_DIR_MAX_UTF16: usize = 248;
 
 fn is_win32_reserved_device_name(component: &str) -> bool {
-    let stem = component.split('.').next().unwrap_or(component);
-    let upper = stem.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
-        return true;
+    // Win32 判定保留设备名时仅看首个 `.` 之前的词干，并忽略词干末尾空格。
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or(component)
+        .trim_end_matches(' ');
+    let mut chars = stem.chars();
+    let prefix: String = chars
+        .by_ref()
+        .take(3)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let rest: String = chars.collect();
+    if rest.is_empty() {
+        return matches!(prefix.as_str(), "CON" | "PRN" | "AUX" | "NUL");
     }
-    let bytes = upper.as_bytes();
-    bytes.len() == 4
-        && (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
-        && matches!(bytes[3], b'1'..=b'9')
+    if matches!(prefix.as_str(), "COM" | "LPT") {
+        let mut rest_chars = rest.chars();
+        if let (Some(digit), None) = (rest_chars.next(), rest_chars.next()) {
+            return matches!(digit, '1'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
+        }
+    }
+    false
 }
 
 fn is_win32_safe_segment(segment: &str) -> bool {
@@ -114,11 +128,13 @@ fn all_win32_safe_segments(rest: &str) -> bool {
     trimmed.split('\\').all(is_win32_safe_segment)
 }
 
-/// 仅在确认普通 Win32 路径与 verbatim 路径语义等价时，剥离 Windows `std::fs::canonicalize`
+/// 仅在确认普通 Win32 路径与 verbatim 路径语法上等价时，剥离 Windows `std::fs::canonicalize`
 /// 产生的 `\\?\`（盘符路径）或 `\\?\UNC\` 前缀，避免与常规绝对路径在 `project_id` 逐字节哈希时漂移。
 ///
-/// 对含尾随点/尾随空格的 NTFS 目录名、Win32 保留设备名、卷 GUID 路径或超长路径，
-/// 必须原样保留 verbatim 前缀，防止普通 Win32 API 截尾或重定向到同名普通目录。
+/// 对含尾随点/尾随空格的 NTFS 目录名、Win32 保留设备名（含 `COM¹/²/³`、`LPT¹/²/³` 与词干尾随空格）、
+/// 卷 GUID 路径或超长路径，均原样保留 verbatim 前缀，防止普通 Win32 API 截尾或重定向到同名普通目录。
+/// 操作真实目录时应优先调用 [`canonical_project_root`]，其会对候选路径额外执行一次
+/// `std::fs::canonicalize` 往返校验以兜底运行时语义等价性。
 pub fn normalize_canonical_path(path: &Path) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path.to_path_buf();
