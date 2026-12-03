@@ -110,7 +110,7 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
    - 持久化会话通过写者句柄 `SessionWriter` 在 **`create()` 或 `open_for_resume()` 时获取独立稳定锁文件 `<sessions-dir>/<id>.lock`**（Rust 1.90 `std::fs::File::try_lock()`），并持续持锁覆盖整个写者生命周期——跨越所有 `append_message` → `TurnEnd` `save_atomic` → `AgentEnd` `predicted_next` `save_atomic` 直至句柄 drop 或进程退出。
    - **严禁**按单次方法调用临时加解锁，防止两进程在追加与提交之间交替成为写者。
    - **锁错误语义精确区分**：**仅**当 `std::fs::File::try_lock()` 因锁争用返回 `std::fs::TryLockError::WouldBlock` 时，立即返回 `SessionError::Locked`；打开/创建 `<id>.lock` 失败或 `try_lock()` 返回 `TryLockError::Error(io_err)` 等底层 I/O 失败（如权限不足、只读文件系统等）**必须保留原始 `std::io::Error`（映射为 `SessionError::Io`）**，严禁误报为 `SessionError::Locked`。
-   - 句柄释放或进程异常退出时由 OS 自动释放文件锁，**且保留稳定 `<id>.lock` 文件不删除**（避免 unlink 造成新旧 inode 锁分裂竞争）。
+   - 持锁守卫在 `drop` 时显式解锁，避免 Unix 子进程在 `fork` 与 `exec` 之间短暂继承描述符时延长持锁。进程异常退出由 OS 关闭其描述符。**稳定 `<id>.lock` 文件始终保留**，避免 unlink 造成新旧 inode 锁分裂竞争。
    - **M2.1 批 A 必测用例**：两进程争用测试——进程 A 在 `append_message` 与 `TurnEnd` `save_atomic` 之间持锁期间，进程 B 尝试续作必须被 `SessionError::Locked` 拒绝。
 2. **数据文件 `<id>.jsonl` 句柄生命周期（严禁跨 `save_atomic` 复用旧句柄）**：
    - `<id>.lock` 句柄在 `SessionWriter` 生命周期内保持打开不动，但 `<id>.jsonl` 会在 `save_atomic` 时经 `tmp + sync_all + rename` 替换为新 inode（且 Windows 上未关闭的自身写句柄会阻挡 `rename`）。
@@ -130,18 +130,19 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
    - `save_atomic`：在 `TurnEnd`（更新 `committed_message_count`、`turns`、`tool_calls`、`usage`、`cumulative_cost_usd`、`updated_at`）、`AgentEnd` 后写入非空 `predicted_next`、以及分叉/预填充会话首次提交时，执行 §1 原子写流程重写 `<id>.jsonl`。
 4. **托管会话与独立 Transcript 写入分工及保留文件名规则**：
    - **托管会话写入口**：托管会话 `<sessions-dir>/<id>.jsonl` 仅允许由绑定到该 `(id, path)` 的 `SessionWriter`（经 `Store::create()` 或 `Store::open_for_resume()` 获取 `<id>.lock`）通过 `append_message` / `save_atomic` 改写；`SessionWriter` 不暴露可篡改 `id` 或目标路径的可变借用。
-   - **独立 Transcript 写入口（`save_to` / `save_to_at` 与 `load_from`）**：用于向自定义独立路径（非托管会话目录文件）原子写入与读取会话副本。写入时在目标同目录获取相邻独占锁 `<filename>.lock`（同样遵循 `TryLockError::WouldBlock → SessionError::Locked`、其他 I/O 失败保留 `SessionError::Io`、不删除锁文件），并**明确拒绝**以 `.lock` 结尾的路径、带尾随路径分隔符的路径、以及任何规范托管会话文件名 `<id>.jsonl`（含指向托管 `<id>.jsonl` 的符号链接、硬链接或大小写/平台别名），确保独立保存入口无法绕过托管会话的 `<id>.lock` 覆盖在写会话。
+   - **独立 Transcript 写入口（`save_to` / `save_to_at` 与 `load_from`）**：用于向自定义独立路径原子写入与读取会话副本。写入时在目标同目录获取相邻独占锁 `<filename>.lock`，遵循相同的锁争用与 I/O 错误语义，并保留锁文件。写入拒绝以 `.lock` 结尾的路径、带尾随路径分隔符的路径、规范托管会话文件名 `<id>.jsonl` 及其大小写和平台别名。既有目标须为普通文件且硬链接数恰为 `1`。符号链接、Windows 重解析点及多硬链接文件返回 `InvalidDestination`，防止通过别名绕过托管锁。
 
 ### 2.6 四类读取 / 恢复行为矩阵
 
-| 入口 | 持锁与生命周期 | 非法首行 / 未知版本 / `committed_message_count` 越界 | 已提交前缀（`0..committed_message_count`）坏行 | 未提交尾段（完整 JSON 行） | 未提交尾段（EOF 截断半行 / 坏行） |
+| 入口 | 持锁与生命周期 | 非法首行 / 未知版本 / `committed_message_count` 越界 | 已提交前缀（`0..committed_message_count`）坏行 | 未提交尾段（完整合法消息，末尾可缺 LF） | 未提交尾段（EOF 截断半行 / 坏行） |
 |---|---|---|---|---|---|
 | `load`（严格只读，供 `session export` / 完整性检查） | 否 | 报错 | 报错 | 明确告警，仅返回已提交前缀 | 报错（不静默置空） |
 | `load_committed_prefix_readonly`（无盘续作，供 `--no-save -resume`/`-continue`） | 否（零写入、不清理尾段） | 报错 | 报错 | 明确告警，仅返回已提交前缀 | 明确告警，越过未提交残尾并仅返回已提交前缀（不触碰磁盘） |
 | `open_for_resume`（持久化续作） | 是（获取 `<id>.lock` 并持续持有至写者退出） | 报错 | 报错 | 告警并原子截断重写至已提交前缀 | 告警并原子截断重写至已提交前缀 |
-| `read_messages_page`（无锁分页） | 否 | 报错 | 报错 | 正常返回进行中完整记录 | 仅跳过 EOF 无换行未完行；完整坏行报错 |
+| `read_messages_page`（无锁分页） | 否 | 报错 | 报错 | 正常返回进行中完整合法记录，末尾可缺 LF | 仅跳过 EOF 缺 LF 且 JSON 解析因输入结束而未完成的未提交行。完整语法错误或非法消息 DTO 即使缺 LF 也报错 |
 
-- **最近会话选择规则（`latest_id` / `latest` / `latest_readonly`）**：先按 `list()` 扫描合法 Line 1 Header 并按 `updated_at` 降序（同秒按 `id` 降序）选定最近会话 ID，再直接交由对应入口（`load` 或 `load_committed_prefix_readonly`）读取或恢复；若该最近会话存在消息行损坏，直接返回该入口的错误，**不静默回退到更旧的会话 ID**。
+- 首行与完整消息记录须整行符合 UTF-8。即使无效字节出现在同版本读取器忽略的扩展字段中，也按所在位置的损坏规则处理。分页对未写完的末行同样拒绝已经确定非法的 UTF-8 序列，但允许最后一个字符仍未写完。
+- **最近会话选择规则（`latest_id` / `latest` / `latest_readonly`）**：先按 `list()` 扫描合法 Line 1 Header 并按 `updated_at` 降序（同秒按 `id` 升序）选定最近会话 ID，再由对应入口 `load`、`load_committed_prefix_readonly` 或 `open_for_resume` 处理同一 ID。读取或恢复的错误原样返回，**不静默回退到更旧的会话 ID**。
 
 ---
 

@@ -530,7 +530,7 @@ git commit -m "feat(state): 实现 Session v1 领域模型、磁盘 DTO 与修�
     - `pub fn latest(&self) -> Result<Option<LoadOutcome>, SessionError>`（选中 ID 后调用 `load`）
     - `pub fn latest_readonly(&self) -> Result<Option<LoadOutcome>, SessionError>`（选中 ID 后调用 `load_committed_prefix_readonly`，供无盘 `-continue`）
     - `pub fn list_project(&self, project_id: &str) -> Result<Vec<SessionInfo>, SessionError>`
-  - `pub struct SessionWriter`（不可变绑定 `bound_id: String`、`jsonl_path: PathBuf` 与 `_lock_file: File`）：
+  - `pub struct SessionWriter`（不可变绑定 `bound_id: String`、`jsonl_path: PathBuf` 与文件锁守卫）：
     - `pub fn id(&self) -> &str`
     - `pub fn path(&self) -> &Path`
     - `pub fn session(&self) -> &Session`
@@ -927,8 +927,8 @@ Expected: FAIL（`not yet implemented`）。
 - **托管写入与独立 transcript 使用不同入口**：
   - `Store` 只用校验通过的规范 ID 构造 `<id>.jsonl` 与 `<id>.lock`。在 `create` / `open_for_resume` 成功时将写者路径固定为绝对路径，避免后续工作目录变化影响写入。`create` 校验首行、持锁判重并发布 `committed_message_count = 0` 的首行。若初始化的会话已有消息（含分叉历史），保留其内存历史，并从创建时标记需先保存；首次 `save_atomic_at` 成功后才解除追加限制。`load_from` 的独立 transcript 可使用任意合法文件名，仍须校验首行 ID 的格式。
   - `save_to` / `save_to_at` 校验独立目标后才创建目录或锁文件。拒绝没有文件名的路径、保留的 `.lock` 后缀和「规范 ID + `.jsonl`」文件名。保留名检查对 ASCII 大小写不敏感，托管 ID 检查使用转换为小写后的 stem。Windows 拒绝尾随 ASCII 点或空格以及流名称语法。对已存在目标先用 `symlink_metadata` 拒绝符号链接和非普通文件，再对 `canonicalize` 返回的实际文件名重复保留名检查，以覆盖短文件名等别名。仅将 `NotFound` 视为目标不存在，其他错误保留为 `SessionError::Io`。以上拒绝使用 `InvalidDestination { path }`，大小写或别名处理失败后不允许回退为任意路径写入。
-  - 独立目标校验后，用实际父目录与实际文件名生成数据路径及同级 `<filename>.lock`，保留现有 `.lock` 文件，在持锁状态下重新确认数据目标仍满足独立写入规则，再原子发布。此锁只协调独立写入，托管文件的更新由 `SessionWriter` 完成。独立写入测试以 `nested/transcript.jsonl` 为成功样例，托管 `<id>.jsonl`（含不同 header ID）、大小写别名及 `.lock` 为拒绝样例。
-  - `acquire_session_lock(id, lock_path, create)` 使用 `read(true).write(true).create(create).truncate(false)`，Unix 设 `.mode(0o600)`。对 `file.try_lock()`，仅 `TryLockError::WouldBlock` 映射为 `Locked`，打开失败和其他锁 I/O 错误保留原始 `io::Error`。托管锁路径出现目录等意外条目时将确切路径随 `Io` 返回。
+  - 独立目标校验后，用实际父目录与实际文件名生成数据路径及同级 `<filename>.lock`，保留现有 `.lock` 文件，在持锁状态下重新确认数据目标仍满足独立写入规则，再原子发布。既有目标的硬链接数必须为 `1`，多硬链接文件返回 `InvalidDestination`。独立写入测试以 `nested/transcript.jsonl` 为成功样例，托管 `<id>.jsonl`、大小写别名、指向托管会话的硬链接及 `.lock` 为拒绝样例。
+  - `acquire_session_lock(id, lock_path, create)` 使用 `read(true).write(true).create(create).truncate(false)`，Unix 设 `.mode(0o600)`。仅 `TryLockError::WouldBlock` 映射为 `Locked`，其他 I/O 错误保留原始错误与路径。锁守卫在 `drop` 时显式解锁并保留锁文件。Unix 回归用例保留同一文件描述的副本，验证写者释放后可立即续作。
 - **最近会话选取**：`list` 和 `latest_id` 以 `load_header` 验证规范文件名、首行版本、ID 和元数据，候选只看首行，不读取消息尾段。`list` 汇集首行错误，按 `updated_at` 降序、同秒按 ID 升序稳定排列。`latest_id` 选取第一个合法首行的 ID；会话目录不存在或没有合法候选返回 `Ok(None)`，其他目录读取错误照常返回。`latest`、`latest_readonly` 与持久化续作均对选定 ID 使用各自读取入口，传播该入口的结果或错误，不因该会话消息损坏而回退到其他 ID。
 - **`open_for_resume` 发布前争用防竞态 + 尾换行规范化**：
   1. `validate_id(id)?`。
@@ -937,10 +937,10 @@ Expected: FAIL（`not yet implemented`）。
      - 若返回 `Ok(lock)`，持锁以可返回 I/O 错误的方式读取 `<id>.jsonl`，仅缺文件时返 `NotFound`，其余错误保留为 `Io`。
      - 若打开 `.lock` 报 `NotFound`，用 `try_exists()` 检查 `<id>.jsonl`。不存在直接返 `NotFound`，存在则以 `create = true` 获取 `<id>.lock`，再持锁读取数据文件。存在性检查的 I/O 错误保留原样。
   3. 持锁读取 `<id>.jsonl` 全部字节并执行 `ResumeTruncate` 解析：
-     - 有未提交尾段时，仅保留已验证的原始首行与已提交记录的字节，原子截断尾段并在必要时补 LF。保留 `header.updated_at`、原格式和同版本扩展字段。返回 `UncommittedTailTruncated`，其中 `complete_lines` 统计尾段中可解析为完整合法消息的行数，损坏标记表示还存在坏行或截断行。
-     - 没有未提交尾段、合法首行或末条已提交记录缺末尾 LF 时，仅原子补 LF，不发尾段告警。只读入口不补 LF。分页验证全体已提交记录；未提交记录在 EOF 缺 LF 时，合法 JSON 仍可见，只有无法解析的 EOF 未完行可跳过，换行结束的空白或其他坏行报错。
+     - 有未提交尾段时，仅保留已验证的原始首行与已提交记录的字节，原子截断尾段并在必要时补 LF。保留 `header.updated_at`、原格式和同版本扩展字段。返回 `UncommittedTailTruncated`，其中 `complete_lines` 统计尾段中可解析为完整合法消息的行数，含缺少末尾 LF 的完整合法消息。损坏标记表示还存在坏行或截断行。四入口测试对照同一条合法末条有无 LF 的行为。
+     - 没有未提交尾段、合法首行或末条已提交记录缺末尾 LF 时，仅原子补 LF，不发尾段告警。只读入口不补 LF。分页验证全体已提交记录。末条未提交记录缺 LF 时，完整合法消息仍可见，只有因 EOF 解析未完成的 JSON 可跳过。换行结束的空白、其他语法错误或非法消息 DTO 均报错。
 - **`SessionWriter` 不可变身份与失败边界**：
-  - 内部持 `bound_id: String`、绝对 `jsonl_path: PathBuf`、`session: Session`、`_lock_file: File` 及是否需要重写的标记。不暴露 `&mut Session`。首次发布时若内存已有消息，以及 `repair` 改变内存消息或追加中途失败时，统一用标记表示需先原子保存。追加入口在打开文件前检查标记，返回 `AppendRecoveryRequired` 并保持磁盘与内存不变。`repair` 保留旧提交计数。`set_last_predicted_next` 只改最后一条 assistant 消息，按 `AgentEnd` 的单独提交写入。
+  - 内部持 `bound_id: String`、绝对 `jsonl_path: PathBuf`、`session: Session`、文件锁守卫及是否需要重写的标记。不暴露 `&mut Session`。首次发布时若内存已有消息，以及 `repair` 改变内存消息或追加中途失败时，统一用标记表示需先原子保存。追加入口在打开文件前检查标记，返回 `AppendRecoveryRequired` 并保持磁盘与内存不变。`repair` 保留旧提交计数。`set_last_predicted_next` 只改最后一条 assistant 消息，按 `AgentEnd` 的单独提交写入。
   - `append_message` 先校验并序列化 `DiskMessage` 为一行 JSON 加 LF。按路径重开并完成 `write_all` 与 `flush` 后才将消息加入内存，不改变提交计数。打开失败或 DTO 错误不写字节；写入或刷新失败时保留原 I/O 错，并标记需重写，后续追加立即返回 `AppendRecoveryRequired`。持锁成功 `save_atomic_at` 可用有效内存消息重写并清除标记；也可释放写者，经 `open_for_resume` 从已提交前缀恢复再重试。
   - `save_atomic_at` 持锁校验绑定 ID、版本、有限成本与所有待写消息，在暂存首行写入新 `updated_at` 和 `committed_message_count = messages.len()`，再序列化完整快照。仅在 `write_atomic_0600` 成功后更新内存中这两个字段并清除需重写标记。`save_to_at` 在其独立目标锁内使用相同的先暂存、后发布规则。测试通过私有 `Write` / 原子发布回调注入错误，公开方法使用真实 I/O。失败后调用方先处理错误，再决定当前轮次是否提交或重试。
 

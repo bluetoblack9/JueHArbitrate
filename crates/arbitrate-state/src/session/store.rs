@@ -7,15 +7,14 @@ use std::path::{Path, PathBuf};
 use arbitrate_core::paths::{Paths, home_from};
 use arbitrate_core::types::{Message, Usage};
 
+#[cfg(windows)]
+use crate::assets::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
 use crate::atomic::{ensure_dir_0700, unix_now_secs, write_atomic_0600};
 
 use super::model::{
     DiskMessage, ENV_SESSIONS_DIR, SCHEMA_VERSION, Session, SessionError, SessionHeader,
     SessionInfo, validate_id,
 };
-
-#[cfg(windows)]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadWarning {
@@ -292,8 +291,8 @@ impl Store {
     }
 
     /// Lock-free message pagination: validates header and all committed lines, shows valid
-    /// uncommitted records (even without trailing LF at EOF), skips unparseable EOF half-lines,
-    /// and errors on newline-terminated bad/blank lines.
+    /// uncommitted records (even without trailing LF at EOF), and skips only unfinished
+    /// uncommitted JSON at EOF without LF. Other invalid records are errors.
     pub fn read_messages_page(
         &self,
         id: &str,
@@ -324,43 +323,44 @@ impl Store {
 
         let mut raw_messages = Vec::with_capacity(msg_lines.len());
         for (idx, line) in msg_lines.iter().enumerate() {
-            if idx < committed {
-                let disk: DiskMessage = serde_json::from_slice(line.content).map_err(|e| {
+            let is_committed = idx < committed;
+            let line_error = |reason| {
+                if is_committed {
                     SessionError::InvalidMessage {
                         line: line.line_number,
-                        reason: e.to_string(),
+                        reason,
                     }
-                })?;
-                disk.validate(line.line_number)?;
-                let text = std::str::from_utf8(line.content).map_err(|e| {
-                    SessionError::InvalidMessage {
+                } else {
+                    SessionError::CorruptTail {
                         line: line.line_number,
-                        reason: e.to_string(),
-                    }
-                })?;
-                raw_messages.push(text.to_string());
-            } else {
-                match parse_valid_disk_message(line.content, line.line_number) {
-                    Ok(()) => {
-                        let text = std::str::from_utf8(line.content).map_err(|e| {
-                            SessionError::CorruptTail {
-                                line: line.line_number,
-                                reason: e.to_string(),
-                            }
-                        })?;
-                        raw_messages.push(text.to_string());
-                    }
-                    Err(reason) => {
-                        if line.has_newline {
-                            return Err(SessionError::CorruptTail {
-                                line: line.line_number,
-                                reason,
-                            });
-                        }
-                        // EOF truncated/unparseable line without '\n' is skipped.
+                        reason,
                     }
                 }
+            };
+            let disk: DiskMessage = match serde_json::from_slice(line.content) {
+                Ok(disk) => disk,
+                Err(err) if !is_committed && !line.has_newline && err.is_eof() => {
+                    // An unfinished append may end inside a code point. An invalid sequence
+                    // earlier in the line cannot be completed by a later write.
+                    if let Err(utf8) = std::str::from_utf8(line.content)
+                        && utf8.error_len().is_some()
+                    {
+                        return Err(line_error(utf8.to_string()));
+                    }
+                    continue;
+                }
+                Err(err) => return Err(line_error(err.to_string())),
+            };
+            if let Err(err) = disk.validate(line.line_number) {
+                return Err(if is_committed {
+                    err
+                } else {
+                    line_error(err.to_string())
+                });
             }
+            let text =
+                std::str::from_utf8(line.content).map_err(|err| line_error(err.to_string()))?;
+            raw_messages.push(text.to_string());
         }
 
         let total = raw_messages.len();
@@ -480,7 +480,7 @@ pub struct SessionWriter {
     bound_id: String,
     jsonl_path: PathBuf,
     session: Session,
-    _lock_file: File,
+    _lock_file: SessionLock,
     needs_rewrite: bool,
 }
 
@@ -627,7 +627,7 @@ impl SessionWriter {
 }
 
 /// Saves a standalone transcript to `path` under a sibling `<filename>.lock`.
-/// Rejects empty paths, `.lock` filenames, canonical `<id>.jsonl` filenames, and links/dirs.
+/// Rejects empty paths, reserved filenames, non-regular entries, and multiply linked files.
 pub fn save_to(path: &Path, session: &mut Session) -> Result<(), SessionError> {
     save_to_at(path, session, unix_now_secs())
 }
@@ -708,7 +708,22 @@ struct ParsedSession {
     first_tail_error: Option<SessionError>,
 }
 
-fn acquire_session_lock(id: &str, lock_path: &Path, create: bool) -> Result<File, SessionError> {
+#[derive(Debug)]
+struct SessionLock(File);
+
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // On Unix an inherited descriptor can keep the open file description alive until exec.
+        // Explicit unlock ends ownership when the guard drops, even if that descriptor is open.
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_session_lock(
+    id: &str,
+    lock_path: &Path,
+    create: bool,
+) -> Result<SessionLock, SessionError> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(create).truncate(false);
     #[cfg(unix)]
@@ -722,7 +737,7 @@ fn acquire_session_lock(id: &str, lock_path: &Path, create: bool) -> Result<File
         source,
     })?;
     match file.try_lock() {
-        Ok(()) => Ok(file),
+        Ok(()) => Ok(SessionLock(file)),
         Err(std::fs::TryLockError::WouldBlock) => Err(SessionError::Locked { id: id.to_string() }),
         Err(std::fs::TryLockError::Error(source)) => Err(SessionError::Io {
             path: lock_path.to_path_buf(),
@@ -796,14 +811,16 @@ fn parse_header_line(
             "empty session header".to_string(),
         ));
     }
-    match serde_json::from_slice::<SessionHeader>(line1) {
+    let text =
+        std::str::from_utf8(line1).map_err(|err| SessionError::InvalidHeader(err.to_string()))?;
+    match serde_json::from_str::<SessionHeader>(text) {
         Ok(header) => {
             header.validate(expected_id)?;
             Ok(header)
         }
         Err(err) => {
             if let Ok(serde_json::Value::Object(map)) =
-                serde_json::from_slice::<serde_json::Value>(line1)
+                serde_json::from_str::<serde_json::Value>(text)
                 && let Some(ver) = map.get("schema_version").and_then(|v| v.as_u64())
                 && ver != u64::from(SCHEMA_VERSION)
                 && let Ok(found) = u32::try_from(ver)
@@ -815,9 +832,9 @@ fn parse_header_line(
     }
 }
 
-fn parse_valid_disk_message(content: &[u8], line_number: usize) -> Result<(), String> {
-    let disk: DiskMessage = serde_json::from_slice(content).map_err(|e| e.to_string())?;
-    disk.validate(line_number).map_err(|e| e.to_string())
+fn decode_disk_message(content: &[u8]) -> Result<DiskMessage, String> {
+    let text = std::str::from_utf8(content).map_err(|e| e.to_string())?;
+    serde_json::from_str(text).map_err(|e| e.to_string())
 }
 
 fn parse_session_bytes(
@@ -842,10 +859,10 @@ fn parse_session_bytes(
 
     let mut committed_messages = Vec::with_capacity(committed);
     for line in &msg_lines[..committed] {
-        let disk: DiskMessage =
-            serde_json::from_slice(line.content).map_err(|e| SessionError::InvalidMessage {
+        let disk =
+            decode_disk_message(line.content).map_err(|reason| SessionError::InvalidMessage {
                 line: line.line_number,
-                reason: e.to_string(),
+                reason,
             })?;
         disk.validate(line.line_number)?;
         committed_messages.push(disk.into_message());
@@ -862,20 +879,9 @@ fn parse_session_bytes(
     let mut tail_has_corrupt_or_truncated = false;
     let mut first_tail_error = None;
     for line in &msg_lines[committed..] {
-        if !line.has_newline {
-            tail_has_corrupt_or_truncated = true;
-            if first_tail_error.is_none() {
-                let reason = parse_valid_disk_message(line.content, line.line_number)
-                    .err()
-                    .unwrap_or_else(|| "unterminated trailing message without newline".to_string());
-                first_tail_error = Some(SessionError::CorruptTail {
-                    line: line.line_number,
-                    reason,
-                });
-            }
-            continue;
-        }
-        match parse_valid_disk_message(line.content, line.line_number) {
+        let validation = decode_disk_message(line.content)
+            .and_then(|disk| disk.validate(line.line_number).map_err(|e| e.to_string()));
+        match validation {
             Ok(()) => tail_complete_lines += 1,
             Err(reason) => {
                 tail_has_corrupt_or_truncated = true;
@@ -1005,11 +1011,78 @@ fn is_regular_non_link_file(meta: &std::fs::Metadata) -> bool {
     true
 }
 
+#[cfg(unix)]
+fn is_single_link_file(_path: &Path, meta: &std::fs::Metadata) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    Ok(meta.nlink() == 1)
+}
+
+#[cfg(windows)]
+fn is_single_link_file(path: &Path, _meta: &std::fs::Metadata) -> io::Result<bool> {
+    use std::ffi::c_void;
+    use std::mem::{MaybeUninit, size_of};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_STANDARD_INFO_CLASS: i32 = 1;
+
+    // Win32 FILE_STANDARD_INFO. BOOLEAN fields are single bytes.
+    #[repr(C)]
+    struct FileStandardInfo {
+        allocation_size: i64,
+        end_of_file: i64,
+        number_of_links: u32,
+        delete_pending: u8,
+        directory: u8,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(
+            file: RawHandle,
+            info_class: i32,
+            info: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if !is_regular_non_link_file(&file.metadata()?) {
+        return Ok(false);
+    }
+    let mut info = MaybeUninit::<FileStandardInfo>::uninit();
+    // SAFETY: the handle remains open and the buffer matches the requested Win32 layout.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FILE_STANDARD_INFO_CLASS,
+            info.as_mut_ptr().cast(),
+            size_of::<FileStandardInfo>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a successful query initialized the requested FILE_STANDARD_INFO.
+    let info = unsafe { info.assume_init() };
+    Ok(info.number_of_links == 1 && info.delete_pending == 0)
+}
+
 fn resolve_and_check_standalone_target(path: &Path) -> Result<(PathBuf, String), SessionError> {
     let name = validate_standalone_filename(path, path)?;
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            if !is_regular_non_link_file(&meta) {
+            if !is_regular_non_link_file(&meta)
+                || !is_single_link_file(path, &meta).map_err(|source| SessionError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?
+            {
                 return Err(SessionError::InvalidDestination {
                     path: path.to_path_buf(),
                 });
@@ -1092,6 +1165,28 @@ mod tests {
             content: content.to_string(),
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_writer_releases_lock_with_another_descriptor_still_open() {
+        let dir = TestTempDir::new("cloned-lock");
+        let store = Store::at(dir.path.as_path()).unwrap();
+        let session = Session::new_at("model", "", "", false, false, 1_768_991_445).unwrap();
+        let id = session.id.clone();
+        let writer = store.create(session).unwrap();
+
+        // A child can temporarily inherit the open file description between fork and exec.
+        // A duplicated file descriptor keeps that description alive deterministically.
+        let inherited = writer._lock_file.0.try_clone().unwrap();
+        assert!(matches!(
+            store.open_for_resume(&id),
+            Err(SessionError::Locked { .. })
+        ));
+        drop(writer);
+        let resumed = store.open_for_resume(&id).unwrap();
+        assert_eq!(resumed.writer.id(), id);
+        drop(inherited);
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod support;
 use support::TempRoot;
 
 const ID_1: &str = "20260121-103045-0123456789abcdef";
+const INVALID_UTF8_MESSAGE: &[u8] = b"{\"role\":\"user\",\"extension\":\"\xff\"}";
 
 fn user_msg(content: &str) -> Message {
     Message {
@@ -48,8 +49,11 @@ fn matrix_invalid_header_and_unknown_version_and_oob_all_four_error() {
     let tmp = TempRoot::new("corruption-header");
     let store = Store::at(tmp.path.as_path()).unwrap();
 
-    // 1a. 非法首行（空文件 / 坏 JSON）
-    let cases_bad_header: Vec<Vec<u8>> = vec![b"".to_vec(), b"{not-json\n".to_vec()];
+    // 1a. 非法首行（空文件、坏 JSON、未知字段中有无效 UTF-8）。
+    let header = header_json(ID_1, 1, 0);
+    let mut bad_utf8_header = header.strip_suffix('}').unwrap().as_bytes().to_vec();
+    bad_utf8_header.extend_from_slice(b",\"extension\":\"\xff\"}\n");
+    let cases_bad_header = [Vec::new(), b"{not-json\n".to_vec(), bad_utf8_header];
     for raw in cases_bad_header {
         let p = write_raw_session(&tmp.path, ID_1, &raw);
         assert!(matches!(
@@ -66,6 +70,10 @@ fn matrix_invalid_header_and_unknown_version_and_oob_all_four_error() {
         ));
         assert!(matches!(
             store.read_messages_page(ID_1, 0, 10),
+            Err(SessionError::InvalidHeader(_))
+        ));
+        assert!(matches!(
+            store.load_header(ID_1),
             Err(SessionError::InvalidHeader(_))
         ));
         assert_eq!(std::fs::read(&p).unwrap(), raw);
@@ -162,20 +170,18 @@ fn matrix_corrupt_committed_prefix_all_four_error() {
     let tmp = TempRoot::new("corruption-committed-bad");
     let store = Store::at(tmp.path.as_path()).unwrap();
 
-    let bad_lines = [
-        "{bad json",
-        "{\"role\":\"\"}",
-        "   ",
-        "{\"role\":\"user\",\"content\":\"half",
+    let bad_lines: [&[u8]; 5] = [
+        b"{bad json",
+        b"{\"role\":\"\"}",
+        b"   ",
+        b"{\"role\":\"user\",\"content\":\"half",
+        INVALID_UTF8_MESSAGE,
     ];
+    let prefix = format!("{}\n{}\n", header_json(ID_1, 1, 2), msg_json("user", "ok"));
     for bad in bad_lines {
-        let raw = format!(
-            "{}\n{}\n{}\n",
-            header_json(ID_1, 1, 2),
-            msg_json("user", "ok"),
-            bad
-        )
-        .into_bytes();
+        let mut raw = prefix.as_bytes().to_vec();
+        raw.extend_from_slice(bad);
+        raw.push(b'\n');
         let p = write_raw_session(&tmp.path, ID_1, &raw);
         assert!(
             matches!(
@@ -211,60 +217,66 @@ fn matrix_uncommitted_complete_json_tail_four_entries() {
     );
     let committed_line = msg_json("user", "committed");
     let prefix_bytes = format!("{custom_header}\n{committed_line}\n").into_bytes();
-    let tail = format!(
-        "{}\n{}\n",
-        msg_json("assistant", "in-flight 1"),
-        msg_json("user", "in-flight 2")
-    );
-    let mut full_bytes = prefix_bytes.clone();
-    full_bytes.extend_from_slice(tail.as_bytes());
-    let p = write_raw_session(&tmp.path, ID_1, &full_bytes);
+    for terminal_lf in ["", "\n"] {
+        let tail = format!(
+            "{}\n{}{terminal_lf}",
+            msg_json("assistant", "in-flight 1"),
+            msg_json("user", "in-flight 2")
+        );
+        let mut full_bytes = prefix_bytes.clone();
+        full_bytes.extend_from_slice(tail.as_bytes());
+        let p = write_raw_session(&tmp.path, ID_1, &full_bytes);
 
-    // 1. load: 明确告警 UncommittedTailIgnored，仅返回已提交前缀，零改动
-    let loaded = store.load(ID_1).unwrap();
-    assert_eq!(loaded.session.messages.len(), 1);
-    assert_eq!(loaded.session.messages[0].content, "committed");
-    assert_eq!(
-        loaded.warnings,
-        vec![LoadWarning::UncommittedTailIgnored { complete_lines: 2 }]
-    );
-    assert_eq!(std::fs::read(&p).unwrap(), full_bytes);
+        // 1. load: 明确告警 UncommittedTailIgnored，仅返回已提交前缀，零改动
+        let loaded = store
+            .load(ID_1)
+            .unwrap_or_else(|err| panic!("terminal_lf={terminal_lf:?}: {err:?}"));
+        assert_eq!(loaded.session.messages.len(), 1);
+        assert_eq!(loaded.session.messages[0].content, "committed");
+        assert_eq!(
+            loaded.warnings,
+            vec![LoadWarning::UncommittedTailIgnored { complete_lines: 2 }]
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), full_bytes);
 
-    // 2. load_committed_prefix_readonly: 告警 UncommittedTailSkippedReadonly，仅返回已提交前缀，零改动
-    let ro = store.load_committed_prefix_readonly(ID_1).unwrap();
-    assert_eq!(ro.session.messages.len(), 1);
-    assert_eq!(
-        ro.warnings,
-        vec![LoadWarning::UncommittedTailSkippedReadonly {
-            complete_lines: 2,
-            had_corrupt_or_truncated_tail: false,
-        }]
-    );
-    assert_eq!(std::fs::read(&p).unwrap(), full_bytes);
+        // 2. load_committed_prefix_readonly: 告警 UncommittedTailSkippedReadonly，仅返回已提交前缀，零改动
+        let ro = store.load_committed_prefix_readonly(ID_1).unwrap();
+        assert_eq!(ro.session.messages.len(), 1);
+        assert_eq!(ro.session.messages[0].content, "committed");
+        assert_eq!(
+            ro.warnings,
+            vec![LoadWarning::UncommittedTailSkippedReadonly {
+                complete_lines: 2,
+                had_corrupt_or_truncated_tail: false,
+            }]
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), full_bytes);
 
-    // 3. read_messages_page: 返回全部 3 条记录（含进行中记录）
-    let page = store.read_messages_page(ID_1, 0, 10).unwrap();
-    assert_eq!(page.raw_messages.len(), 3);
-    assert!(!page.has_more);
-    assert_eq!(std::fs::read(&p).unwrap(), full_bytes);
+        // 3. read_messages_page: 返回全部 3 条记录（含进行中记录）
+        let page = store.read_messages_page(ID_1, 0, 10).unwrap();
+        assert_eq!(page.raw_messages.len(), 3);
+        assert!(!page.has_more);
+        assert_eq!(std::fs::read(&p).unwrap(), full_bytes);
 
-    // 4. open_for_resume: 告警并原子截断重写至原始已提交前缀字节（保留 updated_at 与 custom_ext）
-    let resumed = store.open_for_resume(ID_1).unwrap();
-    assert_eq!(
-        resumed.warnings,
-        vec![LoadWarning::UncommittedTailTruncated {
-            complete_lines: 2,
-            had_corrupt_or_truncated_tail: false,
-        }]
-    );
-    assert_eq!(resumed.writer.session().messages.len(), 1);
-    assert_eq!(resumed.writer.session().updated_at, 1_768_991_555);
-    drop(resumed);
+        // 4. open_for_resume: 告警并原子截断重写至原始已提交前缀字节（保留 updated_at 与 custom_ext）
+        let resumed = store.open_for_resume(ID_1).unwrap();
+        assert_eq!(
+            resumed.warnings,
+            vec![LoadWarning::UncommittedTailTruncated {
+                complete_lines: 2,
+                had_corrupt_or_truncated_tail: false,
+            }]
+        );
+        assert_eq!(resumed.writer.session().messages.len(), 1);
+        assert_eq!(resumed.writer.session().messages[0].content, "committed");
+        assert_eq!(resumed.writer.session().updated_at, 1_768_991_555);
+        drop(resumed);
 
-    let after_resume_bytes = std::fs::read(&p).unwrap();
-    assert_eq!(after_resume_bytes, prefix_bytes);
-    let after_str = String::from_utf8(after_resume_bytes).unwrap();
-    assert!(after_str.contains("\"custom_ext\":\"keep-me\""));
+        let after_resume_bytes = std::fs::read(&p).unwrap();
+        assert_eq!(after_resume_bytes, prefix_bytes);
+        let after_str = String::from_utf8(after_resume_bytes).unwrap();
+        assert!(after_str.contains("\"custom_ext\":\"keep-me\""));
+    }
 }
 
 #[test]
@@ -324,6 +336,70 @@ fn matrix_uncommitted_truncated_and_corrupt_tail_four_entries() {
 }
 
 #[test]
+fn matrix_invalid_utf8_uncommitted_tail_four_entries() {
+    let tmp = TempRoot::new("corruption-tail-utf8");
+    let store = Store::at(tmp.path.as_path()).unwrap();
+    let prefix_bytes = format!(
+        "{}\n{}\n",
+        header_json(ID_1, 1, 1),
+        msg_json("user", "committed")
+    )
+    .into_bytes();
+
+    // An invalid byte in an ignored field remains corruption if the JSON is also torn.
+    let torn = &INVALID_UTF8_MESSAGE[..INVALID_UTF8_MESSAGE.len() - 1];
+    for (record, terminal_lf) in [
+        (INVALID_UTF8_MESSAGE, b"".as_slice()),
+        (INVALID_UTF8_MESSAGE, b"\n".as_slice()),
+        (torn, b"".as_slice()),
+    ] {
+        let mut full_bytes = prefix_bytes.clone();
+        full_bytes
+            .extend_from_slice(format!("{}\n", msg_json("assistant", "valid tail")).as_bytes());
+        full_bytes.extend_from_slice(record);
+        full_bytes.extend_from_slice(terminal_lf);
+        let p = write_raw_session(&tmp.path, ID_1, &full_bytes);
+
+        assert!(matches!(
+            store.load(ID_1),
+            Err(SessionError::CorruptTail { line: 4, .. })
+        ));
+        assert_eq!(std::fs::read(&p).unwrap(), full_bytes);
+
+        let ro = store.load_committed_prefix_readonly(ID_1).unwrap();
+        assert_eq!(ro.session.messages.len(), 1);
+        assert_eq!(ro.session.messages[0].content, "committed");
+        assert_eq!(
+            ro.warnings,
+            vec![LoadWarning::UncommittedTailSkippedReadonly {
+                complete_lines: 1,
+                had_corrupt_or_truncated_tail: true,
+            }]
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), full_bytes);
+
+        assert!(matches!(
+            store.read_messages_page(ID_1, 0, 10),
+            Err(SessionError::CorruptTail { line: 4, .. })
+        ));
+        assert_eq!(std::fs::read(&p).unwrap(), full_bytes);
+
+        let resumed = store.open_for_resume(ID_1).unwrap();
+        assert_eq!(resumed.writer.session().messages.len(), 1);
+        assert_eq!(resumed.writer.session().messages[0].content, "committed");
+        assert_eq!(
+            resumed.warnings,
+            vec![LoadWarning::UncommittedTailTruncated {
+                complete_lines: 1,
+                had_corrupt_or_truncated_tail: true,
+            }]
+        );
+        drop(resumed);
+        assert_eq!(std::fs::read(&p).unwrap(), prefix_bytes);
+    }
+}
+
+#[test]
 fn read_messages_page_validates_committed_outside_window_and_tail_eof_rules() {
     let tmp = TempRoot::new("corruption-paging-fixtures");
     let store = Store::at(tmp.path.as_path()).unwrap();
@@ -366,39 +442,45 @@ fn read_messages_page_validates_committed_outside_window_and_tail_eof_rules() {
     assert_eq!(std::fs::read(&p).unwrap(), raw_valid_no_lf);
 
     // (b) 截断半行（无 LF） -> 跳过
-    let raw_torn_no_lf = format!(
-        "{}\n{}\n{{\"role\":\"assistant\",\"content\":\"cut",
+    let prefix = format!(
+        "{}\n{}\n",
         header_json(ID_1, 1, 1),
         msg_json("user", "committed")
-    )
-    .into_bytes();
-    let p = write_raw_session(&tmp.path, ID_1, &raw_torn_no_lf);
-    let page_b = store.read_messages_page(ID_1, 0, 10).unwrap();
-    assert_eq!(page_b.raw_messages.len(), 1);
-    assert_eq!(std::fs::read(&p).unwrap(), raw_torn_no_lf);
+    );
+    for torn in [
+        b"{\"role\":\"assistant\",\"content\":\"cut".as_slice(),
+        b"{\"role\":\"assistant\",\"content\":\"\xe4\xb8".as_slice(),
+    ] {
+        let mut raw = prefix.as_bytes().to_vec();
+        raw.extend_from_slice(torn);
+        let p = write_raw_session(&tmp.path, ID_1, &raw);
+        let page = store.read_messages_page(ID_1, 0, 10).unwrap();
+        assert_eq!(page.raw_messages.len(), 1);
+        assert_eq!(std::fs::read(&p).unwrap(), raw);
+    }
 
-    // (c) 换行结束的空白坏行（空行与空格行） -> 全部硬报错（不跳过空白行）
-    for blank in ["\n", "   \n", "\t  \n"] {
-        let raw_blank = format!(
+    // (c) 空白行、完整的无效 JSON 及完整但非法的消息 DTO -> 全部硬报错。
+    for bad in ["\n", "   \n", "\t  \n", "{bad}", r#"{"role":""}"#] {
+        let raw_bad = format!(
             "{}\n{}\n{}",
             header_json(ID_1, 1, 1),
             msg_json("user", "committed"),
-            blank
+            bad
         )
         .into_bytes();
-        let p = write_raw_session(&tmp.path, ID_1, &raw_blank);
+        let p = write_raw_session(&tmp.path, ID_1, &raw_bad);
         assert!(
             matches!(
                 store.read_messages_page(ID_1, 0, 10),
                 Err(SessionError::CorruptTail { line: 3, .. })
             ),
-            "blank={blank:?}"
+            "bad={bad:?}"
         );
         assert!(matches!(
             store.load(ID_1),
             Err(SessionError::CorruptTail { line: 3, .. })
         ));
-        assert_eq!(std::fs::read(&p).unwrap(), raw_blank);
+        assert_eq!(std::fs::read(&p).unwrap(), raw_bad);
 
         // open_for_resume 清理空白坏行尾段并保留已提交前缀
         let res = store.open_for_resume(ID_1).unwrap();

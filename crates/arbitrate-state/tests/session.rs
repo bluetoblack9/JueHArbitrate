@@ -267,6 +267,28 @@ fn save_to_rejects_managed_transcript_and_lock_destinations() {
     assert_eq!(std::fs::read(&lock).unwrap(), b"");
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn save_to_rejects_hard_link_to_managed_session() {
+    let tmp = TempRoot::new("session-hardlink");
+    let store = Store::at(tmp.path.as_path()).unwrap();
+    let session = Session::new_at("model", "", "", false, false, 1_768_991_445).unwrap();
+    let writer = store.create(session).unwrap();
+    let managed = writer.path().to_owned();
+    let before = std::fs::read(&managed).unwrap();
+    let alias = tmp.path.join("standalone.jsonl");
+    std::fs::hard_link(&managed, &alias).unwrap();
+
+    let mut other = Session::new_at("other", "", "", false, false, 1_768_992_000).unwrap();
+    assert!(matches!(
+        save_to_at(&alias, &mut other, 1_768_992_005),
+        Err(SessionError::InvalidDestination { path }) if path == alias
+    ));
+    assert_eq!(std::fs::read(&managed).unwrap(), before);
+    assert_eq!(std::fs::read(&alias).unwrap(), before);
+    assert!(!tmp.path.join("standalone.jsonl.lock").exists());
+}
+
 #[test]
 fn create_same_id_locked_and_already_exists_preserves_bytes() {
     let tmp = TempRoot::new("session-create-same-id");
@@ -879,6 +901,12 @@ fn latest_empty_and_picks_most_recently_updated() {
     assert_eq!(store.latest().unwrap().unwrap().session.id, id1);
     assert_eq!(store.latest_readonly().unwrap().unwrap().session.id, id1);
     assert_ne!(id1, id2);
+
+    // Equal update timestamps use ascending canonical IDs, independently of enumeration order.
+    let mut w2 = store.open_for_resume(&id2).unwrap().writer;
+    w2.save_atomic_at(1_768_992_000).unwrap();
+    drop(w2);
+    assert_eq!(store.latest_id().unwrap().as_deref(), Some(id1.as_str()));
 }
 
 #[test]
