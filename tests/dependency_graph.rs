@@ -281,3 +281,209 @@ fn metadata_keeps_dev_build_optional_and_other_target_declarations() {
     assert_eq!(violations.len(), 3);
     assert!(violations.iter().all(|v| v.kind == "direct"));
 }
+
+const FORBIDDEN_EXTERNAL_FOR_PURE_LAYERS: &[&str] = &[
+    "reqwest",
+    "hyper",
+    "hyper-util",
+    "h2",
+    "rustls",
+    "tokio-rustls",
+    "native-tls",
+    "ratatui",
+    "crossterm",
+    "tokio",
+    "landlock",
+];
+
+fn resolved_external_closures(meta: &serde_json::Value) -> BTreeMap<String, BTreeSet<String>> {
+    let id_to_name: BTreeMap<&str, &str> = meta["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["id"].as_str().unwrap(), p["name"].as_str().unwrap()))
+        .collect();
+    let member_ids: BTreeSet<&str> = meta["workspace_members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    let nodes: BTreeMap<&str, Vec<&str>> = meta["resolve"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            let id = n["id"].as_str().unwrap();
+            let deps = n["deps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["pkg"].as_str().unwrap())
+                .collect();
+            (id, deps)
+        })
+        .collect();
+
+    let mut closures = BTreeMap::new();
+    for member_id in &member_ids {
+        let member_name = id_to_name[member_id].to_string();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut queue: VecDeque<&str> = VecDeque::new();
+        queue.push_back(member_id);
+        while let Some(cur) = queue.pop_front() {
+            for next in nodes.get(cur).cloned().unwrap_or_default() {
+                if seen.insert(next) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        let external: BTreeSet<String> = seen
+            .into_iter()
+            .filter(|id| !member_ids.contains(id))
+            .map(|id| id_to_name[id].to_string())
+            .collect();
+        closures.insert(member_name, external);
+    }
+    closures
+}
+
+fn check_forbidden_external(
+    closures: &BTreeMap<String, BTreeSet<String>>,
+    pure_members: &[&str],
+    forbidden: &[&str],
+) -> Vec<(String, String)> {
+    let mut hits = Vec::new();
+    for member in pure_members {
+        let deps = closures
+            .get(*member)
+            .unwrap_or_else(|| panic!("missing workspace member in resolve graph: {member}"));
+        for bad in forbidden {
+            if deps.contains(*bad) {
+                hits.push(((*member).to_string(), (*bad).to_string()));
+            }
+        }
+    }
+    hits
+}
+
+fn serde_json_has_preserve_order(meta: &serde_json::Value) -> bool {
+    let id_to_name: BTreeMap<&str, &str> = meta["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["id"].as_str().unwrap(), p["name"].as_str().unwrap()))
+        .collect();
+    meta["resolve"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| id_to_name.get(n["id"].as_str().unwrap()) == Some(&"serde_json"))
+        .any(|n| {
+            n["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f.as_str() == Some("preserve_order"))
+        })
+}
+
+#[test]
+fn real_workspace_core_and_state_have_no_forbidden_external_deps_or_preserve_order() {
+    for extra in [&[][..], &["--all-features"][..]] {
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.args(["metadata", "--locked", "--format-version", "1"])
+            .args(extra);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "cargo metadata {extra:?} failed");
+        let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+
+        let edges = local_edges(&meta);
+        let state_targets: BTreeSet<_> = edges
+            .iter()
+            .filter(|(from, _)| from == "arbitrate-state")
+            .map(|(_, to)| to.as_str())
+            .collect();
+        assert_eq!(state_targets, BTreeSet::from(["arbitrate-core"]));
+
+        let tools_targets: BTreeSet<_> = edges
+            .iter()
+            .filter(|(from, _)| from == "arbitrate-tools")
+            .map(|(_, to)| to.as_str())
+            .collect();
+        assert_eq!(
+            tools_targets,
+            BTreeSet::from(["arbitrate-core", "arbitrate-state", "arbitrate-deepseek"])
+        );
+
+        let closures = resolved_external_closures(&meta);
+        let hits = check_forbidden_external(
+            &closures,
+            &["arbitrate-core", "arbitrate-state"],
+            FORBIDDEN_EXTERNAL_FOR_PURE_LAYERS,
+        );
+        assert!(hits.is_empty(), "禁止的外部传递依赖 ({extra:?}): {hits:?}");
+        assert!(
+            !serde_json_has_preserve_order(&meta),
+            "workspace 禁止启用 serde_json/preserve_order ({extra:?})"
+        );
+    }
+}
+
+#[test]
+fn synthetic_forbidden_external_optional_dep_and_preserve_order_are_detected() {
+    let clean_meta = serde_json::json!({
+        "workspace_members": ["core-id", "state-id"],
+        "packages": [
+            {"id": "core-id", "name": "arbitrate-core", "manifest_path": "/w/core/Cargo.toml", "dependencies": []},
+            {"id": "state-id", "name": "arbitrate-state", "manifest_path": "/w/state/Cargo.toml", "dependencies": []},
+            {"id": "sj-id", "name": "serde_json", "manifest_path": "/ext/sj/Cargo.toml", "dependencies": []}
+        ],
+        "resolve": {
+            "nodes": [
+                {"id": "core-id", "features": [], "deps": [{"pkg": "sj-id"}]},
+                {"id": "state-id", "features": [], "deps": [{"pkg": "core-id"}]},
+                {"id": "sj-id", "features": ["std"], "deps": []}
+            ]
+        }
+    });
+    assert!(
+        check_forbidden_external(
+            &resolved_external_closures(&clean_meta),
+            &["arbitrate-core", "arbitrate-state"],
+            FORBIDDEN_EXTERNAL_FOR_PURE_LAYERS,
+        )
+        .is_empty()
+    );
+    assert!(!serde_json_has_preserve_order(&clean_meta));
+
+    // 反例：模拟通过非默认/可选 feature（`--all-features` 解析结果）在 state 引入间接 reqwest，并启用 preserve_order
+    let meta = serde_json::json!({
+        "workspace_members": ["core-id", "state-id"],
+        "packages": [
+            {"id": "core-id", "name": "arbitrate-core", "manifest_path": "/w/core/Cargo.toml", "dependencies": []},
+            {"id": "state-id", "name": "arbitrate-state", "manifest_path": "/w/state/Cargo.toml",
+             "dependencies": [{"name": "helper-crate", "optional": true}]},
+            {"id": "mid-id", "name": "helper-crate", "manifest_path": "/ext/mid/Cargo.toml", "dependencies": []},
+            {"id": "req-id", "name": "reqwest", "manifest_path": "/ext/req/Cargo.toml", "dependencies": []},
+            {"id": "sj-id", "name": "serde_json", "manifest_path": "/ext/sj/Cargo.toml", "dependencies": []}
+        ],
+        "resolve": {
+            "nodes": [
+                {"id": "core-id", "features": [], "deps": [{"pkg": "sj-id"}]},
+                {"id": "state-id", "features": ["opt-net"], "deps": [{"pkg": "core-id"}, {"pkg": "mid-id"}]},
+                {"id": "mid-id", "features": [], "deps": [{"pkg": "req-id"}]},
+                {"id": "req-id", "features": [], "deps": []},
+                {"id": "sj-id", "features": ["std", "preserve_order"], "deps": []}
+            ]
+        }
+    });
+    let closures = resolved_external_closures(&meta);
+    let hits = check_forbidden_external(
+        &closures,
+        &["arbitrate-core", "arbitrate-state"],
+        FORBIDDEN_EXTERNAL_FOR_PURE_LAYERS,
+    );
+    assert_eq!(hits, vec![(s("arbitrate-state"), s("reqwest"))]);
+    assert!(serde_json_has_preserve_order(&meta));
+}
