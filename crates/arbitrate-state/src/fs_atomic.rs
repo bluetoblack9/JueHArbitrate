@@ -107,6 +107,10 @@ pub(crate) struct PreparedWorkspaceFile {
 }
 
 impl PreparedWorkspaceFile {
+    pub(crate) fn path(&self) -> &Path {
+        &self.temp.path
+    }
+
     /// Returns the effective Unix permissions, including the effect of umask on default mode.
     pub(crate) fn mode(&self) -> Option<u32> {
         self.mode

@@ -261,6 +261,8 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
 
 持项目锁先写意图，再按期望旧值条件变更引用并原子更新索引。恢复时若引用已达到期望状态，按需补齐索引并清除意图。引用和索引均处于前态时清除意图，允许重试。其他情况返回 `RecoveryRequired` 并保留现场。离线列表发现意图时直接报告，保持 Git 零调用。File CAS 清理保留 Git 引用、记录和意图。
 
+Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` 使用 `--no-deref` 和期望旧 OID，保证写入和删除操作只作用于检查点引用本身。
+
 - **File CAS 层 `checkpoints/index.jsonl`**：位于 `<checkpoint-dir>/checkpoints/index.jsonl`，每行携带 `schema_version: 1`：
 
 | 字段 | 类型 | 必填 / 默认 | 语义 |
@@ -285,6 +287,7 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
   - Blob 存储路径：`<checkpoint-dir>/checkpoints/blobs/sha256/<aa>/<bb>/<rest>`（其中 `<aa>` 为 64 位 SHA-256 hex 第 0..2 字符，`<bb>` 为第 2..4 字符，`<rest>` 为第 4..64 字符）。
 
 - 捕获先发布带空 `after_sha` 的原始记录，再由同一持锁句柄完成或取消。丢弃句柄或退出进程会保留未完成记录。重开同一会话后，该路径的新捕获和 undo/redo 返回 `MissingAfterSha`，其他路径仍可定向恢复。普通会话清理成功时移除 File CAS 历史，`keep_on_exit` 保留历史和屏障。缺少任一摘要键属于索引损坏。
+- 工具在已验证文件内原地写入时，完成捕获仍核对原文件身份和预期后态字节。首次创建或原子替换由 `CheckpointManager::write_snapshot_atomic` 使用同一待完成句柄发布，句柄记录临时文件改名前的身份以核实真正发布的文件。Plan 5 的工具适配器在写入授权后使用该入口，继续沿用 M2.0 的 `Snapshotter` 签名。
 - 回放按序应用审计行。同路径的已撤销事件遇到一次新完成的捕获后永久废弃，仍保留供查询。取消记录不截断 redo。恢复前检查路径、预期内容及 blob 完整性。Unix 覆盖文件保留其当前权限，重建文件使用对应快照模式，缺省用 `0o644` 并应用 umask。
 
 **File CAS 恢复意图 `<checkpoint-dir>/checkpoints/restore-pending.json`**。
