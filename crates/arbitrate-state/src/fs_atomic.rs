@@ -21,14 +21,22 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::path::Component;
 
         if dir.as_os_str().is_empty() {
             return Ok(());
         }
-        atomic::ensure_dir_0700(dir)?;
-        // Set permissions on the opened directory so a final symlink cannot redirect chmod.
         // Strip trailing separators and "." so the final filename is checked by O_NOFOLLOW.
-        let directory_path: PathBuf = dir.components().collect();
+        let components = dir.components();
+        if matches!(components.clone().next_back(), Some(Component::ParentDir)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private directory must not end in a parent component",
+            ));
+        }
+        let directory_path: PathBuf = components.collect();
+        atomic::ensure_dir_0700(&directory_path)?;
+        // Set permissions on the opened directory so a final symlink cannot redirect chmod.
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -538,6 +546,20 @@ mod tests {
             assert_eq!(mode(&dir.0), 0o751, "{}", path.display());
             assert!(result.is_err(), "{}", path.display());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_parent_component_does_not_modify_ancestors() {
+        let dir = TestDir::new();
+        chmod(&dir.0, 0o751);
+        let child = dir.0.join("child");
+
+        let result = ensure_private_dir(&child.join(".."));
+
+        assert_eq!(mode(&dir.0), 0o751);
+        assert!(!child.exists());
+        assert!(result.is_err());
     }
 
     #[cfg(unix)]
