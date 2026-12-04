@@ -75,7 +75,7 @@ fn fit_with_notice(text: &str, max_tokens: usize) -> String {
     let mut low = 0;
     let mut high = chars.len();
     while low < high {
-        let mid = (low + high + 1) / 2;
+        let mid = low + (high - low).div_ceil(2);
         let prefix: String = chars[..mid].iter().collect();
         let candidate = format!("{}{}", prefix.trim_end(), suffix);
         if estimate_tokens(&candidate) <= max_tokens {
