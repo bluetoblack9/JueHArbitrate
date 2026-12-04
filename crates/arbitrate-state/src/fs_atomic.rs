@@ -20,11 +20,20 @@ pub(crate) enum BoundedReadError {
 pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
         if dir.as_os_str().is_empty() {
             return Ok(());
         }
         atomic::ensure_dir_0700(dir)?;
-        atomic::set_mode(dir, 0o700)
+        // Set permissions on the opened directory so a final symlink cannot redirect chmod.
+        // Strip trailing separators and "." so the final filename is checked by O_NOFOLLOW.
+        let directory_path: PathBuf = dir.components().collect();
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(directory_path)?;
+        directory.set_permissions(fs::Permissions::from_mode(0o700))
     }
     #[cfg(not(unix))]
     {
@@ -512,6 +521,23 @@ mod tests {
         assert_eq!(mode(&private), 0o700);
         assert_eq!(mode(&target), 0o600);
         assert_eq!(mode(&dir.0), 0o751);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_alias_does_not_change_ancestor_permissions() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TestDir::new();
+        chmod(&dir.0, 0o751);
+        let alias = dir.0.join("private");
+        symlink(&dir.0, &alias).unwrap();
+
+        for path in [alias.clone(), alias.join("."), alias.join("")] {
+            let result = ensure_private_dir(&path);
+            assert_eq!(mode(&dir.0), 0o751, "{}", path.display());
+            assert!(result.is_err(), "{}", path.display());
+        }
     }
 
     #[cfg(unix)]
