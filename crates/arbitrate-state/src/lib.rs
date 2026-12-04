@@ -7,3 +7,4 @@ pub(crate) mod fs_atomic;
 pub mod memory;
 pub mod session;
 pub mod skillmgr;
+pub mod soul;
