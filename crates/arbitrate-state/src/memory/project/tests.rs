@@ -233,10 +233,7 @@ fn assert_recovery_rejected(fixture: &Fixture, case: &str) {
 
 #[test]
 fn archive_preflights_both_sides_before_publishing_history() {
-    for (file, bad_contents) in [
-        (ACTIVE, THIRD_ACTIVE_ROW),
-        (ACTIVE_NEXT, b"bad pending digest"),
-    ] {
+    for (file, bad_contents) in [(ACTIVE, THIRD_ACTIVE_ROW), (ACTIVE_NEXT, ROW)] {
         let fixture = Fixture::new();
         install_intent(&fixture, &intent_json(Some(ROW), None), Some(ROW), None);
         fs::write(fixture.dir.join(file), bad_contents).unwrap();
