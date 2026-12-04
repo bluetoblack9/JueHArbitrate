@@ -3,5 +3,6 @@
 pub mod assets;
 pub mod atomic;
 pub mod checkpoint;
+pub(crate) mod fs_atomic;
 pub mod session;
 pub mod skillmgr;

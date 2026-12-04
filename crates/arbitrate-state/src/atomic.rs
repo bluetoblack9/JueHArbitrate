@@ -8,14 +8,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+pub(crate) fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
@@ -73,7 +73,7 @@ pub fn set_file_mode_0600(path: &Path) -> io::Result<()> {
     set_mode(path, 0o600)
 }
 
-fn tmp_path(path: &Path) -> PathBuf {
+pub(crate) fn tmp_path(path: &Path) -> PathBuf {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().map(|s| s.to_owned()).unwrap_or_default();
     name.push(format!(".{}.{}.tmp", std::process::id(), n));
@@ -218,20 +218,22 @@ pub fn format_compact_utc(secs: i64) -> io::Result<String> {
     ))
 }
 
-/// Reads 8 cryptographically strong random bytes from `/dev/urandom` on Unix.
-#[cfg(unix)]
+/// Reads 8 cryptographically strong random bytes from the operating system.
 pub fn random_bytes_8() -> io::Result<[u8; 8]> {
-    use std::io::Read;
-
-    let mut file = std::fs::File::open("/dev/urandom")?;
     let mut buf = [0u8; 8];
-    file.read_exact(&mut buf)?;
+    fill_random_bytes(&mut buf)?;
     Ok(buf)
 }
 
-/// Reads 8 cryptographically strong random bytes via `BCryptGenRandom` on Windows.
+#[cfg(unix)]
+pub(crate) fn fill_random_bytes(buf: &mut [u8]) -> io::Result<()> {
+    use std::io::Read;
+
+    std::fs::File::open("/dev/urandom")?.read_exact(buf)
+}
+
 #[cfg(windows)]
-pub fn random_bytes_8() -> io::Result<[u8; 8]> {
+pub(crate) fn fill_random_bytes(buf: &mut [u8]) -> io::Result<()> {
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
 
     #[link(name = "bcrypt")]
@@ -244,14 +246,15 @@ pub fn random_bytes_8() -> io::Result<[u8; 8]> {
         ) -> i32;
     }
 
-    let mut buf = [0u8; 8];
-    // SAFETY: `buf` is a valid 8-byte buffer for the duration of the FFI call and
-    // `h_alg` is null as required when `BCRYPT_USE_SYSTEM_PREFERRED_RNG` is specified.
+    let len =
+        u32::try_from(buf.len()).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    // SAFETY: `buf` is writable for `len` bytes throughout the call. The system
+    // preferred RNG flag requires a null algorithm handle.
     let status = unsafe {
         BCryptGenRandom(
             core::ptr::null_mut(),
             buf.as_mut_ptr(),
-            8,
+            len,
             BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         )
     };
@@ -260,7 +263,7 @@ pub fn random_bytes_8() -> io::Result<[u8; 8]> {
             "BCryptGenRandom failed: NTSTATUS 0x{status:08x}"
         )));
     }
-    Ok(buf)
+    Ok(())
 }
 
 #[cfg(test)]
