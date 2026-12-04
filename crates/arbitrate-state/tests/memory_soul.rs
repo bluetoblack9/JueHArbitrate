@@ -266,16 +266,41 @@ fn memory_restart_gc_archive_autopromote_and_readonly_load() {
     memory.add(auto.clone(), 4).unwrap();
     let promoted = memory.add(auto, 5).unwrap();
     assert!(!promoted.auto_sourced);
+
     memory
         .add(Entry::new("archive-me", "old", "archive persists"), 5)
         .unwrap();
     memory.archive("archive-me", Some("test"), 6).unwrap();
     assert_eq!(memory.load_archived().unwrap().len(), 1);
 
+    let first_gc_at = 120 * 86_400;
+    let mut gc_entry = Entry::new("gc-me", "old", "survives delayed GC archive");
+    gc_entry.created_at = 10;
+    gc_entry.last_recalled_at = 10;
+    memory.add(gc_entry, 10).unwrap();
+    let first_gc = memory.run_gc_with_half_life(first_gc_at, 1).unwrap();
+    assert_eq!(first_gc.marked_stale, 1);
+
+    drop(memory);
+    let memory = ProjectMemory::load_or_create(&paths, &project, first_gc_at + 1).unwrap();
+    assert_eq!(memory.get("gc-me").unwrap().stale_since, Some(first_gc_at));
+    let archive_gc = memory
+        .run_gc_with_half_life(first_gc_at + 60 * 86_400, 1)
+        .unwrap();
+    assert_eq!(archive_gc.archived, 1);
+    let archived_gc = memory
+        .load_archived()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name == "gc-me")
+        .unwrap();
+    assert_eq!(archived_gc.content, "survives delayed GC archive");
+    assert_eq!(archived_gc.archive_reason.as_deref(), Some("decay-gc"));
+
     let readonly = ProjectMemory::load_read_only(&paths, &project)
         .unwrap()
         .unwrap();
-    assert_eq!(readonly.get("automatic").unwrap().auto_sourced, false);
+    assert!(!readonly.get("automatic").unwrap().auto_sourced);
     let before = fs::read(readonly.memory_dir().join("memory.jsonl")).unwrap();
     drop(readonly);
     let readonly = ProjectMemory::load_read_only(&paths, &project)
