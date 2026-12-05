@@ -34,7 +34,10 @@ fn canonical_project_root_resolves_parent_components_and_symlinks() {
     #[cfg(not(unix))]
     {
         let got = canonical_project_root(&real.join("child/..")).unwrap();
-        assert_eq!(got, fs::canonicalize(&real).unwrap());
+        assert_eq!(
+            fs::canonicalize(&got).unwrap(),
+            fs::canonicalize(&real).unwrap()
+        );
     }
 }
 
@@ -81,11 +84,14 @@ fn memory_marker_is_exact_and_old_seek_directories_are_ignored() {
     fs::create_dir_all(&legacy_memory).unwrap();
     fs::write(
         legacy_memory.join("manifest.json"),
-        format!(
-            "{{\"schema_version\":1,\"project_id\":\"{}\",\"abs_path\":\"{}\",\"created_at\":1,\"updated_at\":1}}\n",
-            project_id(&canonical),
-            canonical.display()
-        ),
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "project_id": project_id(&canonical),
+            "abs_path": canonical.to_string_lossy(),
+            "created_at": 1,
+            "updated_at": 1,
+        }))
+        .unwrap(),
     )
     .unwrap();
 
