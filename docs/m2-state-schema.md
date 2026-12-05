@@ -18,9 +18,9 @@
    - 所有持久化时间字段统一使用 **Unix epoch 秒（`i64`，UTC）**（延续 M0 `pricing`、`types` 与 `opencatalog` 约定）。
    - 导出 Markdown 或 CLI 展示需要人类可读时间时，使用纯 `std` 算法格式化为 RFC 3339，不引入 `chrono` 或 `time`；超出公历 `0000..=9999` 年范围时，展示层回退输出 `Unix seconds: <secs>`（不 panic，磁盘持久化字段仍保持 `i64`）。
 3. **权限与原子写原语**：
-   - 权限（Unix）：新建持久化目录统一 `0700`，敏感文件（会话、信任库、审计日志等）统一 `0600`。
-   - 原子写流程：在目标文件同目录创建排他临时文件 `<filename>.<pid>.<counter>.tmp`（`OpenOptions::new().write(true).create_new(true)`）→ `write_all` → `sync_all` → `rename` 替换目标文件。
-   - Windows 替换兼容：`rename` 遇到共享冲突（`std::io::ErrorKind::PermissionDenied` 或 `raw_os_error() == Some(32)`）时执行有界重试；若最终失败则清理 `.tmp` 文件并返回明确错误。
+   - 权限（Unix）：私有持久化目录使用 `0700`，敏感文件使用 `0600`。新创建的路径组件按 `0700` 校准，既有祖先目录保持原权限。Plan 3 的私有目录写入拒绝末级目录链接或末级 `..`，以免改变祖先权限。项目本地标记、项目技能与工作区文件使用普通项目权限策略，工作区恢复的模式规则见 §4。
+   - 原子写流程：在目标文件同目录创建排他临时文件 `<filename>.<pid>.<counter>.tmp`（`OpenOptions::new().write(true).create_new(true)`）→ `write_all` → `sync_all` → 关闭句柄 → `rename` 替换目标文件。写入、同步或发布失败时清理未提交的临时文件并返回错误。
+   - Windows 替换兼容：`rename` 遇到共享或锁冲突（`std::io::ErrorKind::PermissionDenied` 或系统错误码 `32` / `33`）时执行有界重试。
 4. **序列化键序不变量**：
    - Workspace 严禁开启 `serde_json/preserve_order`，保证 `serde_json::Value` 基于 `BTreeMap` 的确定性键序，防止前缀缓存键序漂移。
 5. **版本策略（`schema_version: u32 = 1`）与异常处理优先级**：
@@ -29,11 +29,13 @@
      - **Session JSONL（`<id>.jsonl`）**：`schema_version: 1` **仅存在于 Line 1 Header**；Lines 2..N 消息行继承首行版本，**不重复携带 `schema_version`**。
      - **其余按行独立 schema 的 JSONL**（`memory.jsonl`、`archived.jsonl`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.stats.jsonl`、`hooks-audit.jsonl`）：**每行各自携带 `schema_version: 1`**。
    - **异常处理优先级（通用硬报错 vs 显式域特例）**：
-     1. **默认强一致域（hard error）**：除下方两项显式特例及 Session 未提交尾段外，强一致文件遇到版本、语法或结构异常一律按 **hard error** 明确报错，禁止静默忽略或降级猜读：
+     1. **默认强一致域（hard error）**：强一致文件遇到版本、语法或结构异常一律明确报错。Session 未提交尾段及其余显式特例遵循各自读取规则：
         - **Session JSONL（`<id>.jsonl`）**：`schema_version` **仅在 Line 1 Header 校验**（缺省或非 `1`、JSON 损坏或 `committed_message_count` 越界均 hard error）；**已提交消息行（`0..committed_message_count`）不校验 `schema_version`**，只校验 JSON 语法、消息内容与 DTO 结构合法性（损坏或结构非法均 hard error）；**未提交尾段（`committed_message_count` 之后的完整行或 EOF 截断半行/坏行）**不适用此条统一硬报错，严格按 §2.6 四类读取/恢复行为矩阵差异化处理（例如 `load` 对残尾硬报错、`load_committed_prefix_readonly` 告警越过残尾只读已提交前缀、`open_for_resume` 告警并原子截断重写至已提交前缀、`read_messages_page` 仅跳过 EOF 未完行）。
-        - **其余强一致文件**（`manifest.json`、`memory.jsonl`、`archived.jsonl`、`observe-stats.json`、`soul.md`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.install.json`、`hooks-audit.jsonl`）：缺省 `schema_version`、非 `1` 的未知版本或损坏 JSON/结构一律 hard error。
-     2. **遥测统计特例 `.stats.jsonl`（§5.2）**：单行缺失/未知 `schema_version`（非 `1`）与损坏 JSON **同等按坏行处理**——跳过该行、计入损坏计数并发出告警，不因单条遥测异常阻断其余统计读取。
+        - **其余强一致文件**（`manifest.json`、`memory.jsonl`、`archived.jsonl`、`observe-stats.json`、`dream-state.json`、`soul.md`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.install.json`、`hooks-audit.jsonl`）：缺省 `schema_version`、非 `1` 的版本或损坏 JSON/结构一律 hard error。
+        - **恢复意图**（`.archive-txn.json`、`git-checkpoint-pending.json`、`restore-pending.json`、`.<name>.install-pending.json`）：直接从原始 JSON 读取。每个字段均写出且必填，包括允许值为 `null` 的字段。缺键、重复键、额外字段、错误类型、未知版本或不符合业务约束均使恢复失败，保留现场。此规则也适用于 `restore-pending.json` 内的文件状态对象。嵌套的常规 Git 或 File CAS 记录沿用 §4 的记录字段契约。
+     2. **遥测统计特例 `.stats.jsonl`（§5.2）**：JSON 损坏、`schema_version` 缺失或版本未知、`skill` 缺失或为空均按坏行处理。每行跳过、计数并报告一次，继续读取其余合法记录。
      3. **安全信任库特例 `trusted-projects.json`（§6.1，fail-closed 优先）**：文件缺失/未知 `schema_version`（非 `1`）与 JSON 损坏 **同等触发 fail-closed 降级**——明确告警并将项目信任集合降级为**空集合**（绝不隐式信任任何项目，也不阻塞启动或用户级配置；且仅在用户显式执行 `approve`/`reset` 等写命令时才按 `schema_version = 1` 原子重写，不静默覆写未知版本文件）。
+     4. **草稿旁路特例 `.distill.json`（§5.3）**：读取或列出草稿时，缺失、损坏或未知版本的旁路元数据降级为默认展示状态。强化草稿时返回明确错误。
 
 ---
 
@@ -162,7 +164,7 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
 
 ### 3.2 `memory.jsonl` 与 `archived.jsonl`
 
-- 单行硬上限：**`4 MiB`（`4 * 1024 * 1024` 字节）**；超限按损坏输入明确报错。
+- 读写单行的硬上限为 **`4 MiB`（`4 * 1024 * 1024` 字节）**。写入按 JSON 序列化后的 UTF-8 字节数检查，计入转义及归档元数据，行末 LF 不计。超限时报错并保留既有文件和内存状态。
 - 非法 JSON 或 `schema_version != 1` 明确报错，不静默置空或跳过。
 - 每行 JSON 对象字段：
 
@@ -184,6 +186,21 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
 | `archived_at` | `Option<i64>` | 默认 `None` | 归档 Unix 秒（`archived.jsonl` 使用） |
 | `archive_reason` | `Option<String>` | 默认 `None` | 归档原因 |
 
+**归档恢复意图 `.archive-txn.json`** 位于同一 `memory/` 目录。
+
+| 字段 | 类型 | 约束 |
+|---|---|---|
+| `schema_version` | `u32` | 恒为 `1` |
+| `active_old_sha` | `Option<String>` | `memory.jsonl` 的原摘要，原文件缺失时显式 `null` |
+| `active_new_sha` | `String` | `memory.jsonl` 的新摘要 |
+| `history_old_sha` | `Option<String>` | `archived.jsonl` 的原摘要，原文件缺失时显式 `null` |
+| `history_new_sha` | `String` | `archived.jsonl` 的新摘要 |
+
+- 摘要为完整文件原始字节的 64 位小写 SHA-256 hex。归档行写出 `archived_at` 和非空 `archive_reason`。
+- 持久化打开及写入先取得同目录稳定的 `.write.lock` 独占锁，再按需获取内存锁。显式归档与 GC 先写入并同步 `.archive-active.next` 和 `.archive-history.next`，原子写入意图，再按历史、活动顺序发布数据，最后移除意图。
+- 恢复在同一锁内预检两侧。目标匹配新摘要表示该侧已完成。目标匹配原摘要且对应 `.next` 匹配新摘要表示该侧待发布。只有两侧均可确认才继续发布。任一侧不匹配均返回 `RecoveryRequired`，保持意图、目标和待发布文件原样。发布中断保留意图和未发布文件。
+- `load_read_only`、`list_projects`、`load_archived` 在已有锁上取得共享锁再检查意图和读取。锁缺失时，在读取前后检查意图并于读取后复查锁，若锁已经出现则持共享锁重读。发现意图时返回 `RecoveryRequired`。只读入口不创建锁或修复数据。
+
 ### 3.3 `observe-stats.json`
 
 | 字段 | 类型 | 必填 / 默认 | 语义 |
@@ -200,38 +217,103 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
 - 格式：Markdown 文件顶部含 YAML frontmatter，必须包含 `schema_version: 1`；未知或非 `1` 的 `schema_version` 明确报错。
 - 正文结构：保留 `## Stable` 与 `## Pending` 章节及用户自定义其他段落；更新写回时不得破坏用户自定义段落，仅按提示词预算（~500 token 上限）管理对应区段。
 
+### 3.5 `dream-state.json`
+
+位置为 `<root>/dream-state.json`。
+
+| 字段 | 类型 | 必填 / 默认 | 语义 |
+|---|---|---|---|
+| `schema_version` | `u32` | 必填，恒为 `1` | 未知值 hard error |
+| `last_dream_at` | `Option<i64>` | 默认 `None`，空时省略 | 最近运行的 Unix 秒 |
+| `sessions_since_dream` | `u64` | 默认 `0` | 最近运行后的会话数 |
+
 ---
 
 ## §4 Checkpoint（`schema_version = 1`）
 
 - **固定存储目录**：`Paths::session_checkpoint_dir(canonical_cwd, sid)`（即 `<root>/projects/<pid>/sessions/<sid>/`）。
+- 处理磁盘路径及 Git 调用前，先按 §2.1 验证会话 ID。Git 和 File CAS 的修改共用 `<root>/projects/<pid>/.checkpoint.lock`，锁文件位于会话清理范围之外。统一先取项目锁，再按需取内部锁。读取发现各自待恢复意图时返回 `RecoveryRequired`，保持只读。
+- 两种索引读写均执行每行 `4 MiB` 上限，计算方式同 §3.2。
 - **Git 层 `checkpoints.jsonl`**：位于 `<checkpoint-dir>/checkpoints.jsonl`，每行携带 `schema_version: 1`：
 
 | 字段 | 类型 | 必填 / 默认 | 语义 |
 |---|---|---|---|
 | `schema_version` | `u32` | 必填，恒为 `1` | 按行版本号 |
 | `turn` | `u64` | 必填 | 关联轮次序号 |
-| `ref_name` | `String` | 必填 | Git ref 名称 |
-| `commit_sha` | `String` | 必填 | Git 提交 SHA |
+| `ref_name` | `String` | 必填 | `refs/arbitrate/checkpoints/<sid>/<turn>` |
+| `commit_sha` | `String` | 必填 | 40 或 64 位小写十六进制 Git OID |
 | `kind` | `ChangeKind` | 必填 | `arbitrate_state::checkpoint::ChangeKind`（`write` \| `edit` \| `mutating_bash`） |
 | `label` | `String` | 默认 `""` | 动作摘要标签 |
 | `created_at` | `i64` | 必填 | Unix 秒 |
+| `head_before` | `String` | 默认 `""`，空串省略 | 捕获前 HEAD，非空时为 40 或 64 位小写十六进制 OID |
+| `branch` | `String` | 默认 `""`，空串省略 | 捕获时分支名 |
+
+**Git 引用恢复意图 `<checkpoint-dir>/git-checkpoint-pending.json`**。
+
+| 字段 | 类型 | 约束 |
+|---|---|---|
+| `schema_version` | `u32` | 恒为 `1` |
+| `op` | 枚举字符串 | `"create"` 或 `"prune"` |
+| `ref_name` | `String` | 等于该记录的引用名 |
+| `old_oid` | `Option<String>` | 创建时显式 `null`，删除时等于 `record.commit_sha` |
+| `new_oid` | `Option<String>` | 创建时等于 `record.commit_sha`，删除时显式 `null` |
+| `record` | Git 检查点记录 | 遵循上表 |
+
+持项目锁先写意图，再按期望旧值条件变更引用并原子更新索引。恢复时若引用已达到期望状态，按需补齐索引并清除意图。引用和索引均处于前态时清除意图，允许重试。其他情况返回 `RecoveryRequired` 并保留现场。离线列表发现意图时直接报告，保持 Git 零调用。File CAS 清理保留 Git 引用、记录和意图。
+
+Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` 使用 `--no-deref` 和期望旧 OID，保证写入和删除操作只作用于检查点引用本身。
 
 - **File CAS 层 `checkpoints/index.jsonl`**：位于 `<checkpoint-dir>/checkpoints/index.jsonl`，每行携带 `schema_version: 1`：
 
 | 字段 | 类型 | 必填 / 默认 | 语义 |
 |---|---|---|---|
 | `schema_version` | `u32` | 必填，恒为 `1` | 按行版本号 |
-| `seq` | `u64` | 必填 | 单调递增快照序号（用于 `undo`/`redo`） |
+| `seq` | `u64` | 必填 | 正值，按行严格递增 |
 | `path` | `String` | 必填 | 规范化文件路径 |
 | `before_sha` | `String` | 必填 | 修改前内容 SHA-256 hex（文件不存在时为 `ZeroSHA = "0"`） |
-| `after_sha` | `String` | 必填 | 修改后内容 SHA-256 hex（删除时为 `ZeroSHA = "0"`） |
+| `after_sha` | `String` | 必填 | 后态 SHA-256 hex，缺失文件用 `ZeroSHA = "0"`，仅未完成的原始捕获行（含取消行）允许显式空串 |
 | `binary` | `bool` | 默认 `false` | 是否二进制文件 |
 | `created_at` | `i64` | 必填 | Unix 秒 |
+| `kind` | 枚举字符串 | 默认 `"edit"` | `"create"`、`"edit"`、`"undo"` 或 `"redo"` |
+| `undo_of` | `Option<u64>` | 默认 `None`，空时省略 | 审计行引用的较早、同路径原始事件序号 |
+| `tool` | `String` | 默认 `""`，空串省略 | 工具名 |
+| `tool_call_id` | `String` | 默认 `""`，空串省略 | 工具调用标识 |
+| `cancelled` | `bool` | 默认 `false` | 取消的捕获不改变历史 |
+| `before_mode` | `Option<u32>` | 默认 `None`，空时省略 | Unix 前态权限 |
+| `after_mode` | `Option<u32>` | 默认 `None`，空时省略 | Unix 后态权限 |
 
 - **CAS 常量与 Blob 路径**：
   - `ZeroSHA = "0"`：精确表示目标文件在该状态点不存在。
   - Blob 存储路径：`<checkpoint-dir>/checkpoints/blobs/sha256/<aa>/<bb>/<rest>`（其中 `<aa>` 为 64 位 SHA-256 hex 第 0..2 字符，`<bb>` 为第 2..4 字符，`<rest>` 为第 4..64 字符）。
+
+- 捕获先发布带空 `after_sha` 的原始记录，再由同一持锁句柄完成或取消。丢弃句柄或退出进程会保留未完成记录。重开同一会话后，该路径的新捕获和 undo/redo 返回 `MissingAfterSha`，其他路径仍可定向恢复。普通会话清理成功时移除 File CAS 历史，`keep_on_exit` 保留历史和屏障。缺少任一摘要键属于索引损坏。
+- 工具在已验证文件内原地写入时，完成捕获仍核对原文件身份和预期后态字节。首次创建或原子替换由 `CheckpointManager::write_snapshot_atomic` 使用同一待完成句柄发布，句柄记录临时文件改名前的身份以核实真正发布的文件。Plan 5 的工具适配器在写入授权后使用该入口，继续沿用 M2.0 的 `Snapshotter` 签名。
+- 回放按序应用审计行。同路径的已撤销事件遇到一次新完成的捕获后永久废弃，仍保留供查询。取消记录不截断 redo。恢复前检查路径、预期内容及 blob 完整性。Unix 覆盖文件保留其当前权限，重建文件使用对应快照模式，缺省用 `0o644` 并应用 umask。
+
+**File CAS 恢复意图 `<checkpoint-dir>/checkpoints/restore-pending.json`**。
+
+| 字段 | 类型 | 约束 |
+|---|---|---|
+| `schema_version` | `u32` | 恒为 `1` |
+| `target_seq` | `u64` | 原始事件序号，等于审计行的 `undo_of` |
+| `audit_event` | File CAS 记录 | 遵循上表 |
+| `before_state` | 文件状态 | 操作前实际存在性、摘要和权限 |
+| `after_state` | 文件状态 | 对应历史方向的预期存在性、摘要和生效权限 |
+
+| 文件状态字段 | 类型 | 约束 |
+|---|---|---|
+| `exists` | `bool` | 是否存在普通文件 |
+| `sha256` | `Option<String>` | 文件存在时为 64 位小写 SHA-256 hex，缺失时显式 `null` |
+| `mode` | `Option<u32>` | Unix 存在文件的实际或预期权限，其余显式 `null` |
+
+每一步持项目锁先写意图，再修改工作区并原子发布审计，最后清除意图。恢复在补写或清除意图前验证下列条件。
+
+- `target_seq` 指向较早、已完成、未取消的非二进制原始事件，路径等于审计行路径。审计方向须符合该事件在审计之前的回放状态，同路径须无未完成屏障。
+- 审计序号等于该审计之前最后一个序号加一。已发布的审计须逐字段等于索引末行。同序号但内容不同，或审计后仍有其他索引行，均视为冲突。
+- 审计行的前后摘要和权限分别等于意图的两侧状态。不存在的文件在审计行中用 `ZeroSHA = "0"` 表示，且省略权限。Undo 的结束摘要须匹配原始前态，Redo 匹配原始后态。即使使用 `force`，意图也记录操作前实际观测的开始状态。
+- Unix 覆盖的结束权限等于实际开始权限，重建时等于对应快照权限。缺少历史权限时，结束权限仅可包含 `0o644` 中的位。写意图前从已准备的临时文件读取应用 umask 后的实际权限，恢复时按该记录比较磁盘状态。
+
+工作区已达到结束状态时补发缺失审计一次，再清除意图。审计尚未发布且工作区仍处于开始状态时清除意图，允许重试。两态相同按已达到结束状态处理。状态或历史冲突返回 `RecoveryRequired`，保留意图、工作区、索引和 blob。此时会话收尾同样保留 File CAS 目录。
 
 ---
 
@@ -243,37 +325,69 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
 - 约束：
   - `--project` 安装到项目内时**不写** `.install.json`。
   - `skill_fetch` 暂存使用会话私有 `stage_id` 与内容摘要核验，**不暴露裸暂存路径给外部契约**。
+  - 来源包逻辑根下任何 ASCII 大小写形式的 `.install.json` 都是保留名，包含普通文件、目录和链接。用户级 sidecar 由已校验的暂存提交生成。
 - 精确字段：
 
 | 字段 | 类型 | 必填 / 默认 | 语义 |
 |---|---|---|---|
 | `schema_version` | `u32` | 必填，恒为 `1` | 未知值 hard error |
-| `name` | `String` | 必填，非空 | Skill 名称 |
+| `name` | `String` | 必填 | Skill 名称，符合 `^[a-z][a-z0-9-]*$` |
 | `source_type` | `String` | 必填（`"local"` \| `"git"` \| `"https"`） | 安装来源类型 |
-| `source` | `String` | 必填 | 来源路径或 URL |
+| `source` | `String` | 必填，非空 | 来源路径或 URL，本地来源为绝对路径 |
 | `subpath` | `Option<String>` | 默认 `None` | Git 子路径 |
 | `resolved_commit` | `Option<String>` | 默认 `None` | 已解析 Git 提交 SHA |
-| `sha256` | `Option<String>` | 默认 `None` | 归档/内容 SHA-256 摘要 |
+| `sha256` | `Option<String>` | 默认 `None` | 用户显式固定的归档 SHA-256 摘要 |
 | `installed_at` | `i64` | 必填 | 首次安装 Unix 秒 |
 | `updated_at` | `i64` | 必填 | 最近更新 Unix 秒 |
+
+**安装发布意图 `<target-parent>/.<name>.install-pending.json`**。
+
+| 字段 | 类型 | 约束 |
+|---|---|---|
+| `schema_version` | `u32` | 恒为 `1` |
+| `name` | `String` | 合法技能名，与意图文件及当前持锁目标名逐字相等 |
+| `token` | `String` | 系统随机源生成的 32 位 ASCII 小写十六进制字符串 |
+
+- 安装、更新和卸载使用规范化的物理父目录及稳定锁 `.<name>.install.lock`。同名目录包与单文件共用锁。取得锁后先协调意图，再检查目标，持锁直到发布、回滚或卸载完成。更新在拉取前验证 sidecar 名称与请求名相等，保留 `installed_at`。
+- 写入意图后，在同一父目录准备 `.<name>.new.<token>`。有旧目标的强制安装先把旧目标移至 `.<name>.bak.<token>`。new 改名为最终目标即提交，随后清除备份和意图。发布失败时尝试恢复旧目标并保留原暂存，回滚失败则保留备份和意图。已提交后的清理失败作为告警返回。
+- 恢复只处理意图派生的兄弟条目。备份存在且目标缺失时恢复旧目标，两者均存在时保留最终目标并清除备份，然后清除未发布的 new 和意图。意图非法、目标不可确认或恢复失败时返回 `RecoveryRequired`。批量更新也从遗留意图文件名发现候选，单项失败后继续处理其他技能。
 
 ### 5.2 `.stats.jsonl`
 
 - 位置：`Paths::user_skill_stats()`（`<root>/skills/.stats.jsonl`）。
-- 读取语义：跳过空行；**按 §1.5 显式特例**，单行 JSON 损坏以及缺失/非 `1` 的未知 `schema_version` **同等视为坏行**——跳过该行并计入损坏计数与告警，不因单条遥测异常阻断统计汇总读取。
+- 读取跳过空白行。按 §1.5，坏行各计一次损坏和告警，继续处理其余记录。写入先拒绝非 v1 记录及空技能名，再使用同目录 `.stats.jsonl.lock` 序列化追加。
 - 每行精确字段：
 
 | 字段 | 类型 | 必填 / 默认 | 语义 |
 |---|---|---|---|
 | `schema_version` | `u32` | 必填，恒为 `1` | 按行版本号 |
 | `ts` | `i64` | 必填 | 事件 Unix 秒 |
-| `skill` | `String` | 必填 | Skill 名称 |
-| `session_id` | `String` | 必填 | 会话 ID |
-| `project_id` | `String` | 必填 | 项目 ID |
-| `model` | `String` | 默认 `""` | 模型 ID |
-| `provider` | `String` | 默认 `""` | Provider 标识 |
-| `stage` | `String` | 必填 | 使用阶段 |
-| `verdict` | `String` | 必填 | 评估结论 |
+| `skill` | `String` | 必填，非空 | Skill 名称 |
+| `session_id` | `String` | 默认 `""`，空串省略 | 会话 ID |
+| `project_id` | `String` | 默认 `""`，空串省略 | 项目 ID |
+| `model` | `String` | 默认 `""`，空串省略 | 模型 ID |
+| `provider` | `String` | 默认 `""`，空串省略 | Provider 标识 |
+| `stage` | `String` | 默认 `""`，空串省略 | 使用阶段 |
+| `verdict` | `String` | 默认 `""`，空串省略 | 评估结论 |
+
+### 5.3 `.distill.json` 草稿旁路元数据
+
+位置为 `<root>/skills/.drafts/<name>/.distill.json`。
+
+| 字段 | 类型 | 必填 / 默认 |
+|---|---|---|
+| `schema_version` | `u32` | 必填，恒为 `1` |
+| `created_at` | `i64` | 必填，Unix 秒 |
+| `updated_at` | `i64` | 必填，Unix 秒 |
+| `status` | `String` | 默认 `""` |
+| `recurrence` | `u64` | 默认 `0` |
+| `suggested_scope` | `String` | 默认 `""` |
+| `sources` | 对象数组 | 默认 `[]`，空时省略。每项 `session_id`、`project_id` 默认 `""` 并省略空串，`at` 默认 `0`（Unix 秒） |
+| `evidence` | 字符串数组 | 默认 `[]`，空时省略 |
+| `filter_trace` | 对象数组 | 默认 `[]`，空时省略。每项 `stage`、`verdict` 必填，`reason` 默认 `""` 并省略空串 |
+| `generator` | 可空对象 | 默认 `None`，空时省略。`model`、`prompt_rev` 默认 `""` 并省略空串 |
+
+`list_all_drafts`、`list_drafts` 和 `read_draft` 遇到缺失、损坏或未知版本的旁路元数据时，仍让草稿可见、可删除，展示 `status = "(no sidecar)"`、`suggested_scope = "project"`。`strengthen_draft` 对这些情况返回明确错误。
 
 ---
 
