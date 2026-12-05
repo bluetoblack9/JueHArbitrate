@@ -759,6 +759,7 @@ fn git_real_restore_preserves_head_and_restores_tracked_content() {
     git(&["config", "user.name", "checkpoint test"]);
     git(&["config", "user.email", "checkpoint@example.invalid"]);
     git(&["config", "commit.gpgsign", "false"]);
+    git(&["config", "core.autocrlf", "false"]);
     let tracked = fixture.project.join("tracked.txt");
     fs::write(&tracked, "initial\n").unwrap();
     git(&["add", "tracked.txt"]);

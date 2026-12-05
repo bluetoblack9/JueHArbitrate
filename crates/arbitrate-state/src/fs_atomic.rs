@@ -300,6 +300,10 @@ fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 fn clear_readonly(path: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     let mut permissions = metadata.permissions();
     if permissions.readonly() {
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows clears a file attribute without changing the ACL"
+        )]
         permissions.set_readonly(false);
         fs::set_permissions(path, permissions)?;
     }
@@ -715,13 +719,9 @@ mod tests {
         let result = remove_dir_all_force(&tree);
         let present = tree.exists();
         // Restore writable permissions for test-directory cleanup if deletion regresses.
-        if present {
-            #[cfg(windows)]
-            {
-                let mut permissions = fs::metadata(&entry).unwrap().permissions();
-                permissions.set_readonly(false);
-                fs::set_permissions(&entry, permissions).unwrap();
-            }
+        #[cfg(windows)]
+        if present && let Ok(metadata) = fs::metadata(&entry) {
+            clear_readonly(&entry, &metadata).unwrap();
         }
         assert!(result.is_ok(), "{result:?}");
         assert!(!present);

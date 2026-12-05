@@ -399,8 +399,8 @@ fn is_link(meta: &fs::Metadata) -> bool {
     {
         use std::os::windows::fs::MetadataExt;
 
-        return meta.file_type().is_symlink()
-            || meta.file_attributes() & crate::assets::FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        meta.file_type().is_symlink()
+            || meta.file_attributes() & crate::assets::FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
     meta.file_type().is_symlink()
