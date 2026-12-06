@@ -87,6 +87,71 @@ fn snapshot_rejects_an_unverified_replacement_with_the_right_bytes() {
 }
 
 #[test]
+fn checkpoint_case_alias_uses_the_same_path_history_after_reopening() {
+    let area = Area::new();
+    let parent = area.project.join("Workspace");
+    fs::create_dir(&parent).unwrap();
+    let original = parent.join("Note");
+    fs::write(&original, b"original").unwrap();
+    let alias = area.project.join("workspace/note");
+    if !alias.exists() {
+        // A case-sensitive filesystem has no alias at this path.
+        return;
+    }
+
+    let manager = area.manager(None);
+    let mut edit = manager
+        .snapshot_file(&alias, "edit", "one")
+        .unwrap()
+        .unwrap();
+    manager
+        .write_snapshot_atomic(&mut edit, b"changed")
+        .unwrap();
+    manager.finalise_snapshot(edit, b"changed").unwrap();
+    assert_eq!(
+        manager.file_events().unwrap()[0].path,
+        original.to_str().unwrap()
+    );
+
+    drop(
+        manager
+            .snapshot_file(&original, "edit", "two")
+            .unwrap()
+            .unwrap(),
+    );
+    let index = manager.file_checkpoint_dir().unwrap().join("index.jsonl");
+    let mut rows: Vec<serde_json::Value> = fs::read_to_string(&index)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    rows.last_mut().unwrap()["path"] = serde_json::json!(alias.to_str().unwrap());
+    let mut encoded = Vec::new();
+    for row in rows {
+        serde_json::to_writer(&mut encoded, &row).unwrap();
+        encoded.push(b'\n');
+    }
+    fs::write(index, encoded).unwrap();
+    drop(manager);
+    let reopened = area.manager(None);
+    assert!(matches!(
+        reopened.snapshot_file(&alias, "edit", "three"),
+        Err(CheckpointError::MissingAfterSha(_))
+    ));
+    assert!(matches!(
+        reopened
+            .undo(UndoOptions {
+                path: Some(alias),
+                ..UndoOptions::default()
+            })
+            .error,
+        Some(CheckpointError::MissingAfterSha(_))
+    ));
+    assert_eq!(reopened.file_events().unwrap().len(), 2);
+    assert_eq!(fs::read(original).unwrap(), b"changed");
+}
+
+#[test]
 fn snapshot_completes_a_verified_atomic_creation_and_edit() {
     let area = Area::new();
     let sink = Arc::new(Sink::default());

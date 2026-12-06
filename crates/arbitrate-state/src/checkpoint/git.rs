@@ -281,9 +281,28 @@ impl CheckpointManager {
         opts: RestoreOptions,
         events: &mut Vec<CheckpointEvent>,
     ) -> Result<RestoreResult, CheckpointError> {
+        if opts.dry_run {
+            let paths = self.git_paths()?;
+            return self.with_read_lock(|| {
+                reject_pending(&paths.pending)?;
+                let rows = self.read_git_index(&paths.index)?;
+                self.plan_git_restore(&rows, &opts)
+            });
+        }
+
         let paths = self.git_paths()?;
         let _lock = self.project_lock()?;
         let rows = self.recover_git(&paths, events)?;
+        let result = self.plan_git_restore(&rows, &opts)?;
+        self.git_command(&["read-tree", "--reset", "-u", &result.checkpoint.commit_sha])?;
+        Ok(result)
+    }
+
+    fn plan_git_restore(
+        &self,
+        rows: &[GitCheckpoint],
+        opts: &RestoreOptions,
+    ) -> Result<RestoreResult, CheckpointError> {
         let last = rows.last().ok_or(CheckpointError::NoGitCheckpoints)?;
         let target = if opts.turn == 0 {
             last
@@ -294,26 +313,36 @@ impl CheckpointManager {
         };
 
         self.verify_git_ref(target)?;
-        let affected_files = self
-            .git_command(&["diff", "--name-only", &target.commit_sha])
-            .map(|out| {
-                out.stdout
-                    .lines()
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let affected_files = if opts.dry_run {
+            self.git_command(&[
+                "--no-optional-locks",
+                "diff",
+                "--name-only",
+                &target.commit_sha,
+            ])
+        } else {
+            self.git_command(&["diff", "--name-only", &target.commit_sha])
+        }
+        .map(|out| {
+            out.stdout
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
         if !opts.force {
-            let status = self.git_command(&["status", "--porcelain"])?.stdout;
+            let status = if opts.dry_run {
+                self.git_command(&["--no-optional-locks", "status", "--porcelain"])?
+            } else {
+                self.git_command(&["status", "--porcelain"])?
+            }
+            .stdout;
             if !status.is_empty() {
                 return Err(CheckpointError::DirtyWorkingTree(status.trim_end().into()));
             }
         }
 
-        if !opts.dry_run {
-            self.git_command(&["read-tree", "--reset", "-u", &target.commit_sha])?;
-        }
         Ok(RestoreResult {
             checkpoint: target.clone(),
             affected_files,

@@ -56,6 +56,9 @@ impl GitRunner for FakeGit {
         state
             .calls
             .push(args.iter().map(|arg| (*arg).into()).collect());
+        let args = args
+            .strip_prefix(&["--no-optional-locks"][..])
+            .unwrap_or(args);
         let mut out = GitOutput {
             status: 0,
             stdout: String::new(),
@@ -550,6 +553,41 @@ fn git_prune_preserves_the_record_when_deletion_fails_and_can_retry() {
 }
 
 #[test]
+fn git_dry_run_leaves_pending_recovery_and_missing_state_untouched() {
+    let fixture = GitFixture::new();
+    let manager = fixture.manager();
+    let opts = RestoreOptions {
+        dry_run: true,
+        force: true,
+        ..RestoreOptions::default()
+    };
+    assert!(matches!(
+        manager.restore_git(opts.clone()),
+        Err(CheckpointError::NoGitCheckpoints)
+    ));
+    assert!(!fixture.config().root.exists());
+
+    let row = record(1, SHA1);
+    let index = fixture.write_index(&[]);
+    let pending = index.with_file_name("git-checkpoint-pending.json");
+    let bytes = intent("create", &row, None, Some(SHA1)).to_string();
+    fs::write(&pending, &bytes).unwrap();
+    fixture
+        .git
+        .0
+        .lock()
+        .unwrap()
+        .refs
+        .insert(REF1.into(), SHA1.into());
+    assert!(matches!(
+        manager.restore_git(opts),
+        Err(CheckpointError::RecoveryRequired(path)) if path == pending
+    ));
+    assert_eq!(fs::read(pending).unwrap(), bytes.as_bytes());
+    assert_eq!(fs::read(index).unwrap(), b"");
+}
+
+#[test]
 fn git_intents_require_explicit_nulls_and_exact_object_shape() {
     let fixture = GitFixture::new();
     let manager = fixture.manager();
@@ -803,4 +841,58 @@ fn git_real_restore_preserves_head_and_restores_tracked_content() {
     git(&["update-ref", REF1, &checkpoint_oid]);
     assert_eq!(manager.prune_git(43).unwrap(), 1);
     assert!(manager.list_git_checkpoints().unwrap().is_empty());
+}
+
+#[test]
+fn git_real_dry_run_preserves_the_index_and_verifies_the_exact_ref() {
+    let fixture = GitFixture::new();
+    let git = |args: &[&str]| {
+        let out = SystemGitRunner.run(&fixture.project, args).unwrap();
+        assert_eq!(out.status, 0, "git {args:?}: {}", out.stderr);
+        out.stdout
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "checkpoint test"]);
+    git(&["config", "user.email", "checkpoint@example.invalid"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    git(&["config", "core.autocrlf", "false"]);
+    let tracked = fixture.project.join("tracked.txt");
+    fs::write(&tracked, b"head\n").unwrap();
+    git(&["add", "tracked.txt"]);
+    git(&["commit", "-qm", "initial"]);
+    let mut cfg = fixture.config();
+    cfg.git = None;
+    let manager = CheckpointManager::new(cfg);
+    fs::write(&tracked, b"checkpoint\n").unwrap();
+    manager.maybe_create_git(&action("capture"));
+    // Change the stat data deterministically while putting the clean HEAD bytes back.
+    fs::rename(
+        &tracked,
+        fixture.project.join(".git/previous-worktree-file"),
+    )
+    .unwrap();
+    fs::write(&tracked, b"head\n").unwrap();
+    let index_path = fixture.project.join(".git/index");
+    let index = fs::read(&index_path).unwrap();
+
+    let opts = RestoreOptions {
+        dry_run: true,
+        ..RestoreOptions::default()
+    };
+    let result = manager.restore_git(opts.clone()).unwrap();
+    assert_eq!(result.affected_files, ["tracked.txt"]);
+    assert!(
+        fs::read(&index_path).unwrap() == index,
+        "a dry run refreshed .git/index"
+    );
+    assert_eq!(fs::read(tracked).unwrap(), b"head\n");
+
+    let decoy = format!("refs/heads/{REF1}");
+    git(&["update-ref", &decoy, &result.checkpoint.commit_sha]);
+    git(&["update-ref", "-d", REF1]);
+    assert!(matches!(
+        manager.restore_git(opts),
+        Err(CheckpointError::GitCommand(_))
+    ));
+    assert!(fs::read(&index_path).unwrap() == index);
 }

@@ -3,8 +3,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::file::ensure_no_pending;
-use super::target::TargetPath;
+use super::target::{PublishError, TargetPath};
 use super::{
     BINARY_SNIFF_BYTES, CheckpointError, CheckpointEvent, CheckpointEventKind, CheckpointManager,
     FileEvent, FileEventKind, PendingSnapshot, SCHEMA_VERSION, encode_row, is_link, write_index,
@@ -32,10 +31,10 @@ impl CheckpointManager {
         }
 
         let lock = self.project_lock()?;
-        self.recover_file()?;
         let target = self.verify_target(path)?;
+        self.recover_file()?;
         let mut history = self.load_file_events()?;
-        ensure_no_pending(&history, &target.key)?;
+        self.ensure_no_pending_target(&history, &target)?;
 
         let before = target.read()?;
         let seq = history
@@ -108,7 +107,10 @@ impl CheckpointManager {
             return Err(modified(snapshot, "snapshot write"));
         }
         snapshot.write_started = true;
-        snapshot.target.publish_replacement(prepared)
+        snapshot
+            .target
+            .publish_replacement(prepared)
+            .map_err(PublishError::into_error)
     }
 
     pub fn finalise_snapshot(

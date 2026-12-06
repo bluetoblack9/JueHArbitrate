@@ -267,6 +267,89 @@ fn file_cas_recovers_after_index_publish_failure() {
 }
 
 #[test]
+fn file_cas_does_not_recover_a_restore_rejected_before_publication() {
+    let fx = FileFixture::new();
+    let path = fx.project.join("note");
+    let original = fx.seed(&path, 1, Some(b"A"), b"B");
+    fx.write_rows(std::slice::from_ref(&original));
+    fs::write(&path, b"B").unwrap();
+    let mut cfg = fx.config();
+    cfg.clock = Some(Arc::new({
+        let path = path.clone();
+        move || {
+            fs::rename(&path, path.with_extension("original")).unwrap();
+            fs::write(&path, b"A").unwrap();
+            11
+        }
+    }));
+    let failed = CheckpointManager::new(cfg).undo(undo_opts(&path));
+    assert!(matches!(
+        failed.error,
+        Some(CheckpointError::InvalidTarget(_))
+    ));
+    assert!(failed.completed.is_empty());
+
+    let reopened = fx.manager();
+    assert!(matches!(
+        reopened.redo(redo_opts(&path)).error,
+        Some(CheckpointError::NoRedoable(_))
+    ));
+    assert_eq!(reopened.file_events().unwrap(), [original]);
+    assert_eq!(fs::read(&path).unwrap(), b"A");
+}
+
+#[test]
+fn file_cas_rejects_an_invalid_explicit_target_before_recovering_another_file() {
+    let fx = FileFixture::new();
+    let path = fx.project.join("note");
+    let original = fx.seed(&path, 1, Some(b"A"), b"B");
+    fx.write_rows(std::slice::from_ref(&original));
+    fs::write(&path, b"A").unwrap();
+    let pending = undo_intent(&original, b"B", mode(&path)).to_string();
+    fs::write(fx.pending(), &pending).unwrap();
+    let index = fs::read(fx.index()).unwrap();
+    let outside = fx.base.join("outside");
+
+    let manager = fx.manager();
+    assert!(matches!(
+        manager.undo(undo_opts(&outside)).error,
+        Some(CheckpointError::InvalidTarget(_))
+    ));
+    assert!(matches!(
+        manager.redo(redo_opts(&outside)).error,
+        Some(CheckpointError::InvalidTarget(_))
+    ));
+    assert_eq!(fs::read(fx.pending()).unwrap(), pending.as_bytes());
+    assert_eq!(fs::read(fx.index()).unwrap(), index);
+    assert_eq!(fs::read(path).unwrap(), b"A");
+}
+
+#[cfg(unix)]
+#[test]
+fn file_cas_does_not_resolve_legacy_history_through_a_symlinked_ancestor() {
+    use std::os::unix::fs::symlink;
+
+    let fx = FileFixture::new();
+    let parent = fx.project.join("other/deep");
+    fs::create_dir_all(&parent).unwrap();
+    let path = parent.join("note");
+    let original = fx.seed(&path, 1, Some(b"A"), b"B");
+    fs::write(&path, b"B").unwrap();
+    symlink(fx.project.join("other"), fx.project.join("old")).unwrap();
+
+    let mut unrelated = original.clone();
+    unrelated.seq = 2;
+    unrelated.path = fx.project.join("old/deep/note").to_str().unwrap().into();
+    unrelated.after_sha.clear();
+    fx.write_rows(&[original.clone(), unrelated]);
+
+    let undone = fx.manager().undo(undo_opts(&path));
+    assert!(undone.error.is_none(), "{:?}", undone.error);
+    assert_eq!(undone.completed.len(), 1);
+    assert_eq!(fs::read(path).unwrap(), b"A");
+}
+
+#[test]
 fn file_cas_incomplete_capture_survives_reload_and_keep_on_exit() {
     let fx = FileFixture::new();
     let path = fx.project.join("note");

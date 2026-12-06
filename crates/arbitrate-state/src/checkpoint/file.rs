@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fs_atomic::{atomic_write_bytes, prepare_workspace_file, sha256_hex};
 
-use super::target::ObservedFile;
+use super::target::{ObservedFile, PublishError, VerifiedTarget};
 use super::{
     CheckpointError, CheckpointManager, FileEvent, FileEventKind, Object, RedoOptions, RedoOutcome,
     RedoResult, SCHEMA_VERSION, UndoOptions, UndoOutcome, UndoResult, ZERO_SHA, corrupt_json,
@@ -226,16 +226,6 @@ fn pending_capture(event: &FileEvent) -> bool {
     Direction::from_audit(event.kind).is_none() && !event.cancelled && event.after_sha.is_empty()
 }
 
-pub(super) fn ensure_no_pending(events: &[FileEvent], path: &str) -> Result<(), CheckpointError> {
-    if events
-        .iter()
-        .any(|event| event.path == path && pending_capture(event))
-    {
-        return Err(CheckpointError::MissingAfterSha(PathBuf::from(path)));
-    }
-    Ok(())
-}
-
 fn is_sha256(sha: &str) -> bool {
     sha.len() == 64
         && sha
@@ -313,6 +303,23 @@ impl CheckpointManager {
         }
         Replay::read(&path, &rows)?;
         Ok(rows)
+    }
+
+    pub(super) fn ensure_no_pending_target(
+        &self,
+        rows: &[FileEvent],
+        target: &VerifiedTarget,
+    ) -> Result<(), CheckpointError> {
+        for event in rows.iter().filter(|event| pending_capture(event)) {
+            if event.path == target.key
+                || self
+                    .verify_target(Path::new(&event.path))
+                    .is_ok_and(|legacy| legacy.key == target.key)
+            {
+                return Err(CheckpointError::MissingAfterSha(PathBuf::from(&target.key)));
+            }
+        }
+        Ok(())
     }
 
     fn blob_path(&self, sha: &str) -> PathBuf {
@@ -509,16 +516,16 @@ impl CheckpointManager {
         mut complete: impl FnMut(FileEvent, PathBuf),
     ) -> Result<(), CheckpointError> {
         let _lock = self.project_lock()?;
-        self.recover_file()?;
         let requested = requested.map(|path| self.verify_target(path)).transpose()?;
+        self.recover_file()?;
         let index = self.file_index_path()?;
         let pending = self.file_intent_path()?;
         let mut rows = self.load_file_events()?;
         for _ in 0..count.max(1) {
-            let key = requested.as_ref().map(|target| target.key.as_str());
-            if let Some(key) = key {
-                ensure_no_pending(&rows, key)?;
+            if let Some(target) = requested.as_ref() {
+                self.ensure_no_pending_target(&rows, target)?;
             }
+            let key = requested.as_ref().map(|target| target.key.as_str());
             let replay = Replay::read(&index, &rows)?;
             let origin = replay.candidate(key, direction).cloned().ok_or_else(|| {
                 direction.no_candidate(requested.as_ref().map(|target| target.path.clone()))
@@ -527,14 +534,15 @@ impl CheckpointManager {
             if target.key != origin.path {
                 return Err(CheckpointError::InvalidTarget(target.path));
             }
-            ensure_no_pending(&rows, &target.key)?;
+            self.ensure_no_pending_target(&rows, &target)?;
             if origin.binary {
                 return Err(CheckpointError::BinaryFile(target.path));
             }
 
             let before_state = RestoreFileState::observed(&target.read()?);
+            let target_path = target.path.clone();
             let external_change = || CheckpointError::ExternalModification {
-                path: target.path.clone(),
+                path: target_path.clone(),
                 op: direction.op(),
             };
             if !force && before_state.sha() != direction.expected_sha(&origin) {
@@ -604,14 +612,39 @@ impl CheckpointManager {
             encode_row(&index, rows.len() + 1, &intent.audit_event)?;
             let bytes =
                 serde_json::to_vec(&intent).map_err(|err| corrupt_json(&pending, 1, err))?;
-            atomic_write_bytes(&pending, &bytes, true)?;
-
+            // Check that the caller's file is still the verified source immediately
+            // before recording an intent. A failure here is pre-publication and
+            // must not be mistaken for an interrupted restore on the next process.
             if RestoreFileState::observed(&target.read()?) != intent.before_state {
                 return Err(external_change());
             }
+            atomic_write_bytes(&pending, &bytes, true)?;
+
+            let immediate_before = match target.read() {
+                Ok(actual) => RestoreFileState::observed(&actual),
+                Err(error) => {
+                    fs::remove_file(&pending)?;
+                    return Err(error);
+                }
+            };
+            if immediate_before != intent.before_state {
+                fs::remove_file(&pending)?;
+                return Err(external_change());
+            }
             if let Some(prepared) = prepared {
-                target.publish_replacement(prepared)?;
+                match target.publish_replacement(prepared) {
+                    Ok(()) => {}
+                    Err(PublishError::NotPublished(error)) => {
+                        fs::remove_file(&pending)?;
+                        return Err(error);
+                    }
+                    Err(PublishError::Ambiguous(error)) => return Err(error),
+                }
             } else if intent.before_state.exists {
+                if let Err(error) = target.revalidate() {
+                    fs::remove_file(&pending)?;
+                    return Err(error);
+                }
                 fs::remove_file(&target.path)?;
                 if self.verify_target(&target.path)?.read()?.bytes.is_some() {
                     return Err(external_change());

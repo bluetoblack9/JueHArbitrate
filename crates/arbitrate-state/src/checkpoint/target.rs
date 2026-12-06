@@ -27,6 +27,19 @@ pub(super) struct ObservedFile {
     pub(super) mode: Option<u32>,
 }
 
+pub(super) enum PublishError {
+    NotPublished(CheckpointError),
+    Ambiguous(CheckpointError),
+}
+
+impl PublishError {
+    pub(super) fn into_error(self) -> CheckpointError {
+        match self {
+            Self::NotPublished(error) | Self::Ambiguous(error) => error,
+        }
+    }
+}
+
 impl ObservedFile {
     pub(super) fn sha(&self) -> String {
         self.bytes
@@ -166,13 +179,18 @@ impl VerifiedTarget {
     pub(super) fn publish_replacement(
         &mut self,
         prepared: crate::fs_atomic::PreparedWorkspaceFile,
-    ) -> Result<(), CheckpointError> {
-        let replacement = open_file(prepared.path())?
-            .ok_or_else(|| CheckpointError::InvalidTarget(self.path.clone()))?;
-        self.revalidate()?;
-        prepared.publish()?;
+    ) -> Result<(), PublishError> {
+        let replacement = open_file(prepared.path())
+            .map_err(PublishError::NotPublished)?
+            .ok_or_else(|| {
+                PublishError::NotPublished(CheckpointError::InvalidTarget(self.path.clone()))
+            })?;
+        self.revalidate().map_err(PublishError::NotPublished)?;
+        prepared
+            .publish()
+            .map_err(|err| PublishError::Ambiguous(CheckpointError::Io(err)))?;
         self.file = Some(replacement);
-        self.revalidate()
+        self.revalidate().map_err(PublishError::Ambiguous)
     }
 }
 
@@ -264,7 +282,30 @@ fn physical_path(path: &Path, parent: &Path) -> Result<PathBuf, CheckpointError>
         }
         Ok(absolute)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        // Resolve a case-insensitive filesystem alias to the spelling returned by
+        // the directory entry. On case-sensitive Unix filesystems only an exact
+        // lookup succeeds, so this does not fold distinct paths together.
+        let canonical_parent = normalize_canonical_path(&fs::canonicalize(parent)?);
+        let candidate = canonical_parent.join(path.file_name().expect("verified filename"));
+        let meta = match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.is_file() && !is_link(&meta) => meta,
+            Ok(_) => return Err(CheckpointError::InvalidTarget(candidate)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(err) => return Err(err.into()),
+        };
+        let physical = normalize_canonical_path(&fs::canonicalize(&candidate)?);
+        let actual = fs::symlink_metadata(&physical)?;
+        if !actual.is_file()
+            || is_link(&actual)
+            || identity_from_metadata(&actual) != identity_from_metadata(&meta)
+        {
+            return Err(CheckpointError::InvalidTarget(candidate));
+        }
+        Ok(physical)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = parent;
         Ok(path.to_owned())
