@@ -441,6 +441,15 @@ mod tests {
     }
 
     #[test]
+    fn truncation_reserves_the_actual_notice_without_cutting_a_bullet() {
+        let markdown = format!("- {}\n- {}", "x".repeat(154), "y".repeat(180));
+        assert_eq!(
+            truncate_markdown_bullets(&markdown, 40, 0),
+            TRUNCATION_NOTICE
+        );
+    }
+
+    #[test]
     fn candidate_markdown_has_exact_template_and_round_trips() {
         let candidate = LCandidate {
             trait_text: "prefers explicit errors".to_owned(),

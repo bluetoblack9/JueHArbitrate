@@ -47,26 +47,31 @@ pub fn truncate_markdown_bullets(text: &str, max_tokens: usize, notice_budget: u
     if !preamble.is_empty() && !preamble.last().is_some_and(|line| line.is_empty()) {
         output.push('\n');
     }
+    if estimate_tokens(&with_notice(&output)) > max_tokens {
+        return fit_with_notice(&output, max_tokens);
+    }
     for block in blocks {
         let candidate = if output.is_empty() || output.ends_with('\n') {
             format!("{output}{}", block.join("\n"))
         } else {
             format!("{output}\n{}", block.join("\n"))
         };
-        if estimate_tokens(&candidate) > max_tokens.saturating_sub(notice_budget) {
-            if !output.is_empty() && !output.ends_with('\n') {
-                output.push('\n');
-            }
-            output.push_str(TRUNCATION_NOTICE);
+        if estimate_tokens(&candidate) > max_tokens.saturating_sub(notice_budget)
+            || estimate_tokens(&with_notice(&candidate)) > max_tokens
+        {
             break;
         }
         output = candidate;
     }
-    output = output.trim_end_matches('\n').to_owned();
-    if estimate_tokens(&output) > max_tokens {
-        return fit_with_notice(&output, max_tokens);
+    with_notice(&output)
+}
+
+fn with_notice(text: &str) -> String {
+    if text.is_empty() || text.ends_with('\n') {
+        format!("{text}{TRUNCATION_NOTICE}")
+    } else {
+        format!("{text}\n{TRUNCATION_NOTICE}")
     }
-    output
 }
 
 fn fit_with_notice(text: &str, max_tokens: usize) -> String {
