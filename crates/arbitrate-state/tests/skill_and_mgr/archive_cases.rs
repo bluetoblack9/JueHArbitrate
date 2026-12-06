@@ -73,6 +73,57 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
     encoder.finish().unwrap()
 }
 
+fn pax_archive_with_large_extension(data: &[u8]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.append_pax_extensions([("comment", data)]).unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_mode(0o644);
+    header.set_size(SKILL.len() as u64);
+    header.as_mut_bytes()[.."SKILL.md".len()].copy_from_slice(b"SKILL.md");
+    header.set_cksum();
+    builder.append(&header, SKILL).unwrap();
+    builder.into_inner().unwrap()
+}
+
+fn pax_archive_with_size_override(data: &[u8]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let size = data.len().to_string();
+    builder
+        .append_pax_extensions([("size", size.as_bytes())])
+        .unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_mode(0o644);
+    header.set_size(data.len() as u64);
+    header.as_mut_bytes()[.."data".len()].copy_from_slice(b"data");
+    header.set_cksum();
+    builder.append(&header, data).unwrap();
+
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_mode(0o644);
+    header.set_size(SKILL.len() as u64);
+    header.as_mut_bytes()[.."SKILL.md".len()].copy_from_slice(b"SKILL.md");
+    header.set_cksum();
+    builder.append(&header, SKILL).unwrap();
+
+    let mut bytes = builder.into_inner().unwrap();
+    let header_offset = {
+        let mut archive = tar::Archive::new(Cursor::new(bytes.as_slice()));
+        let entry = archive.entries().unwrap().next().unwrap().unwrap();
+        entry.raw_header_position() as usize
+    };
+    let mut header = tar::Header::new_gnu();
+    header
+        .as_mut_bytes()
+        .copy_from_slice(&bytes[header_offset..header_offset + 512]);
+    header.set_size(0);
+    header.set_cksum();
+    bytes[header_offset..header_offset + 512].copy_from_slice(header.as_bytes());
+    bytes
+}
+
 struct FixedDownload(Vec<u8>);
 
 impl TarballFetcher for FixedDownload {
@@ -425,4 +476,134 @@ fn compressed_archive_rejects_even_one_byte_over_extraction_limit() {
             matches!(result, Err(SkillMgrError::ArchiveLimitExceeded(detail)) if detail.contains("extracted bytes"))
         );
     }
+}
+
+#[test]
+fn compressed_tar_counts_skipped_git_payload_against_extraction_limit() {
+    let data = vec![0; MAX_ARCHIVE_EXTRACTED_BYTES as usize + 1];
+    let bytes = gzip(&tar_bytes(&[
+        (".git/pad", FixtureEntry::File(&data)),
+        ("SKILL.md", FixtureEntry::File(SKILL)),
+    ]));
+
+    let result = StageStore::new().stage(&https_options("tgz", bytes));
+
+    assert!(
+        matches!(&result, Err(SkillMgrError::ArchiveLimitExceeded(detail)) if detail.contains("extracted bytes")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn compressed_tar_accepts_exact_extraction_limit_with_tar_overhead() {
+    let data = vec![0; MAX_ARCHIVE_EXTRACTED_BYTES as usize - SKILL.len()];
+    let bytes = gzip(&tar_bytes(&[
+        ("SKILL.md", FixtureEntry::File(SKILL)),
+        ("data", FixtureEntry::File(&data)),
+    ]));
+
+    let preview = StageStore::new()
+        .stage(&https_options("tgz", bytes))
+        .unwrap();
+
+    assert_eq!(preview.files, ["SKILL.md", "data"]);
+}
+
+#[test]
+fn compressed_tar_counts_pax_extension_payload_against_extraction_limit() {
+    let metadata = vec![b'x'; MAX_ARCHIVE_EXTRACTED_BYTES as usize + 1];
+    let bytes = gzip(&pax_archive_with_large_extension(&metadata));
+
+    let result = StageStore::new().stage(&https_options("tgz", bytes));
+
+    assert!(matches!(
+        &result,
+        Err(SkillMgrError::ArchiveLimitExceeded(detail)) if detail.contains("extracted bytes")
+    ));
+}
+
+#[test]
+fn compressed_tar_payload_scan_respects_pax_size_override() {
+    let bytes = gzip(&pax_archive_with_size_override(b"payload"));
+    let store = StageStore::new();
+
+    let preview = store.stage(&https_options("tgz", bytes)).unwrap();
+
+    assert_eq!(preview.files, ["SKILL.md", "data"]);
+    assert_eq!(
+        store.read_staged_file(&preview.stage_id, "data").unwrap(),
+        b"payload"
+    );
+}
+
+#[test]
+fn compressed_tar_payload_scan_keeps_gnu_sparse_extension_positions() {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::GNUSparse);
+    header.set_mode(0o644);
+    header.set_size(513);
+    header.as_mut_bytes()[..".git/sparse".len()].copy_from_slice(b".git/sparse");
+    let gnu = header.as_gnu_mut().unwrap();
+    gnu.set_real_size(1025);
+    gnu.sparse[0].set_offset(0);
+    gnu.sparse[0].set_length(512);
+    gnu.isextended[0] = 1;
+    header.set_cksum();
+    builder.append(&header, vec![b'a'; 513].as_slice()).unwrap();
+
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_mode(0o644);
+    header.set_size(SKILL.len() as u64);
+    header.as_mut_bytes()[.."SKILL.md".len()].copy_from_slice(b"SKILL.md");
+    header.set_cksum();
+    builder.append(&header, SKILL).unwrap();
+
+    let mut raw = builder.into_inner().unwrap();
+    let mut extension = tar::GnuExtSparseHeader::new();
+    extension.sparse_mut()[0].set_offset(1024);
+    extension.sparse_mut()[0].set_length(1);
+    raw.splice(512..512, extension.as_bytes().iter().copied());
+    let bytes = gzip(&raw);
+
+    let preview = StageStore::new()
+        .stage(&https_options("tgz", bytes))
+        .unwrap();
+
+    assert_eq!(preview.files, ["SKILL.md"]);
+}
+
+#[test]
+fn compressed_tar_counts_hidden_extension_headers_toward_entry_limit() {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_mode(0o644);
+    header.set_size(SKILL.len() as u64);
+    header.as_mut_bytes()[.."SKILL.md".len()].copy_from_slice(b"SKILL.md");
+    header.set_cksum();
+    builder.append(&header, SKILL).unwrap();
+
+    for index in 0..(MAX_ARCHIVE_ENTRIES / 2 + 1) {
+        builder
+            .append_pax_extensions([("comment", b"x".as_slice())])
+            .unwrap();
+        let name = format!("dir-{index}");
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o644);
+        header.set_size(0);
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_cksum();
+        builder.append(&header, &[][..]).unwrap();
+    }
+    let bytes = gzip(&builder.into_inner().unwrap());
+
+    let result = StageStore::new().stage(&https_options("tgz", bytes));
+
+    assert!(matches!(
+        &result,
+        Err(SkillMgrError::ArchiveLimitExceeded(detail)) if detail.contains("entries")
+    ));
 }

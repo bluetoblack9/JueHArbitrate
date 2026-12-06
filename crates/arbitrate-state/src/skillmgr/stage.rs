@@ -766,6 +766,7 @@ impl TargetLock {
         if unpublished
             .as_ref()
             .is_some_and(|meta| !meta.is_dir() || is_link(meta))
+            || (backup.is_some() && workspace.is_some() && unpublished.is_some())
             || workspace.as_ref().is_some_and(|meta| {
                 if backup.is_some() {
                     !meta.is_dir() || is_link(meta)

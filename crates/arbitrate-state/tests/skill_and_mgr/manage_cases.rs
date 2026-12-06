@@ -136,6 +136,39 @@ fn install_intent_rejects_invalid_raw_json_without_fetching_or_mutating() {
     }
 }
 
+#[test]
+fn update_preserves_conflicting_target_backup_and_unpublished_install_evidence() {
+    let dir = TestDir::new();
+    let target = package(&dir.0, "alpha", "alpha", "live");
+    write_record(&target, &install_record("alpha", "https", ARCHIVE_URL));
+    package(&dir.0, &format!(".alpha.bak.{TOKEN}"), "alpha", "backup");
+    package(
+        &dir.0,
+        &format!(".alpha.new.{TOKEN}"),
+        "alpha",
+        "unpublished",
+    );
+    let intent = write_intent(&dir.0, "alpha");
+    fs::write(dir.0.join(".alpha.install.lock"), b"stable lock").unwrap();
+    let before = snapshot(&dir.0);
+    let fetcher = Arc::new(CountingFetch(AtomicU32::new(0)));
+
+    let result = update(&UpdateOptions {
+        name: "alpha".into(),
+        user_dir: Some(dir.0.clone()),
+        tarball_fetcher: Some(fetcher.clone()),
+        git_fetcher: None,
+        now: Some(20),
+    });
+
+    assert!(
+        matches!(&result, Err(SkillMgrError::RecoveryRequired(path)) if path == &intent),
+        "{result:?}"
+    );
+    assert_eq!(snapshot(&dir.0), before);
+    assert_eq!(fetcher.0.load(Ordering::Relaxed), 0);
+}
+
 fn update_options(dir: &Path, name: &str) -> UpdateOptions {
     UpdateOptions {
         name: name.into(),

@@ -12,6 +12,9 @@ use super::{
 use crate::fs_atomic::{ensure_private_dir, set_private_file_mode};
 use crate::skill::INSTALL_SIDECAR_NAME;
 
+const TAR_BLOCK_BYTES: u64 = 512;
+const TAR_TRAILER_MAX_BYTES: u64 = 10 * 1024;
+
 pub(super) fn safe_join_archive_path(
     dest: &Path,
     raw_bytes: &[u8],
@@ -288,7 +291,22 @@ struct ArchiveExtractor<'a> {
 
 impl ArchiveExtractor<'_> {
     fn extract_tar(&mut self, reader: impl Read) -> Result<(), SkillMgrError> {
-        let mut archive = tar::Archive::new(reader);
+        // Allow each accepted raw header one block plus up to one block of
+        // padding, and a standard 10 KiB trailer around an exact-size payload.
+        let raw_limit = MAX_ARCHIVE_EXTRACTED_BYTES
+            + MAX_ARCHIVE_ENTRIES as u64 * TAR_BLOCK_BYTES * 2
+            + TAR_TRAILER_MAX_BYTES;
+        let mut raw = Vec::new();
+        reader
+            .take(raw_limit.saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|err| io_at(self.destination, err))?;
+        if raw.len() as u64 > raw_limit {
+            return Err(extracted_bytes_limit());
+        }
+        validate_tar_payload(&raw, self.destination)?;
+
+        let mut archive = tar::Archive::new(Cursor::new(raw));
         let entries = archive
             .entries()
             .map_err(|err| io_at(self.destination, err))?;
@@ -426,6 +444,101 @@ impl ArchiveExtractor<'_> {
         }
         Ok(())
     }
+}
+
+fn validate_tar_payload(raw: &[u8], destination: &Path) -> Result<(), SkillMgrError> {
+    let mut archive = tar::Archive::new(Cursor::new(raw));
+    let entries = archive.entries().map_err(|err| io_at(destination, err))?;
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    let mut remaining = MAX_ARCHIVE_EXTRACTED_BYTES;
+    for entry in entries {
+        let entry = entry.map_err(|err| io_at(destination, err))?;
+        let header_offset =
+            usize::try_from(entry.raw_header_position()).map_err(|_| extracted_bytes_limit())?;
+        // The cooked iterator hides GNU and PAX extension entries. Count the
+        // raw headers in this gap and their bodies; entry.size() below retains
+        // PAX size overrides for the visible entry.
+        while offset < header_offset {
+            let end = offset
+                .checked_add(TAR_BLOCK_BYTES as usize)
+                .ok_or_else(extracted_bytes_limit)?;
+            let block = raw.get(offset..end).ok_or_else(extracted_bytes_limit)?;
+            count += 1;
+            if count > MAX_ARCHIVE_ENTRIES {
+                return Err(too_many_entries());
+            }
+            let header = tar::Header::from_byte_slice(block);
+            let size = header.entry_size().map_err(|err| io_at(destination, err))?;
+            count_tar_payload(&mut remaining, size)?;
+            offset = end
+                .checked_add(padded_tar_size(size)?)
+                .ok_or_else(extracted_bytes_limit)?;
+        }
+
+        if offset != header_offset {
+            return Err(SkillMgrError::InvalidInput(
+                "invalid tar entry framing".into(),
+            ));
+        }
+        count += 1;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err(too_many_entries());
+        }
+        let size = entry.size();
+        let header = entry.header();
+        let sparse = header.entry_type().is_gnu_sparse();
+        let stored_size = if sparse {
+            header.entry_size().map_err(|err| io_at(destination, err))?
+        } else {
+            size
+        };
+        count_tar_payload(&mut remaining, stored_size)?;
+        let mut next_header = header_offset
+            .checked_add(TAR_BLOCK_BYTES as usize)
+            .ok_or_else(extracted_bytes_limit)?;
+        if sparse && header.as_gnu().is_some_and(|header| header.is_extended()) {
+            let mut more = true;
+            while more {
+                let end = next_header
+                    .checked_add(TAR_BLOCK_BYTES as usize)
+                    .ok_or_else(extracted_bytes_limit)?;
+                let block = raw
+                    .get(next_header..end)
+                    .ok_or_else(extracted_bytes_limit)?;
+                let mut extension = tar::GnuExtSparseHeader::new();
+                extension.as_mut_bytes().copy_from_slice(block);
+                more = extension.is_extended();
+                next_header = end;
+            }
+        }
+        offset = next_header
+            .checked_add(padded_tar_size(stored_size)?)
+            .ok_or_else(extracted_bytes_limit)?;
+    }
+    Ok(())
+}
+
+fn count_tar_payload(remaining: &mut u64, size: u64) -> Result<(), SkillMgrError> {
+    if size > *remaining {
+        return Err(extracted_bytes_limit());
+    }
+    *remaining -= size;
+    Ok(())
+}
+
+fn padded_tar_size(size: u64) -> Result<usize, SkillMgrError> {
+    let padded = size
+        .checked_add(TAR_BLOCK_BYTES - 1)
+        .map(|padded| padded / TAR_BLOCK_BYTES * TAR_BLOCK_BYTES)
+        .ok_or_else(extracted_bytes_limit)?;
+    usize::try_from(padded).map_err(|_| extracted_bytes_limit())
+}
+
+fn extracted_bytes_limit() -> SkillMgrError {
+    SkillMgrError::ArchiveLimitExceeded(format!(
+        "more than {MAX_ARCHIVE_EXTRACTED_BYTES} extracted bytes"
+    ))
 }
 
 fn too_many_entries() -> SkillMgrError {
