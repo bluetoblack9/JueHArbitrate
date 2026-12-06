@@ -19,7 +19,7 @@
    - 导出 Markdown 或 CLI 展示需要人类可读时间时，使用纯 `std` 算法格式化为 RFC 3339，不引入 `chrono` 或 `time`；超出公历 `0000..=9999` 年范围时，展示层回退输出 `Unix seconds: <secs>`（不 panic，磁盘持久化字段仍保持 `i64`）。
 3. **权限与原子写原语**：
    - 权限（Unix）：私有持久化目录使用 `0700`，敏感文件使用 `0600`。新创建的路径组件按 `0700` 校准，既有祖先目录保持原权限。Plan 3 的私有目录写入拒绝末级目录链接或末级 `..`，以免改变祖先权限。项目本地标记、项目技能与工作区文件使用普通项目权限策略，工作区恢复的模式规则见 §4。
-   - 原子写流程：在目标文件同目录创建排他临时文件 `<filename>.<pid>.<counter>.tmp`（`OpenOptions::new().write(true).create_new(true)`）→ `write_all` → `sync_all` → 关闭句柄 → `rename` 替换目标文件。写入、同步或发布失败时清理未提交的临时文件并返回错误。
+   - 原子写流程：在目标文件同目录创建排他临时文件 `<filename>.<pid>.<counter>.tmp`（`OpenOptions::new().write(true).create_new(true)`）→ `write_all` → `sync_all` → 关闭句柄 → `rename` 替换目标文件。临时文件名遇到平台名称限制时改用同目录下的短前缀。写入、同步或发布失败时清理未提交的临时文件并返回错误。
    - Windows 替换兼容：`rename` 遇到共享或锁冲突（`std::io::ErrorKind::PermissionDenied` 或系统错误码 `32` / `33`）时执行有界重试。
 4. **序列化键序不变量**：
    - Workspace 严禁开启 `serde_json/preserve_order`，保证 `serde_json::Value` 基于 `BTreeMap` 的确定性键序，防止前缀缓存键序漂移。

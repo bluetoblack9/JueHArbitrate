@@ -162,8 +162,9 @@ fn prepare_file_with(
         // Keep contents private until the final permissions are set on the open file.
         opts.mode(_mode.map_or(_create_mode, |mode| mode & 0o600));
     }
+    let mut short_base = None;
     let (temp, mut file) = loop {
-        let candidate = tmp_path(path);
+        let candidate = tmp_path(short_base.as_deref().unwrap_or(path));
         match opts.open(&candidate) {
             Ok(file) => {
                 break (
@@ -175,6 +176,10 @@ fn prepare_file_with(
                 );
             }
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::InvalidFilename && short_base.is_none() => {
+                // Appending the temporary suffix can exceed the filesystem's name limit.
+                short_base = Some(path.with_file_name(".arbitrate-write"));
+            }
             Err(err) => return Err(err),
         }
     };
@@ -504,6 +509,19 @@ mod tests {
         atomic_write_bytes(&target, b"second", true).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"second");
         assert_eq!(count_temps(&parent), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_can_replace_a_file_with_a_full_length_basename() {
+        let dir = TestDir::new();
+        let path = dir.0.join("x".repeat(255));
+        fs::write(&path, b"before").unwrap();
+
+        atomic_write_workspace_file(&path, b"after", None).unwrap();
+
+        assert_eq!(fs::read(path).unwrap(), b"after");
+        assert_eq!(count_temps(&dir.0), 0);
     }
 
     #[cfg(unix)]
