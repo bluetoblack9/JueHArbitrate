@@ -604,6 +604,30 @@ mod tests {
     }
 
     #[test]
+    fn missing_ts_field_is_treated_as_corrupt_and_following_rows_survive() {
+        let dir = TestDir::new();
+        let path = dir.0.join(".stats.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "{\"schema_version\":1,\"skill\":\"alpha\"}\n",
+                "{\"schema_version\":1,\"ts\":1000,\"skill\":\"omega\"}\n",
+            ),
+        )
+        .unwrap();
+
+        let report = read_stats(&path).unwrap();
+        assert_eq!(report.entries, [entry("omega")]);
+        assert_eq!(report.corrupt_lines, 1);
+        assert_eq!(report.warnings.len(), 1);
+        assert!(
+            report.warnings[0].starts_with(&format!("{}:1:", path.display())),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    #[test]
     fn readers_keep_complete_rows_at_snapshot_eof_while_writer_holds_sidecar() {
         use std::io::Write;
 
@@ -913,5 +937,104 @@ mod tests {
         assert!(rows.iter().all(|row| row.source == "/fixture/SKILL.md"));
         assert!(idle_skills(&SkillSet::new(), &entries, 100, 1000).is_empty());
         assert_eq!(idle_skills(&set, &[], 100, 1000).len(), 7);
+    }
+
+    #[test]
+    fn aggregate_calls_prefers_higher_count_over_lexical_order() {
+        let rows = [
+            StatsEntry {
+                ts: 1000,
+                model: "z".into(),
+                provider: "a".into(),
+                ..entry("alpha")
+            },
+            StatsEntry {
+                ts: 1001,
+                model: "z".into(),
+                provider: "z".into(),
+                ..entry("alpha")
+            },
+            StatsEntry {
+                ts: 1002,
+                model: "a".into(),
+                provider: "z".into(),
+                ..entry("alpha")
+            },
+        ];
+
+        let agg = aggregate_calls(&rows, None, 2000);
+        assert_eq!(agg["alpha"].count, 3);
+        assert_eq!(agg["alpha"].top_model, "z");
+        assert_eq!(agg["alpha"].top_provider, "z");
+        assert_eq!(
+            agg["alpha"].models,
+            BTreeMap::from([("a".into(), 1), ("z".into(), 2)])
+        );
+        assert_eq!(
+            agg["alpha"].providers,
+            BTreeMap::from([("a".into(), 1), ("z".into(), 2)])
+        );
+    }
+
+    #[test]
+    fn funnel_stage_order_matches_expected_sequence() {
+        assert_eq!(
+            FUNNEL_STAGE_ORDER,
+            ["L0", "L1", "shape", "evidence", "L2", "L3", "L4"]
+        );
+    }
+
+    #[test]
+    fn non_positive_window_disables_cutoff_for_calls_funnel_and_idle() {
+        let mut set = SkillSet::new();
+        for name in ["ancient", "never", "only-distilled"] {
+            let skill = crate::skill::parse(
+                format!("---\nname: {name}\ndescription: fixture\n---\nbody\n").as_bytes(),
+                "/fixture/SKILL.md",
+            )
+            .unwrap();
+            assert!(set.add(skill));
+        }
+
+        let entries = [
+            StatsEntry {
+                ts: i64::MIN,
+                model: "m".into(),
+                ..entry("ancient")
+            },
+            StatsEntry {
+                ts: -10,
+                provider: PROVIDER_DISTILL_AUTO.into(),
+                stage: "L0".into(),
+                verdict: "PASS".into(),
+                ..entry("only-distilled")
+            },
+        ];
+
+        // `since_secs <= 0` behaves like `None` (`cutoff = i64::MIN`), keeping all timestamps.
+        for window in [None, Some(0), Some(-5)] {
+            let calls = aggregate_calls(&entries, window, 1000);
+            assert_eq!(calls.len(), 1, "window={window:?}");
+            assert_eq!(calls["ancient"].count, 1);
+            assert_eq!(calls["ancient"].last_used, i64::MIN);
+
+            let funnel = aggregate_funnel(&entries, window, 1000);
+            assert_eq!(
+                funnel,
+                BTreeMap::from([("L0".into(), BTreeMap::from([("PASS".into(), 1)]))])
+            );
+        }
+
+        // `window_secs <= 0` uses `cutoff = i64::MIN`, so any recorded call marks the skill active.
+        for window_secs in [0, -5] {
+            let idle = idle_skills(&set, &entries, window_secs, 1000);
+            assert_eq!(
+                idle.iter()
+                    .map(|row| (row.name.as_str(), row.last_used))
+                    .collect::<Vec<_>>(),
+                [("never", None), ("only-distilled", None)],
+                "window_secs={window_secs}"
+            );
+        }
     }
 }

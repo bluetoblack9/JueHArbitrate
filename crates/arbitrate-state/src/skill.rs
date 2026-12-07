@@ -599,6 +599,7 @@ mod tests {
     fn parse_propagates_frontmatter_errors_with_source() {
         for (data, expected) in [
             (&b"body\n"[..], FrontmatterError::NoFrontmatter),
+            (&b"---"[..], FrontmatterError::EmptyAfterOpener),
             (
                 &b"---\nname: no-close\n"[..],
                 FrontmatterError::Unterminated,
@@ -990,5 +991,99 @@ mod tests {
         assert!(stats.errors[0].contains("expected a regular file"));
         assert!(stats.errors[1].contains("no SKILL.md or skill.md"));
         assert!(stats.errors[2].contains("expected a regular file"));
+    }
+
+    #[test]
+    fn parse_rejects_present_but_empty_name_and_description() {
+        for raw in [
+            "---\nname:\ndescription: ok\n---\nbody",
+            "---\nname: \"\"\ndescription: ok\n---\nbody",
+        ] {
+            let err = parse(raw.as_bytes(), "empty-name.md").unwrap_err();
+            assert!(
+                matches!(err, SkillError::MissingName { ref source } if source == "empty-name.md"),
+                "{err:?}"
+            );
+        }
+
+        for raw in [
+            "---\nname: valid-name\ndescription:\n---\nbody",
+            "---\nname: valid-name\ndescription: \"\"\n---\nbody",
+        ] {
+            let err = parse(raw.as_bytes(), "empty-desc.md").unwrap_err();
+            assert!(
+                matches!(err, SkillError::MissingDescription { ref source } if source == "empty-desc.md"),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_supports_single_quoted_and_strip_block_scalars_without_extra_leak() {
+        let input = "\
+---
+name: 'quoted-skill'
+description: |-
+  first line
+  second line
+
+version: '1.2.3'
+author: 'dev@example.invalid'
+keywords: scalar-keywords
+allowed-tools: scalar-tools
+---
+body text";
+        let skill = parse(input.as_bytes(), "quoted.md").unwrap();
+        assert_eq!(skill.name, "quoted-skill");
+        assert_eq!(skill.description, "first line\nsecond line");
+        assert_eq!(skill.version, "1.2.3");
+        assert_eq!(skill.author, "dev@example.invalid");
+        assert!(skill.keywords.is_empty());
+        assert!(skill.allowed_tools.is_empty());
+        assert!(skill.extra.is_empty(), "extra leaked: {:?}", skill.extra);
+        assert_eq!(skill.body, "body text");
+    }
+
+    #[test]
+    fn set_rejects_empty_skill_name() {
+        let mut set = SkillSet::new();
+        let empty = Skill {
+            name: String::new(),
+            description: "desc".into(),
+            body: String::new(),
+            source: "fixture".into(),
+            kind: SkillType::SingleFile,
+            version: String::new(),
+            license: String::new(),
+            author: String::new(),
+            keywords: Vec::new(),
+            allowed_tools: Vec::new(),
+            extra: BTreeMap::new(),
+            install_source: None,
+        };
+        assert!(!set.add(empty));
+        assert!(set.is_empty());
+        assert_eq!(set.len(), 0);
+        assert!(set.get("").is_none());
+        assert!(set.shadowed("").is_empty());
+    }
+
+    #[test]
+    fn loader_records_non_fatal_error_when_project_skills_path_is_a_file() {
+        let fixture = Fixture::new();
+        let project_skills = fixture.project();
+        write(&project_skills, "not a directory");
+
+        let (set, stats) = fixture.load();
+        assert_eq!(stats.by_source[SOURCE_LABEL_PROJECT], 0);
+        assert_eq!(stats.by_source[SOURCE_LABEL_USER], 0);
+        assert_eq!(stats.by_source[SOURCE_LABEL_BUILTIN], 4);
+        assert_eq!(set.len(), 4);
+        assert_eq!(stats.errors.len(), 1);
+        assert!(
+            stats.errors[0].contains(&project_skills.display().to_string()),
+            "{:?}",
+            stats.errors
+        );
     }
 }

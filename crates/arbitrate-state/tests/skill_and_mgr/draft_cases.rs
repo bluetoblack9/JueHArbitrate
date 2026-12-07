@@ -705,3 +705,19 @@ fn draft_root_and_sidecar_links_cannot_redirect_store_operations() {
     ));
     assert_eq!(fs::read(foreign_sidecar).unwrap(), original);
 }
+
+#[test]
+fn write_draft_rejects_unknown_schema_version_without_disk_writes() {
+    let tmp = TestDir::new();
+    let user_dir = tmp.0.join("skills");
+    let store = DraftStore::new(user_dir.clone(), Some(Arc::new(|| 50)));
+    let side = DraftSidecar {
+        schema_version: 2,
+        ..sidecar()
+    };
+
+    let result = store.write_draft(&skill_md("bad-version"), side);
+    assert!(matches!(result, Err(SkillMgrError::InvalidSidecar { .. })));
+    assert!(!user_dir.exists());
+    assert_eq!(fs::read_dir(&tmp.0).unwrap().count(), 0);
+}

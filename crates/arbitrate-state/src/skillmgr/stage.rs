@@ -107,17 +107,18 @@ impl StageStore {
         if let Some(name) = &opts.name {
             require_skill_name(name)?;
         }
-        if opts.source.trim().is_empty() {
+        let source = opts.source.trim();
+        if source.is_empty() {
             return Err(SkillMgrError::InvalidInput(
                 "skill source is required".into(),
             ));
         }
         let source_type = match opts.source_type {
-            SourceType::Auto => detect_source_type(&opts.source),
+            SourceType::Auto => detect_source_type(source),
             source_type => source_type,
         };
         let archive = if source_type == SourceType::Https {
-            Some(download_archive(opts)?)
+            Some(download_archive(source, opts)?)
         } else {
             None
         };
@@ -125,20 +126,20 @@ impl StageStore {
         let directory = StageDir::new()?;
         let package = directory.0.join("pkg");
         let (normalized_source, resolved_commit) = match source_type {
-            SourceType::Local => (stage_local(&opts.source, &package)?, None),
+            SourceType::Local => (stage_local(source, &package)?, None),
             SourceType::Git => {
-                let commit = stage_git(opts, &directory.0, &package)?;
-                (opts.source.clone(), Some(commit))
+                let commit = stage_git(source, opts, &directory.0, &package)?;
+                (source.to_owned(), (!commit.is_empty()).then_some(commit))
             }
             SourceType::Https => {
                 make_directory(&package, true).map_err(|err| io_at(&package, err))?;
                 extract_archive(
-                    &opts.source,
+                    source,
                     archive.as_deref().expect("archive source downloaded"),
                     &directory.0,
                     &package,
                 )?;
-                (opts.source.clone(), None)
+                (source.to_owned(), None)
             }
             SourceType::Auto => unreachable!("source type already resolved"),
         };
@@ -349,6 +350,9 @@ impl StageStore {
                 publish_install(&transaction, &target.target, old.is_some(), &mut before)
             });
         if let Err(err) = outcome {
+            if matches!(err, SkillMgrError::StageDigestMismatch { .. }) {
+                reservation.consume();
+            }
             if !matches!(err, SkillMgrError::PublishRollback { .. }) {
                 // A leftover intent lets the next operation retry cleanup if either removal fails.
                 if remove_entry_force(&transaction.new).is_ok() {
@@ -411,12 +415,12 @@ fn validate_expected(record: &StagedRecord, opts: &CommitOptions) -> Result<(), 
     Ok(())
 }
 
-fn download_archive(opts: &StageOptions) -> Result<Vec<u8>, SkillMgrError> {
+fn download_archive(source: &str, opts: &StageOptions) -> Result<Vec<u8>, SkillMgrError> {
     let fetcher = opts
         .tarball_fetcher
         .as_ref()
         .ok_or_else(|| SkillMgrError::InvalidInput("an archive fetcher is required".into()))?;
-    let bytes = fetcher.fetch(&opts.source)?;
+    let bytes = fetcher.fetch(source)?;
     if let Some(expected) = &opts.sha256 {
         let actual = sha256_hex(&bytes);
         if !expected.eq_ignore_ascii_case(&actual) {
@@ -441,6 +445,7 @@ fn stage_local(source: &str, package: &Path) -> Result<String, SkillMgrError> {
 }
 
 fn stage_git(
+    source_url: &str,
     opts: &StageOptions,
     directory: &Path,
     package: &Path,
@@ -449,7 +454,7 @@ fn stage_git(
         .git_fetcher
         .as_ref()
         .ok_or_else(|| SkillMgrError::InvalidInput("a Git fetcher is required".into()))?;
-    let (url, reference) = split_ref_fragment(&opts.source);
+    let (url, reference) = split_ref_fragment(source_url);
     if url.trim().is_empty() || reference.is_some_and(|reference| reference.trim().is_empty()) {
         return Err(SkillMgrError::InvalidInput(
             "invalid Git skill source".into(),
@@ -462,7 +467,7 @@ fn stage_git(
     };
     // The state layer applies subpath after verifying the complete checkout.
     let request = GitFetchRequest {
-        url: opts.source.clone(),
+        url: source_url.to_owned(),
         subpath: None,
         dest_dir: checkout.clone(),
     };
@@ -1177,5 +1182,41 @@ mod tests {
         assert!(directory.is_dir());
         drop(store);
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn prepare_install_digest_mismatch_consumes_and_cleans_stage() {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        package(&source, "new");
+        let parent = fixture.0.join("skills");
+        let store = StageStore::new();
+        let preview = stage_local_package(&store, &source);
+        let id = &preview.stage_id;
+        let directory = package_dir(&store, id);
+        let stage_root = directory.parent().unwrap().to_path_buf();
+        let lock = TargetLock::open(&parent, "alpha", true, true).unwrap();
+        let opts = CommitOptions {
+            user_dir: Some(parent.clone()),
+            ..CommitOptions::default()
+        };
+
+        let result = store.commit_using(id, &opts, &lock, |step| {
+            if step == PublishStep::Copy {
+                fs::write(directory.join("SKILL.md"), b"tampered mid-commit").unwrap();
+            }
+            Ok(())
+        });
+
+        assert!(
+            matches!(result, Err(SkillMgrError::StageDigestMismatch { stage_id }) if stage_id == *id)
+        );
+        assert!(matches!(
+            store.peek(id),
+            Err(SkillMgrError::UnknownStageId(_))
+        ));
+        assert!(!stage_root.exists());
+        assert!(!lock.target.exists());
+        assert!(!lock.intent_path().exists());
     }
 }

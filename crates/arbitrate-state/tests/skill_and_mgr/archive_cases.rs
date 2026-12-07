@@ -1,14 +1,16 @@
 use arbitrate_state::skillmgr::{
     CommitOptions, FetchError, GitFetchRequest, GitFetchResult, GitFetcher, MAX_ARCHIVE_ENTRIES,
     MAX_ARCHIVE_EXTRACTED_BYTES, MAX_PACKAGE_FILES, SkillMgrError, SourceType, StageOptions,
-    StageStore, TarballFetcher,
+    StageStore, TarballFetcher, detect_source_type, split_ref_fragment,
 };
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Cursor, Write};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use zip::write::SimpleFileOptions;
 
 use super::TestDir;
@@ -606,4 +608,623 @@ fn compressed_tar_counts_hidden_extension_headers_toward_entry_limit() {
         &result,
         Err(SkillMgrError::ArchiveLimitExceeded(detail)) if detail.contains("entries")
     ));
+}
+
+fn tar_with_trailing_pax_global_headers(trailing_count: usize, payload: &[u8]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_mode(0o644);
+    header.set_size(SKILL.len() as u64);
+    header.as_mut_bytes()[.."SKILL.md".len()].copy_from_slice(b"SKILL.md");
+    header.set_cksum();
+    builder.append(&header, SKILL).unwrap();
+
+    for _ in 0..trailing_count {
+        let mut global = tar::Header::new_ustar();
+        global.set_entry_type(tar::EntryType::XGlobalHeader);
+        global.set_mode(0o644);
+        global.set_size(payload.len() as u64);
+        global.set_cksum();
+        builder.append(&global, payload).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+
+#[test]
+fn compressed_tar_counts_trailing_pax_global_headers_toward_entry_limit() {
+    let within_limit = gzip(&tar_with_trailing_pax_global_headers(
+        MAX_ARCHIVE_ENTRIES - 1,
+        b"10 comment=x\n",
+    ));
+    let preview = StageStore::new()
+        .stage(&https_options("tgz", within_limit))
+        .unwrap();
+    assert_eq!(preview.files, ["SKILL.md"]);
+
+    let over_limit = gzip(&tar_with_trailing_pax_global_headers(
+        MAX_ARCHIVE_ENTRIES,
+        b"10 comment=x\n",
+    ));
+    let result = StageStore::new().stage(&https_options("tgz", over_limit));
+    assert!(
+        matches!(
+            &result,
+            Err(SkillMgrError::ArchiveLimitExceeded(detail)) if detail.contains("entries")
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn compressed_tar_counts_trailing_pax_global_header_payload_against_extraction_limit() {
+    let payload = vec![b'x'; MAX_ARCHIVE_EXTRACTED_BYTES as usize - SKILL.len() + 1];
+    let bytes = gzip(&tar_with_trailing_pax_global_headers(1, &payload));
+
+    let result = StageStore::new().stage(&https_options("tgz", bytes));
+
+    assert!(
+        matches!(
+            &result,
+            Err(SkillMgrError::ArchiveLimitExceeded(detail)) if detail.contains("extracted bytes")
+        ),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn detect_source_type_and_split_ref_fragment_cover_all_branches() {
+    assert_eq!(
+        detect_source_type("git@github.com:org/repo.git"),
+        SourceType::Git
+    );
+    assert_eq!(detect_source_type("git@host:org/repo"), SourceType::Git);
+    assert_eq!(detect_source_type("  git@host:org/repo  "), SourceType::Git);
+    assert_eq!(detect_source_type("git@no-colon"), SourceType::Local);
+    assert_eq!(
+        detect_source_type("git://example.com/org/repo.git"),
+        SourceType::Git
+    );
+    assert_eq!(
+        detect_source_type("ssh://git@example.com/org/repo.git"),
+        SourceType::Git
+    );
+    assert_eq!(
+        detect_source_type("file:///tmp/skills-repo"),
+        SourceType::Git
+    );
+
+    for archive_url in [
+        "https://example.com/pkg.tar.gz",
+        "http://example.com/pkg.tgz",
+        "https://example.com/pkg.tar",
+        "http://example.com/pkg.zip",
+        "https://example.com/pkg.TAR.GZ?download=1#v1",
+        "http://example.com/pkg.tgz#tag",
+        "https://example.com/pkg.tar?token=abc",
+        "http://example.com/pkg.zip?a=1#b",
+        "  https://example.com/pkg.tgz  ",
+    ] {
+        assert_eq!(
+            detect_source_type(archive_url),
+            SourceType::Https,
+            "{archive_url}"
+        );
+    }
+
+    for git_http_url in [
+        "https://example.com/org/repo",
+        "https://example.com/org/repo.git",
+        "http://example.com/org/repo?ref=main#v1",
+        "https://example.com/pkg.tar.gz.git",
+    ] {
+        assert_eq!(
+            detect_source_type(git_http_url),
+            SourceType::Git,
+            "{git_http_url}"
+        );
+    }
+
+    for local in ["./skill", "../skill", "/tmp/skill", "skill", "  ./skill  "] {
+        assert_eq!(detect_source_type(local), SourceType::Local, "{local}");
+    }
+
+    assert_eq!(
+        split_ref_fragment("https://example.com/repo.git"),
+        ("https://example.com/repo.git", None)
+    );
+    assert_eq!(
+        split_ref_fragment("https://example.com/repo.git#main"),
+        ("https://example.com/repo.git", Some("main"))
+    );
+    assert_eq!(
+        split_ref_fragment("https://example.com/repo.git#"),
+        ("https://example.com/repo.git", None)
+    );
+    assert_eq!(
+        split_ref_fragment("https://example.com/repo.git#v1#extra"),
+        ("https://example.com/repo.git", Some("v1#extra"))
+    );
+}
+
+struct SpyGitFetcher<F>(F);
+
+impl<F> GitFetcher for SpyGitFetcher<F>
+where
+    F: Fn(&GitFetchRequest) -> Result<GitFetchResult, FetchError> + Send + Sync,
+{
+    fn fetch_repo(&self, request: &GitFetchRequest) -> Result<GitFetchResult, FetchError> {
+        (self.0)(request)
+    }
+}
+
+fn spy_git_fetcher<F>(f: F) -> Arc<dyn GitFetcher>
+where
+    F: Fn(&GitFetchRequest) -> Result<GitFetchResult, FetchError> + Send + Sync + 'static,
+{
+    Arc::new(SpyGitFetcher(f))
+}
+
+#[test]
+fn git_stage_isolates_checkout_and_excludes_git_and_siblings() {
+    let captured_stage_root = Arc::new(Mutex::new(None::<PathBuf>));
+    let captured = Arc::clone(&captured_stage_root);
+    let fetcher = spy_git_fetcher(move |request| {
+        assert_eq!(
+            request.dest_dir.file_name(),
+            Some(OsStr::new("git-checkout"))
+        );
+        assert!(request.subpath.is_none());
+        *captured.lock().unwrap() = Some(request.dest_dir.parent().unwrap().to_path_buf());
+
+        let checkout = &request.dest_dir;
+        fs::create_dir_all(checkout.join(".git/objects/ab")).unwrap();
+        let ro_obj = checkout.join(".git/objects/ab/cdef");
+        fs::write(&ro_obj, b"object").unwrap();
+        let mut perms = fs::metadata(&ro_obj).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro_obj, perms).unwrap();
+
+        fs::create_dir_all(checkout.join("sibling")).unwrap();
+        fs::write(checkout.join("sibling/secret.txt"), b"secret").unwrap();
+
+        let pkg = checkout.join("skills/target");
+        fs::create_dir_all(pkg.join(".git")).unwrap();
+        fs::write(pkg.join(".git/config"), b"nested git").unwrap();
+        fs::write(pkg.join("SKILL.md"), SKILL).unwrap();
+        Ok(GitFetchResult {
+            checkout_dir: checkout.clone(),
+            resolved_commit: String::new(),
+        })
+    });
+
+    let mut opts = options(
+        "https://example.invalid/repo.git#v1".into(),
+        SourceType::Auto,
+    );
+    opts.subpath = Some("skills/target".into());
+    opts.git_fetcher = Some(fetcher);
+
+    let store = StageStore::new();
+    let preview = store.stage(&opts).unwrap();
+    assert_eq!(preview.source_type, SourceType::Git);
+    assert_eq!(preview.subpath.as_deref(), Some("skills/target"));
+    assert_eq!(preview.resolved_commit, None);
+    assert_eq!(preview.files, ["SKILL.md"]);
+
+    let stage_root = captured_stage_root.lock().unwrap().clone().unwrap();
+    assert!(stage_root.is_dir());
+    store.discard(&preview.stage_id).unwrap();
+    assert!(!stage_root.exists());
+}
+
+#[test]
+fn git_stage_supports_default_branch_root_without_ref_or_subpath() {
+    let fetcher = spy_git_fetcher(|request| {
+        assert_eq!(request.url, "https://example.invalid/org/repo");
+        assert!(request.subpath.is_none());
+        fs::create_dir_all(request.dest_dir.join(".git")).unwrap();
+        fs::write(request.dest_dir.join(".git/HEAD"), b"ref: refs/heads/main").unwrap();
+        fs::write(request.dest_dir.join("SKILL.md"), SKILL).unwrap();
+        Ok(GitFetchResult {
+            checkout_dir: request.dest_dir.clone(),
+            resolved_commit: "deadbeef".into(),
+        })
+    });
+
+    let mut opts = options("https://example.invalid/org/repo".into(), SourceType::Auto);
+    opts.git_fetcher = Some(fetcher);
+
+    let store = StageStore::new();
+    let preview = store.stage(&opts).unwrap();
+    assert_eq!(preview.source_type, SourceType::Git);
+    assert_eq!(preview.subpath, None);
+    assert_eq!(preview.resolved_commit.as_deref(), Some("deadbeef"));
+    assert_eq!(preview.files, ["SKILL.md"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn git_stage_rejects_symlinks_along_subpath_components() {
+    use std::os::unix::fs::symlink;
+
+    for intermediate in [true, false] {
+        let fetcher = spy_git_fetcher(move |request| {
+            let checkout = &request.dest_dir;
+            let real = checkout.join("real");
+            fs::create_dir_all(&real).unwrap();
+            if intermediate {
+                fs::create_dir_all(real.join("b")).unwrap();
+                fs::write(real.join("b/SKILL.md"), SKILL).unwrap();
+                symlink(&real, checkout.join("a")).unwrap();
+            } else {
+                fs::write(real.join("SKILL.md"), SKILL).unwrap();
+                fs::create_dir_all(checkout.join("a")).unwrap();
+                symlink(&real, checkout.join("a/b")).unwrap();
+            }
+            Ok(GitFetchResult {
+                checkout_dir: checkout.clone(),
+                resolved_commit: "abc123".into(),
+            })
+        });
+
+        let mut opts = options("https://example.invalid/repo.git".into(), SourceType::Git);
+        opts.subpath = Some("a/b".into());
+        opts.git_fetcher = Some(fetcher);
+
+        let result = StageStore::new().stage(&opts);
+        assert!(
+            matches!(result, Err(SkillMgrError::UnsafeArchivePath(_))),
+            "intermediate={intermediate}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn git_stage_rejects_traversal_subpath_before_calling_fetcher() {
+    for bad_subpath in ["../outside", "a/../b", "/absolute"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let fetcher = spy_git_fetcher(move |request| {
+            calls_ref.fetch_add(1, Ordering::Relaxed);
+            Ok(GitFetchResult {
+                checkout_dir: request.dest_dir.clone(),
+                resolved_commit: "abc".into(),
+            })
+        });
+
+        let mut opts = options("https://example.invalid/repo.git".into(), SourceType::Git);
+        opts.subpath = Some(bad_subpath.into());
+        opts.git_fetcher = Some(fetcher);
+
+        let result = StageStore::new().stage(&opts);
+        assert!(
+            matches!(result, Err(SkillMgrError::UnsafeArchivePath(_))),
+            "{bad_subpath}: {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{bad_subpath}");
+    }
+}
+
+#[test]
+fn git_stage_handles_missing_subpath_missing_skill_fetch_error_and_redirected_checkout() {
+    // Missing subpath
+    let missing_subpath_fetcher = spy_git_fetcher(|request| {
+        fs::create_dir_all(&request.dest_dir).unwrap();
+        fs::write(request.dest_dir.join("SKILL.md"), SKILL).unwrap();
+        Ok(GitFetchResult {
+            checkout_dir: request.dest_dir.clone(),
+            resolved_commit: "abc".into(),
+        })
+    });
+    let mut opts = options("https://example.invalid/repo.git".into(), SourceType::Git);
+    opts.subpath = Some("missing".into());
+    opts.git_fetcher = Some(missing_subpath_fetcher);
+    assert!(matches!(
+        StageStore::new().stage(&opts),
+        Err(SkillMgrError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound
+    ));
+
+    // Missing SKILL.md
+    let missing_skill_fetcher = spy_git_fetcher(|request| {
+        fs::create_dir_all(&request.dest_dir).unwrap();
+        fs::write(request.dest_dir.join("README.md"), b"no skill").unwrap();
+        Ok(GitFetchResult {
+            checkout_dir: request.dest_dir.clone(),
+            resolved_commit: "abc".into(),
+        })
+    });
+    let mut opts = options("https://example.invalid/repo.git".into(), SourceType::Git);
+    opts.git_fetcher = Some(missing_skill_fetcher);
+    assert!(matches!(
+        StageStore::new().stage(&opts),
+        Err(SkillMgrError::InvalidSkill(_))
+    ));
+
+    // FetchError -> SkillMgrError::Fetch
+    let failing_fetcher = spy_git_fetcher(|_| Err(FetchError::new("clone failed")));
+    let mut opts = options("https://example.invalid/repo.git".into(), SourceType::Git);
+    opts.git_fetcher = Some(failing_fetcher);
+    assert!(matches!(
+        StageStore::new().stage(&opts),
+        Err(SkillMgrError::Fetch(err)) if err.message() == "clone failed"
+    ));
+
+    // Redirected checkout_dir != request.dest_dir
+    let outside = TestDir::new();
+    fs::write(outside.0.join("SKILL.md"), SKILL).unwrap();
+    let outside_dir = outside.0.clone();
+    let redirected_fetcher = spy_git_fetcher(move |request| {
+        fs::create_dir_all(&request.dest_dir).unwrap();
+        fs::write(request.dest_dir.join("SKILL.md"), SKILL).unwrap();
+        Ok(GitFetchResult {
+            checkout_dir: outside_dir.clone(),
+            resolved_commit: "abc".into(),
+        })
+    });
+    let mut opts = options("https://example.invalid/repo.git".into(), SourceType::Git);
+    opts.git_fetcher = Some(redirected_fetcher);
+    assert!(matches!(
+        StageStore::new().stage(&opts),
+        Err(SkillMgrError::InvalidInput(msg)) if msg.contains("requested checkout")
+    ));
+}
+
+#[test]
+fn local_stage_skips_nested_git_and_enforces_package_file_limit() {
+    let dir = TestDir::new();
+    let skill_dir = dir.0.join("skill");
+    fs::create_dir_all(skill_dir.join(".git/objects")).unwrap();
+    fs::write(skill_dir.join(".git/HEAD"), b"head").unwrap();
+    fs::create_dir_all(skill_dir.join("sub/.git")).unwrap();
+    fs::write(skill_dir.join("sub/.git/config"), b"cfg").unwrap();
+    fs::write(skill_dir.join("sub/doc.md"), b"docs").unwrap();
+    fs::write(skill_dir.join("SKILL.md"), SKILL).unwrap();
+
+    let preview = StageStore::new()
+        .stage(&options(
+            skill_dir.to_str().unwrap().into(),
+            SourceType::Local,
+        ))
+        .unwrap();
+    assert_eq!(preview.files, ["SKILL.md", "sub/doc.md"]);
+
+    let max_dir = dir.0.join("max-files");
+    fs::create_dir(&max_dir).unwrap();
+    fs::write(max_dir.join("SKILL.md"), SKILL).unwrap();
+    for i in 0..(MAX_PACKAGE_FILES - 1) {
+        fs::write(max_dir.join(format!("file-{i}")), b"x").unwrap();
+    }
+    let at_limit = StageStore::new()
+        .stage(&options(
+            max_dir.to_str().unwrap().into(),
+            SourceType::Local,
+        ))
+        .unwrap();
+    assert_eq!(at_limit.files.len(), MAX_PACKAGE_FILES);
+
+    fs::write(max_dir.join("overflow"), b"x").unwrap();
+    let over_limit = StageStore::new().stage(&options(
+        max_dir.to_str().unwrap().into(),
+        SourceType::Local,
+    ));
+    assert!(matches!(
+        over_limit,
+        Err(SkillMgrError::ArchiveLimitExceeded(detail)) if detail.contains("regular files")
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_stage_rejects_symlinks_inside_skill_directory() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TestDir::new();
+    let skill_dir = dir.0.join("skill");
+    fs::create_dir(&skill_dir).unwrap();
+    fs::write(skill_dir.join("SKILL.md"), SKILL).unwrap();
+    symlink(skill_dir.join("SKILL.md"), skill_dir.join("alias")).unwrap();
+
+    let result = StageStore::new().stage(&options(
+        skill_dir.to_str().unwrap().into(),
+        SourceType::Local,
+    ));
+    assert!(matches!(result, Err(SkillMgrError::UnsafeArchivePath(_))));
+}
+
+#[test]
+fn stage_store_lifecycle_and_error_retention_invariants() {
+    let dir = TestDir::new();
+    let users = dir.0.join("users");
+    let existing = users.join("archive-skill");
+    fs::create_dir_all(&existing).unwrap();
+    fs::write(existing.join("SKILL.md"), b"existing").unwrap();
+
+    let payload = tar_bytes(&[("SKILL.md", FixtureEntry::File(SKILL))]);
+    let store = StageStore::new();
+    let preview = store.stage(&https_options("tar", payload)).unwrap();
+    let id = &preview.stage_id;
+
+    // expected_name mismatch preserves and unreserves stage
+    assert!(matches!(
+        store.commit(
+            id,
+            &CommitOptions {
+                user_dir: Some(users.clone()),
+                expected_name: Some("other".into()),
+                ..CommitOptions::default()
+            }
+        ),
+        Err(SkillMgrError::NameMismatch { .. })
+    ));
+    assert_eq!(store.peek(id).unwrap(), preview);
+
+    // expected_source mismatch preserves and unreserves stage
+    assert!(matches!(
+        store.commit(
+            id,
+            &CommitOptions {
+                user_dir: Some(users.clone()),
+                expected_source: Some("https://other.invalid/package.tar".into()),
+                ..CommitOptions::default()
+            }
+        ),
+        Err(SkillMgrError::InvalidInput(_))
+    ));
+    assert_eq!(store.peek(id).unwrap(), preview);
+
+    // AlreadyExists retains & unreserves stage so retry with force = true succeeds
+    assert!(matches!(
+        store.commit(
+            id,
+            &CommitOptions {
+                user_dir: Some(users.clone()),
+                force: false,
+                ..CommitOptions::default()
+            }
+        ),
+        Err(SkillMgrError::AlreadyExists(_))
+    ));
+    assert_eq!(store.peek(id).unwrap(), preview);
+
+    let installed = store
+        .commit(
+            id,
+            &CommitOptions {
+                user_dir: Some(users.clone()),
+                expected_name: Some("archive-skill".into()),
+                expected_source: Some(preview.source.clone()),
+                force: true,
+                ..CommitOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(installed.dir, existing);
+
+    // Double commit returns UnknownStageId
+    assert!(matches!(
+        store.commit(
+            id,
+            &CommitOptions {
+                user_dir: Some(users),
+                force: true,
+                ..CommitOptions::default()
+            }
+        ),
+        Err(SkillMgrError::UnknownStageId(_))
+    ));
+}
+
+#[test]
+fn stage_store_discard_deletes_staging_dir_and_invalidates_id() {
+    let stage_root = Arc::new(Mutex::new(None::<PathBuf>));
+    let stage_root_ref = Arc::clone(&stage_root);
+    let fetcher = spy_git_fetcher(move |request| {
+        *stage_root_ref.lock().unwrap() = Some(request.dest_dir.parent().unwrap().to_path_buf());
+        fs::create_dir_all(&request.dest_dir).unwrap();
+        fs::write(request.dest_dir.join("SKILL.md"), SKILL).unwrap();
+        Ok(GitFetchResult {
+            checkout_dir: request.dest_dir.clone(),
+            resolved_commit: "abc".into(),
+        })
+    });
+
+    let mut opts = options("https://example.invalid/repo.git".into(), SourceType::Git);
+    opts.git_fetcher = Some(fetcher);
+    let store = StageStore::new();
+    let preview = store.stage(&opts).unwrap();
+    let root_path = stage_root.lock().unwrap().clone().unwrap();
+    assert!(root_path.is_dir());
+
+    store.discard(&preview.stage_id).unwrap();
+    assert!(!root_path.exists());
+    assert!(matches!(
+        store.peek(&preview.stage_id),
+        Err(SkillMgrError::UnknownStageId(_))
+    ));
+    assert!(matches!(
+        store.discard(&preview.stage_id),
+        Err(SkillMgrError::UnknownStageId(_))
+    ));
+    assert!(matches!(
+        store.commit(&preview.stage_id, &CommitOptions::default()),
+        Err(SkillMgrError::UnknownStageId(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn stage_store_rejects_injected_symlink_and_cleans_up() {
+    use std::os::unix::fs::symlink;
+
+    let stage_root = Arc::new(Mutex::new(None::<PathBuf>));
+    let stage_root_ref = Arc::clone(&stage_root);
+    let fetcher = spy_git_fetcher(move |request| {
+        *stage_root_ref.lock().unwrap() = Some(request.dest_dir.parent().unwrap().to_path_buf());
+        fs::create_dir_all(&request.dest_dir).unwrap();
+        fs::write(request.dest_dir.join("SKILL.md"), SKILL).unwrap();
+        Ok(GitFetchResult {
+            checkout_dir: request.dest_dir.clone(),
+            resolved_commit: "abc".into(),
+        })
+    });
+
+    let mut opts = options("https://example.invalid/repo.git".into(), SourceType::Git);
+    opts.git_fetcher = Some(fetcher);
+    let store = StageStore::new();
+    let preview = store.stage(&opts).unwrap();
+    let root_path = stage_root.lock().unwrap().clone().unwrap();
+    let pkg_dir = root_path.join("pkg");
+    symlink(pkg_dir.join("SKILL.md"), pkg_dir.join("evil")).unwrap();
+
+    let users = TestDir::new();
+    let target_parent = users.0.join("skills");
+    let result = store.commit(
+        &preview.stage_id,
+        &CommitOptions {
+            user_dir: Some(target_parent.clone()),
+            ..CommitOptions::default()
+        },
+    );
+    assert!(
+        matches!(result, Err(SkillMgrError::StageDigestMismatch { stage_id }) if stage_id == preview.stage_id)
+    );
+    assert!(matches!(
+        store.peek(&preview.stage_id),
+        Err(SkillMgrError::UnknownStageId(_))
+    ));
+    assert!(!root_path.exists());
+    assert!(!target_parent.join("archive-skill").exists());
+}
+
+#[test]
+fn https_stage_rejects_missing_skill_md_and_unsupported_archive_and_trims_source() {
+    let missing_skill_tar = tar_bytes(&[("README.md", FixtureEntry::File(b"hello"))]);
+    assert!(matches!(
+        StageStore::new().stage(&https_options("tar", missing_skill_tar)),
+        Err(SkillMgrError::InvalidSkill(_))
+    ));
+
+    let missing_skill_zip = zip_bytes(&[("README.md", FixtureEntry::File(b"hello"))]);
+    assert!(matches!(
+        StageStore::new().stage(&https_options("zip", missing_skill_zip)),
+        Err(SkillMgrError::InvalidSkill(_))
+    ));
+
+    let mut unsupported = options("https://example.invalid/pkg.rar".into(), SourceType::Https);
+    unsupported.tarball_fetcher = Some(Arc::new(FixedDownload(b"data".to_vec())));
+    assert!(matches!(
+        StageStore::new().stage(&unsupported),
+        Err(SkillMgrError::UnsupportedArchive(_))
+    ));
+
+    let valid_tgz = gzip(&tar_bytes(&[("SKILL.md", FixtureEntry::File(SKILL))]));
+    let mut trimmed = options(
+        "  https://example.invalid/package.tgz  ".into(),
+        SourceType::Auto,
+    );
+    trimmed.tarball_fetcher = Some(Arc::new(FixedDownload(valid_tgz)));
+    let preview = StageStore::new().stage(&trimmed).unwrap();
+    assert_eq!(preview.source_type, SourceType::Https);
+    assert_eq!(preview.files, ["SKILL.md"]);
 }

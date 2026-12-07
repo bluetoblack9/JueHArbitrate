@@ -9,7 +9,7 @@ use super::{
     MAX_ARCHIVE_ENTRIES, MAX_ARCHIVE_EXTRACTED_BYTES, MAX_PACKAGE_FILES, SkillMgrError, io_at,
     is_link,
 };
-use crate::fs_atomic::{ensure_private_dir, set_private_file_mode};
+use crate::fs_atomic::{ensure_private_dir, rename_with_retry, set_private_file_mode};
 use crate::skill::INSTALL_SIDECAR_NAME;
 
 const TAR_BLOCK_BYTES: u64 = 512;
@@ -135,8 +135,7 @@ fn open_regular_file(path: &Path) -> Result<File, SkillMgrError> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        options.custom_flags(crate::assets::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path).map_err(|err| io_at(path, err))?;
     let meta = file.metadata().map_err(|err| io_at(path, err))?;
@@ -438,9 +437,10 @@ impl ArchiveExtractor<'_> {
         }
         if let Some(wrapper) = wrapper {
             let parked = parent.join("unwrap");
-            fs::rename(&wrapper, &parked).map_err(|err| io_at(&wrapper, err))?;
+            rename_with_retry(&wrapper, &parked).map_err(|err| io_at(&wrapper, err))?;
             fs::remove_dir(self.destination).map_err(|err| io_at(self.destination, err))?;
-            fs::rename(&parked, self.destination).map_err(|err| io_at(self.destination, err))?;
+            rename_with_retry(&parked, self.destination)
+                .map_err(|err| io_at(self.destination, err))?;
         }
         Ok(())
     }
@@ -464,16 +464,7 @@ fn validate_tar_payload(raw: &[u8], destination: &Path) -> Result<(), SkillMgrEr
                 .checked_add(TAR_BLOCK_BYTES as usize)
                 .ok_or_else(extracted_bytes_limit)?;
             let block = raw.get(offset..end).ok_or_else(extracted_bytes_limit)?;
-            count += 1;
-            if count > MAX_ARCHIVE_ENTRIES {
-                return Err(too_many_entries());
-            }
-            let header = tar::Header::from_byte_slice(block);
-            let size = header.entry_size().map_err(|err| io_at(destination, err))?;
-            count_tar_payload(&mut remaining, size)?;
-            offset = end
-                .checked_add(padded_tar_size(size)?)
-                .ok_or_else(extracted_bytes_limit)?;
+            offset = consume_tar_header_block(block, end, destination, &mut count, &mut remaining)?;
         }
 
         if offset != header_offset {
@@ -516,7 +507,42 @@ fn validate_tar_payload(raw: &[u8], destination: &Path) -> Result<(), SkillMgrEr
             .checked_add(padded_tar_size(stored_size)?)
             .ok_or_else(extracted_bytes_limit)?;
     }
+    while offset < raw.len() {
+        let end = offset
+            .checked_add(TAR_BLOCK_BYTES as usize)
+            .ok_or_else(extracted_bytes_limit)?;
+        let Some(block) = raw.get(offset..end) else {
+            if raw[offset..].iter().all(|&byte| byte == 0) {
+                break;
+            }
+            return Err(SkillMgrError::InvalidInput(
+                "invalid tar entry framing".into(),
+            ));
+        };
+        if block.iter().all(|&byte| byte == 0) {
+            break;
+        }
+        offset = consume_tar_header_block(block, end, destination, &mut count, &mut remaining)?;
+    }
     Ok(())
+}
+
+fn consume_tar_header_block(
+    block: &[u8],
+    end: usize,
+    destination: &Path,
+    count: &mut usize,
+    remaining: &mut u64,
+) -> Result<usize, SkillMgrError> {
+    *count += 1;
+    if *count > MAX_ARCHIVE_ENTRIES {
+        return Err(too_many_entries());
+    }
+    let header = tar::Header::from_byte_slice(block);
+    let size = header.entry_size().map_err(|err| io_at(destination, err))?;
+    count_tar_payload(remaining, size)?;
+    end.checked_add(padded_tar_size(size)?)
+        .ok_or_else(extracted_bytes_limit)
 }
 
 fn count_tar_payload(remaining: &mut u64, size: u64) -> Result<(), SkillMgrError> {

@@ -867,3 +867,26 @@ fn same_target_install_update_and_uninstall_serialize_across_processes() {
         assert!(users.join(".alpha.install.lock").is_file());
     }
 }
+
+#[test]
+fn fresh_https_install_with_sha256_mismatch_leaves_target_parent_untouched() {
+    let dir = TestDir::new();
+    let users = dir.0.join("fresh-users");
+    let mut options = local_install(&users, &dir.0);
+    options.stage = mgr::StageOptions {
+        source: ARCHIVE_URL.to_owned(),
+        source_type: mgr::SourceType::Https,
+        name: None,
+        subpath: None,
+        sha256: Some("0".repeat(64)),
+        tarball_fetcher: Some(Arc::new(ArchiveRelease("first"))),
+        git_fetcher: None,
+    };
+
+    let result = mgr::install(&options);
+    assert!(matches!(
+        result,
+        Err(SkillMgrError::ChecksumMismatch { .. })
+    ));
+    assert!(!users.exists());
+}
