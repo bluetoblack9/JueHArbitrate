@@ -1,12 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arbitrate_core::paths::normalize_canonical_path;
 use arbitrate_state::checkpoint::{
-    CheckpointConfig, CheckpointError, CheckpointManager, FileEvent, FileEventKind, RedoOptions,
-    SCHEMA_VERSION, UndoOptions, ZERO_SHA,
+    CheckpointConfig, CheckpointError, CheckpointManager, CheckpointSink, FileEvent, FileEventKind,
+    RedoOptions, SCHEMA_VERSION, UndoOptions, ZERO_SHA,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -909,4 +909,291 @@ fn file_cas_audit_rejects_an_out_of_order_transition_on_the_same_path() {
     wrong_redo["after_state"]["sha256"] = json!(bc.after_sha);
     fs::write(&path, b"C").unwrap();
     assert_recovery_refused(&fx, &path, &wrong_redo.to_string());
+}
+
+#[derive(Default)]
+struct RecordingWarnSink {
+    warnings: Mutex<Vec<String>>,
+}
+
+impl CheckpointSink for RecordingWarnSink {
+    fn warn(&self, msg: &str) {
+        self.warnings.lock().unwrap().push(msg.to_owned());
+    }
+}
+
+fn count_files(dir: &Path) -> usize {
+    let mut total = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let meta = entry.metadata().unwrap();
+        if meta.is_dir() {
+            total += count_files(&entry.path());
+        } else if meta.is_file() {
+            total += 1;
+        }
+    }
+    total
+}
+
+#[test]
+fn file_cas_live_create_undo_deletes_and_redo_recreates() {
+    let fx = FileFixture::new();
+    let path = fx.project.join("created.txt");
+    let m = fx.manager();
+
+    let mut create = m
+        .snapshot_file(&path, "write", "create-1")
+        .unwrap()
+        .unwrap();
+    m.write_snapshot_atomic(&mut create, b"created payload")
+        .unwrap();
+    m.finalise_snapshot(create, b"created payload").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"created payload");
+
+    let undone = m.undo(undo_opts(&path));
+    assert!(undone.error.is_none(), "{:?}", undone.error);
+    assert_eq!(undone.completed.len(), 1);
+    assert!(!path.exists());
+
+    let redone = m.redo(redo_opts(&path));
+    assert!(redone.error.is_none(), "{:?}", redone.error);
+    assert_eq!(redone.completed.len(), 1);
+    assert_eq!(fs::read(&path).unwrap(), b"created payload");
+
+    let undone_again = m.undo(undo_opts(&path));
+    assert!(undone_again.error.is_none(), "{:?}", undone_again.error);
+    assert!(!path.exists());
+
+    let kinds = m
+        .file_events()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.kind)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        [
+            FileEventKind::Create,
+            FileEventKind::Undo,
+            FileEventKind::Redo,
+            FileEventKind::Undo,
+        ]
+    );
+}
+
+#[test]
+fn file_cas_on_session_end_conflict_warns_and_preserves_state() {
+    let fx = FileFixture::new();
+    let path = fx.project.join("note");
+    let original = fx.seed(&path, 1, Some(b"A"), b"B");
+    fx.write_rows(std::slice::from_ref(&original));
+    fs::write(&path, b"outside").unwrap();
+    let intent = undo_intent(&original, b"B", mode(&path)).to_string();
+    fs::write(fx.pending(), &intent).unwrap();
+
+    let index_before = fs::read(fx.index()).unwrap();
+    let blob_a = fx.blob(b"A");
+    let blob_b = fx.blob(b"B");
+    let blob_a_before = fs::read(&blob_a).unwrap();
+    let blob_b_before = fs::read(&blob_b).unwrap();
+
+    let sink = Arc::new(RecordingWarnSink::default());
+    let mut cfg = fx.config();
+    cfg.keep_on_exit = false;
+    cfg.sink = Some(sink.clone());
+    CheckpointManager::new(cfg).on_session_end();
+
+    let warnings = sink.warnings.lock().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].contains("checkpoint session cleanup:"),
+        "unexpected warning: {}",
+        warnings[0]
+    );
+    assert_eq!(fs::read_to_string(fx.pending()).unwrap(), intent);
+    assert_eq!(fs::read(fx.index()).unwrap(), index_before);
+    assert_eq!(fs::read(blob_a).unwrap(), blob_a_before);
+    assert_eq!(fs::read(blob_b).unwrap(), blob_b_before);
+}
+
+#[test]
+fn file_cas_blob_dedup_stores_single_blob() {
+    let fx = FileFixture::new();
+    let m = fx.manager();
+    let content = b"shared-dedup-content";
+    let first = fx.project.join("first.txt");
+    let second = fx.project.join("second.txt");
+
+    let mut snap1 = m.snapshot_file(&first, "write", "c1").unwrap().unwrap();
+    m.write_snapshot_atomic(&mut snap1, content).unwrap();
+    m.finalise_snapshot(snap1, content).unwrap();
+
+    let mut snap2 = m.snapshot_file(&second, "write", "c2").unwrap().unwrap();
+    m.write_snapshot_atomic(&mut snap2, content).unwrap();
+    m.finalise_snapshot(snap2, content).unwrap();
+
+    let mut snap3 = m.snapshot_file(&first, "edit", "c3").unwrap().unwrap();
+    m.write_snapshot_atomic(&mut snap3, content).unwrap();
+    m.finalise_snapshot(snap3, content).unwrap();
+
+    let blobs_root = fx.dir().join("blobs/sha256");
+    let sha = digest(content);
+    let expected = blobs_root.join(&sha[..2]).join(&sha[2..4]).join(&sha[4..]);
+    assert_eq!(fs::read(&expected).unwrap(), content);
+    assert_eq!(count_files(&blobs_root), 1);
+}
+
+#[test]
+fn file_cas_illegal_indexed_target_rejects_undo_redo_and_file_events() {
+    let fx = FileFixture::new();
+    let valid = fx.project.join("valid.txt");
+    fs::write(&valid, b"B").unwrap();
+    let illegal_targets = [
+        fx.base.join("outside"),
+        fx.project.join(".arbitrate/secret"),
+        fx.project.join("nested/.arbitrate/secret"),
+    ];
+    let m = fx.manager();
+
+    for illegal in illegal_targets {
+        let row = fx.seed(&illegal, 1, Some(b"A"), b"B");
+        fx.write_rows(&[row]);
+
+        assert!(
+            matches!(m.file_events(), Err(CheckpointError::InvalidTarget(_))),
+            "file_events should reject {}",
+            illegal.display()
+        );
+        for force in [false, true] {
+            assert!(matches!(
+                m.undo(UndoOptions {
+                    force,
+                    ..UndoOptions::default()
+                })
+                .error,
+                Some(CheckpointError::InvalidTarget(_))
+            ));
+            assert!(matches!(
+                m.undo(UndoOptions {
+                    force,
+                    ..undo_opts(&valid)
+                })
+                .error,
+                Some(CheckpointError::InvalidTarget(_))
+            ));
+            assert!(matches!(
+                m.redo(RedoOptions {
+                    force,
+                    ..RedoOptions::default()
+                })
+                .error,
+                Some(CheckpointError::InvalidTarget(_))
+            ));
+            assert!(matches!(
+                m.redo(RedoOptions {
+                    force,
+                    ..redo_opts(&valid)
+                })
+                .error,
+                Some(CheckpointError::InvalidTarget(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn file_cas_restore_pending_serializes_explicit_nulls_for_absent_side() {
+    let fx = FileFixture::new();
+    let path = fx.project.join("created.txt");
+    let m = fx.manager();
+    let mut create = m
+        .snapshot_file(&path, "write", "create-1")
+        .unwrap()
+        .unwrap();
+    m.write_snapshot_atomic(&mut create, b"hello").unwrap();
+    m.finalise_snapshot(create, b"hello").unwrap();
+
+    let index = fx.index();
+    let backup = index.with_extension("backup");
+    let obstruct_on_clock = || {
+        let (index, backup) = (index.clone(), backup.clone());
+        let armed = AtomicBool::new(false);
+        Arc::new(move || {
+            if !armed.swap(true, Ordering::SeqCst) {
+                fs::rename(&index, &backup).unwrap();
+                fs::create_dir(&index).unwrap();
+            }
+            11
+        })
+    };
+
+    let mut cfg = fx.config();
+    cfg.clock = Some(obstruct_on_clock());
+    let undo_fail = CheckpointManager::new(cfg).undo(undo_opts(&path));
+    assert!(matches!(undo_fail.error, Some(CheckpointError::Io(_))));
+    let undo_pending: Value = serde_json::from_slice(&fs::read(fx.pending()).unwrap()).unwrap();
+    let after_obj = undo_pending["after_state"].as_object().unwrap();
+    assert_eq!(after_obj.get("exists"), Some(&json!(false)));
+    assert_eq!(after_obj.get("sha256"), Some(&Value::Null));
+    assert_eq!(after_obj.get("mode"), Some(&Value::Null));
+
+    fs::remove_dir(&index).unwrap();
+    fs::rename(&backup, &index).unwrap();
+    // Recover the interrupted undo by running a no-op undo (returns NoUndoable after recovery).
+    assert!(matches!(
+        fx.manager().undo(undo_opts(&path)).error,
+        Some(CheckpointError::NoUndoable(_))
+    ));
+    assert!(!path.exists());
+
+    let mut cfg = fx.config();
+    cfg.clock = Some(obstruct_on_clock());
+    let redo_fail = CheckpointManager::new(cfg).redo(redo_opts(&path));
+    assert!(matches!(redo_fail.error, Some(CheckpointError::Io(_))));
+    let redo_pending: Value = serde_json::from_slice(&fs::read(fx.pending()).unwrap()).unwrap();
+    let before_obj = redo_pending["before_state"].as_object().unwrap();
+    assert_eq!(before_obj.get("exists"), Some(&json!(false)));
+    assert_eq!(before_obj.get("sha256"), Some(&Value::Null));
+    assert_eq!(before_obj.get("mode"), Some(&Value::Null));
+}
+
+#[test]
+fn file_cas_multistep_undo_preserves_completed_before_external_modification_and_redo_rejects() {
+    let fx = FileFixture::new();
+    let file1 = fx.project.join("one.txt");
+    let file2 = fx.project.join("two.txt");
+    let m = fx.manager();
+    fx.write_rows(&[
+        fx.seed(&file1, 1, Some(b"A"), b"B"),
+        fx.seed(&file2, 2, Some(b"X"), b"Y"),
+    ]);
+    fs::write(&file1, b"outside").unwrap();
+    fs::write(&file2, b"Y").unwrap();
+
+    let outcome = m.undo(UndoOptions {
+        path: None,
+        count: 2,
+        force: false,
+    });
+    assert_eq!(outcome.completed.len(), 1);
+    assert_eq!(outcome.completed[0].event.seq, 2);
+    assert_eq!(outcome.completed[0].path, file2);
+    assert!(matches!(
+        outcome.error,
+        Some(CheckpointError::ExternalModification { ref path, op: "undo" }) if path == &file1
+    ));
+    assert_eq!(fs::read(&file2).unwrap(), b"X");
+    assert_eq!(fs::read(&file1).unwrap(), b"outside");
+
+    let redo_err = m.redo(redo_opts(&file2));
+    assert!(redo_err.error.is_none(), "{:?}", redo_err.error);
+    assert!(m.undo(undo_opts(&file2)).error.is_none());
+    fs::write(&file2, b"tampered-before-redo").unwrap();
+    let redo_outcome = m.redo(redo_opts(&file2));
+    assert!(redo_outcome.completed.is_empty());
+    assert!(matches!(
+        redo_outcome.error,
+        Some(CheckpointError::ExternalModification { ref path, op: "redo" }) if path == &file2
+    ));
 }

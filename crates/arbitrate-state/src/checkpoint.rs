@@ -369,9 +369,7 @@ fn open_read_lock(path: &Path) -> Result<Option<File>, CheckpointError> {
     {
         use std::os::windows::fs::OpenOptionsExt;
 
-        options
-            .write(true)
-            .custom_flags(crate::assets::FILE_FLAG_OPEN_REPARSE_POINT);
+        options.custom_flags(crate::assets::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     match options.open(path) {
         Ok(file) => {

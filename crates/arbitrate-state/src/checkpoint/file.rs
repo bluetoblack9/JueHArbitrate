@@ -310,13 +310,17 @@ impl CheckpointManager {
         rows: &[FileEvent],
         target: &VerifiedTarget,
     ) -> Result<(), CheckpointError> {
+        self.ensure_no_pending_key(rows, &target.key)
+    }
+
+    fn ensure_no_pending_key(&self, rows: &[FileEvent], key: &str) -> Result<(), CheckpointError> {
         for event in rows.iter().filter(|event| pending_capture(event)) {
-            if event.path == target.key
+            if event.path == key
                 || self
                     .verify_target(Path::new(&event.path))
-                    .is_ok_and(|legacy| legacy.key == target.key)
+                    .is_ok_and(|legacy| legacy.key == key)
             {
-                return Err(CheckpointError::MissingAfterSha(PathBuf::from(&target.key)));
+                return Err(CheckpointError::MissingAfterSha(PathBuf::from(key)));
             }
         }
         Ok(())
@@ -516,19 +520,24 @@ impl CheckpointManager {
         mut complete: impl FnMut(FileEvent, PathBuf),
     ) -> Result<(), CheckpointError> {
         let _lock = self.project_lock()?;
-        let requested = requested.map(|path| self.verify_target(path)).transpose()?;
+        let requested = requested
+            .map(|path| {
+                let target = self.verify_target(path)?;
+                Ok::<_, CheckpointError>((target.path, target.key))
+            })
+            .transpose()?;
         self.recover_file()?;
         let index = self.file_index_path()?;
         let pending = self.file_intent_path()?;
         let mut rows = self.load_file_events()?;
         for _ in 0..count.max(1) {
-            if let Some(target) = requested.as_ref() {
-                self.ensure_no_pending_target(&rows, target)?;
+            if let Some((_, key)) = requested.as_ref() {
+                self.ensure_no_pending_key(&rows, key)?;
             }
-            let key = requested.as_ref().map(|target| target.key.as_str());
+            let key = requested.as_ref().map(|(_, key)| key.as_str());
             let replay = Replay::read(&index, &rows)?;
             let origin = replay.candidate(key, direction).cloned().ok_or_else(|| {
-                direction.no_candidate(requested.as_ref().map(|target| target.path.clone()))
+                direction.no_candidate(requested.as_ref().map(|(path, _)| path.clone()))
             })?;
             let mut target = self.verify_target(Path::new(&origin.path))?;
             if target.key != origin.path {
@@ -645,6 +654,7 @@ impl CheckpointManager {
                     fs::remove_file(&pending)?;
                     return Err(error);
                 }
+                target.release_file();
                 fs::remove_file(&target.path)?;
                 if self.verify_target(&target.path)?.read()?.bytes.is_some() {
                     return Err(external_change());

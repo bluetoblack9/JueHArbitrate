@@ -160,6 +160,10 @@ impl VerifiedTarget {
         self.require_file(open_file(&self.path)?.as_ref())
     }
 
+    pub(super) fn release_file(&mut self) {
+        self.file = None;
+    }
+
     fn revalidate_parents(&self) -> Result<(), CheckpointError> {
         for (path, id) in &self.parents {
             if identify_directory(path, &self.path)? != *id {

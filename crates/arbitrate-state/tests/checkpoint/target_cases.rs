@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use arbitrate_core::paths::canonical_project_root;
 use arbitrate_state::checkpoint::{
     CheckpointConfig, CheckpointError, CheckpointEvent, CheckpointManager, CheckpointSink,
-    FileEventKind, UndoOptions,
+    FileEventKind, RedoOptions, UndoOptions,
 };
 
 struct Area {
@@ -414,4 +414,76 @@ fn windows_snapshot_refuses_directory_and_file_reparse_points() {
         ));
     }
     assert_eq!(fs::read(outside).unwrap(), b"outside");
+}
+
+#[test]
+fn snapshot_cancel_preserves_redoability_and_rejects_external_modification() {
+    let area = Area::new();
+    let manager = area.manager(None);
+    let path = area.project.join("file.txt");
+
+    let mut create = manager
+        .snapshot_file(&path, "write", "create")
+        .unwrap()
+        .unwrap();
+    manager.write_snapshot_atomic(&mut create, b"v1").unwrap();
+    manager.finalise_snapshot(create, b"v1").unwrap();
+
+    let mut edit = manager
+        .snapshot_file(&path, "edit", "edit")
+        .unwrap()
+        .unwrap();
+    manager.write_snapshot_atomic(&mut edit, b"v2").unwrap();
+    manager.finalise_snapshot(edit, b"v2").unwrap();
+
+    let undone = manager.undo(UndoOptions {
+        path: Some(path.clone()),
+        ..UndoOptions::default()
+    });
+    assert!(undone.error.is_none(), "{:?}", undone.error);
+    assert_eq!(fs::read(&path).unwrap(), b"v1");
+
+    let cancelled = manager
+        .snapshot_file(&path, "edit", "cancel-keep-redo")
+        .unwrap()
+        .unwrap();
+    manager.cancel_snapshot(cancelled).unwrap();
+
+    let redone = manager.redo(RedoOptions {
+        path: Some(path.clone()),
+        ..RedoOptions::default()
+    });
+    assert!(redone.error.is_none(), "{:?}", redone.error);
+    assert_eq!(redone.completed.len(), 1);
+    assert_eq!(fs::read(&path).unwrap(), b"v2");
+
+    let pending = manager
+        .snapshot_file(&path, "edit", "external-before-cancel")
+        .unwrap()
+        .unwrap();
+    fs::write(&path, b"external").unwrap();
+    assert!(matches!(
+        manager.cancel_snapshot(pending),
+        Err(CheckpointError::ExternalModification {
+            path: ref modified,
+            op: "snapshot cancellation",
+        }) if modified == &path
+    ));
+
+    let second = area.project.join("written.txt");
+    fs::write(&second, b"before").unwrap();
+    let mut started = manager
+        .snapshot_file(&second, "edit", "write-started")
+        .unwrap()
+        .unwrap();
+    manager
+        .write_snapshot_atomic(&mut started, b"written")
+        .unwrap();
+    assert!(matches!(
+        manager.cancel_snapshot(started),
+        Err(CheckpointError::ExternalModification {
+            path: ref modified,
+            op: "snapshot cancellation",
+        }) if modified == &second
+    ));
 }

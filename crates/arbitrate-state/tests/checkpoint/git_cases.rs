@@ -42,6 +42,7 @@ struct FakeState {
     stash: Option<String>,
     not_repo: bool,
     fail_delete: bool,
+    mutate_ref_on_failed_delete: Option<String>,
     fail_ref: bool,
     fail_diff: bool,
     status: Option<io::Result<GitOutput>>,
@@ -80,6 +81,9 @@ impl GitRunner for FakeGit {
             ["update-ref", "--no-deref", "-d", name, previous] => {
                 if state.fail_delete || state.refs.get(*name).map(String::as_str) != Some(previous)
                 {
+                    if let Some(new_oid) = state.mutate_ref_on_failed_delete.take() {
+                        state.refs.insert((*name).into(), new_oid);
+                    }
                     out.status = 1;
                     out.stderr = "conditional ref deletion failed".into();
                 } else {
@@ -895,4 +899,99 @@ fn git_real_dry_run_preserves_the_index_and_verifies_the_exact_ref() {
         Err(CheckpointError::GitCommand(_))
     ));
     assert!(fs::read(&index_path).unwrap() == index);
+}
+
+#[test]
+fn on_session_end_without_keep_removes_file_checkpoints_but_preserves_git_and_lock() {
+    let fixture = GitFixture::new();
+    let manager = fixture.manager();
+    assert!(!fixture.config().keep_on_exit);
+
+    manager.maybe_create_git(&action("git checkpoint"));
+    let note = fixture.project.join("note.txt");
+    let mut snap = manager
+        .snapshot_file(&note, "write", "c1")
+        .unwrap()
+        .unwrap();
+    manager.write_snapshot_atomic(&mut snap, b"hello").unwrap();
+    manager.finalise_snapshot(snap, b"hello").unwrap();
+
+    let session_dir = manager.checkpoint_dir().unwrap();
+    let file_dir = manager.file_checkpoint_dir().unwrap();
+    let git_index = session_dir.join("checkpoints.jsonl");
+    let lock_path = session_dir
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .join(".checkpoint.lock");
+
+    assert!(file_dir.is_dir());
+    assert!(git_index.is_file());
+    assert!(lock_path.is_file());
+    assert_eq!(
+        fixture
+            .git
+            .0
+            .lock()
+            .unwrap()
+            .refs
+            .get(REF1)
+            .map(String::as_str),
+        Some(SHA1)
+    );
+
+    manager.on_session_end();
+
+    assert!(!file_dir.exists());
+    assert!(git_index.is_file());
+    assert!(lock_path.is_file());
+    assert_eq!(manager.list_git_checkpoints().unwrap().len(), 1);
+    assert_eq!(
+        fixture
+            .git
+            .0
+            .lock()
+            .unwrap()
+            .refs
+            .get(REF1)
+            .map(String::as_str),
+        Some(SHA1)
+    );
+}
+
+#[test]
+fn git_pending_intents_serialize_explicit_null_oids() {
+    let fixture = GitFixture::new();
+    let manager = fixture.manager();
+    let session_dir = manager.checkpoint_dir().unwrap();
+    let index = session_dir.join("checkpoints.jsonl");
+    let pending = session_dir.join("git-checkpoint-pending.json");
+
+    fixture.git.0.lock().unwrap().index_obstruction = Some(index.clone());
+    manager.maybe_create_git(&action("create intent"));
+    let create_raw: Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+    let create_obj = create_raw.as_object().unwrap();
+    assert_eq!(create_obj.get("op"), Some(&json!("create")));
+    assert_eq!(create_obj.get("old_oid"), Some(&Value::Null));
+    assert_eq!(create_obj.get("new_oid"), Some(&json!(SHA1)));
+
+    fs::remove_dir(&index).unwrap();
+    manager.maybe_create_git(&action("recover create"));
+    assert_eq!(manager.list_git_checkpoints().unwrap().len(), 1);
+    assert!(!pending.exists());
+
+    {
+        let mut state = fixture.git.0.lock().unwrap();
+        state.fail_delete = true;
+        state.mutate_ref_on_failed_delete = Some(OTHER_OID.into());
+    }
+    assert!(matches!(
+        manager.prune_git(43),
+        Err(CheckpointError::RecoveryRequired(ref path)) if path == &pending
+    ));
+    let prune_raw: Value = serde_json::from_slice(&fs::read(&pending).unwrap()).unwrap();
+    let prune_obj = prune_raw.as_object().unwrap();
+    assert_eq!(prune_obj.get("op"), Some(&json!("prune")));
+    assert_eq!(prune_obj.get("old_oid"), Some(&json!(SHA1)));
+    assert_eq!(prune_obj.get("new_oid"), Some(&Value::Null));
 }
