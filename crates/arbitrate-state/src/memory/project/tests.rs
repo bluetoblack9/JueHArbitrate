@@ -945,3 +945,159 @@ fn archive_preflight_does_not_publish_if_active_target_is_a_directory() {
     assert_eq!(file_bytes(&fixture.dir, ACTIVE_NEXT), active_next);
     assert_eq!(file_bytes(&fixture.dir, INTENT), intent);
 }
+
+#[test]
+fn is_valid_project_id_checks_length_case_and_hex_digits() {
+    assert!(is_valid_project_id("0123456789abcdef"));
+    assert!(is_valid_project_id("aaaaaaaaaaaaaaaa"));
+    for invalid in [
+        "",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789ABCDEF",
+        "0123456789abcdeg",
+        " 123456789abcdef",
+        "0123456789abcde ",
+        "0123456 89abcdef",
+    ] {
+        assert!(
+            !is_valid_project_id(invalid),
+            "expected invalid: {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn gc_does_not_archive_stale_but_shallow() {
+    const DAY: i64 = 86_400;
+    let fixture = Fixture::new();
+    let project = fixture.open(0).unwrap();
+    let entry = Entry {
+        created_at: 0,
+        ..Entry::new("shallow", "", "stays above archive threshold")
+    };
+    project.add(entry, 0).unwrap();
+
+    let half_life = 120 * DAY;
+    let first_gc = 90 * DAY;
+    let marked = project.run_gc_with_half_life(first_gc, half_life).unwrap();
+    assert_eq!((marked.marked_stale, marked.archived), (1, 0));
+
+    let still_shallow = project
+        .run_gc_with_half_life(first_gc + 60 * DAY, half_life)
+        .unwrap();
+    assert_eq!(
+        (
+            still_shallow.marked_stale,
+            still_shallow.unmarked_stale,
+            still_shallow.archived
+        ),
+        (0, 0, 0)
+    );
+    let current = project.get("shallow").unwrap();
+    assert_eq!(current.stale_since, Some(first_gc));
+    let s = score(&current, first_gc + 60 * DAY, half_life);
+    assert!((ARCHIVE_THRESHOLD..STALENESS_THRESHOLD).contains(&s));
+}
+
+#[test]
+fn gc_recovery_resets_archive_clock() {
+    const DAY: i64 = 86_400;
+    let fixture = Fixture::new();
+    let project = fixture.open(0).unwrap();
+    let half_life = 30 * DAY;
+    project
+        .add(
+            Entry {
+                created_at: 0,
+                ..Entry::new("recovered", "", "recovers on recall")
+            },
+            0,
+        )
+        .unwrap();
+
+    let t1 = 30 * DAY;
+    assert_eq!(
+        project
+            .run_gc_with_half_life(t1, half_life)
+            .unwrap()
+            .marked_stale,
+        1
+    );
+    assert_eq!(project.get("recovered").unwrap().stale_since, Some(t1));
+
+    let t2 = 40 * DAY;
+    project.touch_recall("recovered", t2).unwrap();
+    let unmarked = project.run_gc_with_half_life(t2, half_life).unwrap();
+    assert_eq!((unmarked.unmarked_stale, unmarked.archived), (1, 0));
+    assert_eq!(project.get("recovered").unwrap().stale_since, None);
+
+    let t3 = 90 * DAY;
+    let re_marked = project.run_gc_with_half_life(t3, half_life).unwrap();
+    assert_eq!((re_marked.marked_stale, re_marked.archived), (1, 0));
+    assert_eq!(project.get("recovered").unwrap().stale_since, Some(t3));
+
+    assert_eq!(
+        project
+            .run_gc_with_half_life(t3 + 60 * DAY - 1, half_life)
+            .unwrap()
+            .archived,
+        0
+    );
+    assert_eq!(
+        project
+            .run_gc_with_half_life(t3 + 60 * DAY, half_life)
+            .unwrap()
+            .archived,
+        1
+    );
+    assert!(project.get("recovered").is_none());
+}
+
+#[test]
+fn gc_marks_auto_sourced_stale_after_30_day_grace() {
+    const DAY: i64 = 86_400;
+    let fixture = Fixture::new();
+    let project = fixture.open(0).unwrap();
+    project
+        .add(
+            Entry {
+                created_at: 0,
+                auto_sourced: true,
+                ..Entry::new("auto-entry", "", "observed")
+            },
+            0,
+        )
+        .unwrap();
+
+    let half_life = 10 * DAY;
+    let before_grace = project
+        .run_gc_with_half_life(30 * DAY - 1, half_life)
+        .unwrap();
+    assert_eq!((before_grace.skipped, before_grace.marked_stale), (1, 0));
+    assert_eq!(project.get("auto-entry").unwrap().stale_since, None);
+
+    let at_grace = project.run_gc_with_half_life(30 * DAY, half_life).unwrap();
+    assert_eq!((at_grace.skipped, at_grace.marked_stale), (0, 1));
+    assert_eq!(
+        project.get("auto-entry").unwrap().stale_since,
+        Some(30 * DAY)
+    );
+}
+
+#[test]
+fn fresh_entry_omits_optional_empty_fields_in_jsonl() {
+    let fixture = Fixture::new();
+    let project = fixture.open(10).unwrap();
+    project
+        .add(Entry::new("fresh", "tag", "content"), 10)
+        .unwrap();
+    let raw = fs::read_to_string(fixture.dir.join(ACTIVE)).unwrap();
+    let obj: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw.trim()).unwrap();
+    for omitted in ["stale_since", "archived_at", "archive_reason", "tags"] {
+        assert!(
+            !obj.contains_key(omitted),
+            "unexpected key {omitted} in {raw}"
+        );
+    }
+}

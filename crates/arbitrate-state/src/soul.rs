@@ -184,14 +184,20 @@ impl Soul {
             raw_body(&self.raw).unwrap_or_default()
         };
         let sections = split_markdown_sections(&body);
-        body = replace_section(&body, &sections, Section::Stable, stable);
-        let sections = split_markdown_sections(&body);
-        body = replace_section(&body, &sections, Section::Pending, pending);
-        let sections = split_markdown_sections(&body);
+        let mut targets = Vec::new();
+        if let Some((start, _, _)) = sections.stable {
+            targets.push((start, Section::Stable, stable));
+        }
+        if let Some((start, _, _)) = sections.pending {
+            targets.push((start, Section::Pending, pending));
+        }
+        targets.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, section, value) in targets {
+            body = replace_section(&body, &sections, section, value);
+        }
         if sections.stable.is_none() {
             body = append_section(&body, "Stable", stable);
         }
-        let sections = split_markdown_sections(&body);
         if sections.pending.is_none() {
             body = append_section(&body, "Pending", pending);
         }
@@ -329,7 +335,10 @@ fn fence_open(line: &str) -> Option<(char, usize)> {
         return None;
     }
     let len = line.chars().take_while(|c| *c == ch).count();
-    (len >= 3).then_some((ch, len))
+    if len < 3 || (ch == '`' && line[len..].contains('`')) {
+        return None;
+    }
+    Some((ch, len))
 }
 
 fn is_fence_close(line: &str, ch: char, min_len: usize) -> bool {
@@ -404,7 +413,7 @@ fn raw_body(raw: &str) -> Option<String> {
                 offset += line.len();
                 continue;
             }
-            if !normalized.starts_with("---") {
+            if !normalized.trim_start_matches(' ').starts_with("---") {
                 return None;
             }
             opener = true;
@@ -481,5 +490,325 @@ mod tests {
                 < f64::EPSILON
         );
         assert!((trait_similarity("中文偏好", "中文习惯") - 0.5).abs() < f64::EPSILON);
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "arbitrate-soul-unit-{label}-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn inline_backtick_span_before_headings_does_not_hide_or_duplicate_sections() {
+        let dir = TempDir::new("inline-fence");
+        let path = dir.0.join("soul.md");
+        fs::write(
+            &path,
+            "---\nschema_version: 1\nupdated_at: 10\n---\n\n```cargo test```\n\n## Stable\n\n- old stable\n\n## Pending\n\n- old pending\n",
+        )
+        .unwrap();
+
+        let mut soul = Soul::load(&path).unwrap();
+        assert_eq!(soul.stable, "- old stable");
+        assert_eq!(soul.pending, "- old pending");
+
+        soul.set_sections("- new stable", "- new pending", 20);
+        assert_eq!(soul.raw.matches("## Stable").count(), 1);
+        assert_eq!(soul.raw.matches("## Pending").count(), 1);
+        assert!(soul.raw.contains("```cargo test```"));
+        soul.save().unwrap();
+
+        let reloaded = Soul::load(&path).unwrap();
+        assert_eq!(reloaded.stable, "- new stable");
+        assert_eq!(reloaded.pending, "- new pending");
+    }
+
+    #[test]
+    fn leading_spaces_before_frontmatter_opener_round_trip() {
+        let dir = TempDir::new("leading-spaces");
+        let path = dir.0.join("soul.md");
+        fs::write(
+            &path,
+            "  ---\nschema_version: 1\nupdated_at: 10\n---\n\n# Intro\n\n## Stable\n\n- trait\n\n## Pending\n\n- cand\n",
+        )
+        .unwrap();
+
+        let mut soul = Soul::load(&path).unwrap();
+        assert_eq!(soul.schema_version, SCHEMA_VERSION);
+        assert_eq!(soul.updated_at, 10);
+        assert_eq!(soul.stable, "- trait");
+        assert_eq!(soul.pending, "- cand");
+
+        soul.set_sections("- updated", "- kept", 20);
+        assert!(soul.raw.contains("# Intro"));
+        soul.save().unwrap();
+
+        let reloaded = Soul::load(&path).unwrap();
+        assert_eq!(reloaded.updated_at, 20);
+        assert_eq!(reloaded.stable, "- updated");
+        assert_eq!(reloaded.pending, "- kept");
+    }
+
+    #[test]
+    fn incoming_stable_with_unclosed_fence_does_not_duplicate_pending() {
+        let dir = TempDir::new("unclosed-fence");
+        let path = dir.0.join("soul.md");
+        fs::write(
+            &path,
+            "---\nschema_version: 1\nupdated_at: 10\n---\n\n# User profile\n\n## Stable\n\n- old\n\n## Pending\n\n- old pending\n",
+        )
+        .unwrap();
+
+        let mut soul = Soul::load(&path).unwrap();
+        soul.set_sections("```rust\nunclosed fence", "- kept pending", 20);
+        assert_eq!(soul.raw.matches("## Stable").count(), 1);
+        assert_eq!(soul.raw.matches("## Pending").count(), 1);
+        assert!(soul.raw.contains("## Pending\n- kept pending\n"));
+    }
+
+    #[test]
+    fn load_missing_from_paths_empty_preamble_and_save_parent_dirs() {
+        let dir = TempDir::new("lifecycle");
+        let missing = dir.0.join("missing.md");
+        assert_eq!(Soul::load(&missing).unwrap(), Soul::empty(missing));
+
+        let paths = Paths::from_root(dir.0.join("state"));
+        let empty_from_paths = Soul::load_from_paths(&paths).unwrap();
+        assert_eq!(empty_from_paths, Soul::empty(paths.soul()));
+
+        let nested = dir.0.join("nested/dir/soul.md");
+        let mut soul = Soul::empty(nested.clone());
+        soul.set_sections("- stable item", "- pending item", 42);
+        assert!(soul.raw.contains("# User profile"));
+        soul.save().unwrap();
+        assert!(nested.exists());
+
+        let loaded = Soul::load_from_paths(&Paths::from_root(dir.0.join("state")));
+        assert!(loaded.is_ok());
+
+        fs::create_dir_all(paths.soul().parent().unwrap()).unwrap();
+        fs::write(
+            paths.soul(),
+            "---\nschema_version: 1\nupdated_at: 5\n---\n\n## Stable\n- from paths\n",
+        )
+        .unwrap();
+        let via_paths = Soul::load_from_paths(&paths).unwrap();
+        assert_eq!(via_paths.stable, "- from paths");
+        assert_eq!(via_paths.updated_at, 5);
+    }
+
+    #[test]
+    fn load_returns_unterminated_frontmatter_error() {
+        let dir = TempDir::new("unterminated");
+        let path = dir.0.join("soul.md");
+        fs::write(&path, "---\nschema_version: 1\nupdated_at: 10\n").unwrap();
+        assert!(matches!(
+            Soul::load(&path),
+            Err(SoulError::UnterminatedFrontmatter(found)) if found == path
+        ));
+    }
+
+    #[test]
+    fn backtick_code_fence_hides_stable_heading_inside_fence() {
+        let dir = TempDir::new("backtick-fence");
+        let path = dir.0.join("soul.md");
+        fs::write(
+            &path,
+            "---\nschema_version: 1\n---\n\n```md\n## Stable\n- fake stable\n```\n\n## Stable\n\n- real stable\n",
+        )
+        .unwrap();
+        let soul = Soul::load(&path).unwrap();
+        assert_eq!(soul.stable, "- real stable");
+    }
+
+    #[test]
+    fn token_estimation_bullets_and_stable_truncation_edge_cases() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("abcdefgh"), 2);
+        assert_eq!(estimate_tokens("界界界界界界"), 2);
+        assert_eq!(estimate_tokens("abcd界界界"), 2);
+
+        assert!(is_bullet_line("* item"));
+        assert!(!is_bullet_line("-hello"));
+        assert!(!is_bullet_line("plain text"));
+        assert!(!is_bullet_line(""));
+        assert!(!is_bullet_line("# heading"));
+
+        assert_eq!(truncate_soul_stable(""), "");
+        let under_limit = "- concise preference";
+        assert_eq!(truncate_soul_stable(under_limit), under_limit);
+
+        let with_preamble = format!(
+            "User profile preamble.\n\n- kept trait\n  - nested sub-bullet\n- {}",
+            "overflow ".repeat(500)
+        );
+        let truncated = truncate_soul_stable(&with_preamble);
+        assert!(truncated.starts_with("User profile preamble."));
+        assert!(truncated.contains("- kept trait\n  - nested sub-bullet"));
+        assert!(!truncated.contains("overflow"));
+        assert!(truncated.contains(TRUNCATION_NOTICE));
+        assert!(estimate_tokens(&truncated) <= MAX_SOUL_TOKENS);
+    }
+
+    #[test]
+    fn evaluate_pending_and_apply_maintenance_enforce_thresholds() {
+        let now = 2_000_000_000;
+        let markdown = format_l_candidates_markdown(&[
+            LCandidate {
+                trait_text: "session excluded".to_owned(),
+                why: String::new(),
+                sources: vec![
+                    "proj-a".to_owned(),
+                    "proj-b".to_owned(),
+                    "session:s1".to_owned(),
+                    "session:s2".to_owned(),
+                ],
+                first_seen: Some(now - 20 * 86_400),
+                last_seen: Some(now - 86_400),
+            },
+            LCandidate {
+                trait_text: "too young".to_owned(),
+                why: String::new(),
+                sources: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+                first_seen: Some(now - 13 * 86_400),
+                last_seen: Some(now - 86_400),
+            },
+            LCandidate {
+                trait_text: "too few sources".to_owned(),
+                why: String::new(),
+                sources: vec!["a".to_owned(), "b".to_owned()],
+                first_seen: Some(now - 20 * 86_400),
+                last_seen: Some(now - 86_400),
+            },
+        ]);
+        let eval = evaluate_pending(&markdown, now);
+        assert!(eval.promoted.is_empty());
+        assert_eq!(eval.kept.len(), 3);
+        assert!(eval.dropped.is_empty());
+
+        let dir = TempDir::new("maintenance-empty");
+        let path = dir.0.join("soul.md");
+        let mut soul = Soul::empty(path.clone());
+        let promoted = LCandidate {
+            trait_text: "promoted from empty".to_owned(),
+            why: "confirmed".to_owned(),
+            sources: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
+            first_seen: Some(now - 14 * 86_400),
+            last_seen: Some(now),
+        };
+        soul.apply_maintenance(&[promoted], &eval.kept, now)
+            .unwrap();
+        assert!(soul.stable.starts_with("- **promoted from empty**"));
+        let reloaded = Soul::load(&path).unwrap();
+        assert_eq!(reloaded.stable, soul.stable);
+        assert_eq!(reloaded.pending, soul.pending);
+    }
+
+    #[test]
+    fn merge_into_l_handles_empty_similar_sorting_and_budget_cap() {
+        let single = LCandidate {
+            trait_text: "prefers explicit error handling".to_owned(),
+            why: "seen in PR".to_owned(),
+            sources: vec!["alpha".to_owned()],
+            first_seen: Some(10 * 86_400),
+            last_seen: Some(20 * 86_400),
+        };
+        assert_eq!(
+            merge_into_l("", std::slice::from_ref(&single)),
+            format_l_candidates_markdown(std::slice::from_ref(&single))
+        );
+        let verbatim = "untouched existing markdown\n- custom";
+        assert_eq!(merge_into_l(verbatim, &[]), verbatim);
+
+        let existing = format_l_candidates_markdown(std::slice::from_ref(&single));
+        let incoming_similar = LCandidate {
+            trait_text: "prefers explicit handling".to_owned(),
+            why: "seen in review".to_owned(),
+            sources: vec!["beta".to_owned()],
+            first_seen: Some(5 * 86_400),
+            last_seen: Some(25 * 86_400),
+        };
+        let merged = merge_into_l(&existing, &[incoming_similar]);
+        let parsed = parse_l_markdown(&merged);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].trait_text, "prefers explicit error handling");
+        assert_eq!(parsed[0].why, "seen in PR; seen in review");
+        assert_eq!(parsed[0].sources, ["alpha", "beta"]);
+        assert_eq!(parsed[0].first_seen, Some(5 * 86_400));
+        assert_eq!(parsed[0].last_seen, Some(25 * 86_400));
+
+        let sorted = merge_into_l(
+            "",
+            &[
+                LCandidate {
+                    trait_text: "zulu".to_owned(),
+                    why: String::new(),
+                    sources: vec!["s1".to_owned()],
+                    first_seen: None,
+                    last_seen: None,
+                },
+                LCandidate {
+                    trait_text: "alpha".to_owned(),
+                    why: String::new(),
+                    sources: vec!["s1".to_owned()],
+                    first_seen: None,
+                    last_seen: None,
+                },
+                LCandidate {
+                    trait_text: "longer trait".to_owned(),
+                    why: String::new(),
+                    sources: vec!["s1".to_owned()],
+                    first_seen: None,
+                    last_seen: None,
+                },
+                LCandidate {
+                    trait_text: "two".to_owned(),
+                    why: String::new(),
+                    sources: vec!["s1".to_owned(), "s2".to_owned()],
+                    first_seen: None,
+                    last_seen: None,
+                },
+            ],
+        );
+        let order: Vec<_> = parse_l_markdown(&sorted)
+            .into_iter()
+            .map(|c| c.trait_text)
+            .collect();
+        assert_eq!(order, ["two", "longer trait", "alpha", "zulu"]);
+
+        let oversized: Vec<_> = (0..100)
+            .map(|i| {
+                let words = (0..15)
+                    .map(|j| format!("t{i}_{j}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                LCandidate {
+                    trait_text: format!("c{i:03} {words}"),
+                    why: format!("rationale_{i:03}"),
+                    sources: vec![format!("src-{i:03}")],
+                    first_seen: Some(0),
+                    last_seen: Some(86_400),
+                }
+            })
+            .collect();
+        let capped = merge_into_l("", &oversized);
+        assert!(capped.contains(TRUNCATION_NOTICE));
+        assert!(estimate_tokens(&capped) <= MAX_PENDING_TOKENS);
     }
 }

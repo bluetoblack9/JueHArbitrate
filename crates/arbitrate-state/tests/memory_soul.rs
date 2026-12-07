@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arbitrate_core::paths::Paths;
@@ -11,12 +12,34 @@ use arbitrate_state::soul::{
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
-fn temp_dir() -> PathBuf {
+struct TempDir(PathBuf);
+
+impl Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir() -> TempDir {
     let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let path =
         std::env::temp_dir().join(format!("arbitrate-memory-soul-{}-{id}", std::process::id()));
     fs::create_dir_all(&path).unwrap();
-    path
+    TempDir(path)
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -7,14 +8,36 @@ use arbitrate_state::memory::{Entry, ProjectMemory, resolve_memory_project_id};
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 
-fn temp_dir() -> PathBuf {
+struct TempDir(PathBuf);
+
+impl Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir() -> TempDir {
     let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
         "arbitrate-project-identity-{}-{id}",
         std::process::id()
     ));
     fs::create_dir_all(&path).unwrap();
-    path
+    TempDir(path)
 }
 
 #[test]
@@ -157,4 +180,72 @@ fn moved_project_keeps_memory_identity_and_reanchors_path_namespaces() {
         paths.project_assets(&new_root),
         paths.projects().join(&new_pid).join("assets")
     );
+}
+
+#[test]
+fn project_local_seek_marker_is_ignored_with_no_fallback() {
+    let root = temp_dir();
+    let paths = Paths::from_root(root.join("state"));
+    let project = root.join("workspace");
+    fs::create_dir_all(project.join(".seek")).unwrap();
+    fs::write(project.join(".seek/project-id"), b"0123456789abcdef\n").unwrap();
+
+    let canonical = canonical_project_root(&project).unwrap();
+    let expected = project_id(&canonical);
+    assert_ne!(expected, "0123456789abcdef");
+    assert_eq!(resolve_memory_project_id(&canonical), expected);
+
+    let memory = ProjectMemory::load_or_create(&paths, &canonical, 100).unwrap();
+    assert_eq!(memory.id(), expected);
+    assert_eq!(
+        fs::read_to_string(canonical.join(".arbitrate/project-id")).unwrap(),
+        format!("{expected}\n")
+    );
+    assert_eq!(
+        fs::read(canonical.join(".seek/project-id")).unwrap(),
+        b"0123456789abcdef\n"
+    );
+}
+
+#[test]
+fn separate_projects_have_isolated_ids_and_memory_entries() {
+    let root = temp_dir();
+    let paths = Paths::from_root(root.join("state"));
+    let proj_a = root.join("project-a");
+    let proj_b = root.join("project-b");
+    fs::create_dir_all(&proj_a).unwrap();
+    fs::create_dir_all(&proj_b).unwrap();
+
+    let canon_a = canonical_project_root(&proj_a).unwrap();
+    let canon_b = canonical_project_root(&proj_b).unwrap();
+    let mem_a = ProjectMemory::load_or_create(&paths, &canon_a, 10).unwrap();
+    let mem_b = ProjectMemory::load_or_create(&paths, &canon_b, 10).unwrap();
+
+    assert_ne!(mem_a.id(), mem_b.id());
+    assert_ne!(mem_a.memory_dir(), mem_b.memory_dir());
+
+    mem_a
+        .add(Entry::new("shared-name", "a", "value-a"), 11)
+        .unwrap();
+    mem_a
+        .add(Entry::new("only-a", "a", "exclusive-a"), 11)
+        .unwrap();
+    mem_b
+        .add(Entry::new("shared-name", "b", "value-b"), 12)
+        .unwrap();
+
+    assert_eq!(mem_a.get("shared-name").unwrap().content, "value-a");
+    assert_eq!(mem_b.get("shared-name").unwrap().content, "value-b");
+    assert!(mem_b.get("only-a").is_none());
+
+    let ro_a = ProjectMemory::load_read_only(&paths, &canon_a)
+        .unwrap()
+        .unwrap();
+    let ro_b = ProjectMemory::load_read_only(&paths, &canon_b)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ro_a.get("shared-name").unwrap().content, "value-a");
+    assert_eq!(ro_b.get("shared-name").unwrap().content, "value-b");
+    assert!(ro_b.get("only-a").is_none());
+    assert_eq!(ProjectMemory::list_projects(&paths).unwrap().len(), 2);
 }
