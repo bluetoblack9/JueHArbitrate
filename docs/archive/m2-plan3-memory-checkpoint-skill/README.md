@@ -3,7 +3,7 @@
 本批交付项目记忆与 Soul、Git 与 File CAS 双层检查点、技能加载与遥测，以及技能包安装、恢复发布和草稿箱。上游 Go 行为按 `cb27b90d2979f5f840526100b28ade586d034df9` 静态核对，验收使用 Rust 测试和合成 fixture。
 
 - 实施基线为 `6420715bee8457adc7c8986b16173e8a2534c9f6`，即并入 Plan 2 的远端 `main`。功能分支为 `feat/m2plan3`。
-- 冻结实现提交为 `d9dd57a6f0c4264c7923f8da063986c62a0f8258`。归档提交与实现提交的 CI 分别核对。
+- 冻结实现提交为 `dc9409d33b0f5e50517b4fc3de489d8c25129d39`。归档提交与实现提交的 CI 分别核对。
 - [r5 计划原件](../../superpowers/plans/2026-12-03-m2-plan3-memory-checkpoint-skill.md) · [上游测试与设计锚点对照](../../superpowers/plans/2026-12-03-m2-plan3-memory-checkpoint-skill.md#行为覆盖记录上游测试与设计锚点--rust-验收用例) · [权威 M2 Schema](../../m2-state-schema.md) · [验收矩阵](../../m2-test-matrix.md)
 
 ## 任务与回归证据
@@ -28,39 +28,45 @@
 | 4．检查点 | File CAS 回归覆盖发布前拒绝后重开无虚假审计、无效显式目标保持其他待恢复事务原样、大小写别名保留未完成捕获保护，以及拒绝经链接祖先匹配旧索引。Git 回归验证预览保持私有状态、工作区及实际 Git 索引原样，并校验精确引用。 |
 | 6．技能包 | 安装冲突用例验证目标、备份、未发布副本和意图均保留，且未调用拉取替身。tar 回归覆盖跳过的 `.git` 内容、PAX 扩展内容和扩展条目纳入限额，验证恰好 32 MiB 有效内容可导入，以及 PAX 大小覆盖和 GNU 稀疏条目后的内容仍可读取。 |
 
-复评实现提交为 `3cd1638`、`7fb0eb5`、`fb25bda` 和 `ff42d3d`。在 `aarch64-apple-darwin` 上重新运行工作区锁定测试，797 项通过、0 失败、5 项按配置忽略，另有 6 次子进程测试通过。其中检查点 40 项，技能包 51 项，Plan 3 损坏矩阵 8 项。格式检查、工作区严格 Clippy、Windows GNU 目标的全目标 Clippy 交叉检查及全特性依赖图均通过。
+首轮复评实现提交为 `3cd1638`、`7fb0eb5`、`fb25bda` 和 `ff42d3d`。二轮终审修复与测试补齐提交为 `ecc0589`、`4065b0b`、`b9b6dc9` 和 `dc9409d`：
+
+| 模块 | 二轮终审修复与测试补齐 |
+| --- | --- |
+| 检查点（`ecc0589`、`dc9409d`） | Windows `open_read_lock` 移除 `.write(true)` 保持只读共享锁；File CAS 在 `remove_file` 前调用 `VerifiedTarget::release_file` 释放活动句柄，避免 Windows `STATUS_DELETE_PENDING`；抽取 `ensure_no_pending_key`；补齐 9 项集成测试（跨平台实时 `Create → undo → redo`、`on_session_end` 中止与清理、CAS blob 去重、非法索引目标、显式 `null` 序列化、多步部分回滚 / redo `ExternalModification`、`cancel_snapshot`）；`dc9409d` 修正大小写别名用例在 Windows 下的原生路径分隔符。 |
+| 记忆与 Soul（`4065b0b`） | `fence_open` 按 CommonMark §4.5 拒绝反引号信息串含 `` ` ``；`raw_body` 与 `frontmatter::split` 对齐跳过 `---` 前导空白；`set_sections` 单次解析并按偏移逆序替换避免索引错位；补齐 `soul`/`tokens`/`merge`/`maintenance`/`project` 单测、项目局部 `.seek/project-id` 忽略、跨项目隔离与 `TempDir` RAII 清理。 |
+| 技能、遥测与包管理（`b9b6dc9`） | `validate_tar_payload` 继续扫描文件末尾到首个全零 EOF 块之间的尾部 PAX/GNU 扩展头并纳入条目与字节上限；`ArchiveExtractor::finish` 复用 `rename_with_retry`；`StageStore::prepare_install` 在 `StageDigestMismatch` 时清理被篡改暂存目录；统一裁剪 `opts.source` 并将空 `resolved_commit` 归一化为 `None`；补齐 16 项技能包集成测试及 `skill`/`skillstats`/`stage` 单测。 |
 
 路径不存在时沿用索引中的文件名拼写定位历史。例如，撤销创建后请以原文件名的大小写拼写重做。
 
 ## 本地验收
 
-环境为 `aarch64-apple-darwin`，Rust `1.90.0 (1159e78c4 2025-09-14)`。
+环境为 `aarch64-apple-darwin`，Rust `1.90.0 (1159e78c4 2025-09-14)`，验证冻结实现 `dc9409d33b0f5e50517b4fc3de489d8c25129d39`。
 
 | 门禁 | 结果 |
 | --- | --- |
 | `cargo fmt --check --all` 与 `git diff --check` | 通过 |
 | `cargo clippy --workspace --locked -- -D warnings` | 通过 |
 | `cargo clippy -p arbitrate-state --all-targets --locked -- -D warnings` | 通过 |
-| `cargo test --workspace --locked -- -q` | 782 项通过、0 失败、5 项按配置忽略。另有 6 次 Rust 子进程运行各通过 1 项同目标串行验证。 |
+| `cargo test --workspace --locked -- -q` | 847 项通过、0 失败、5 项按配置忽略；另有 6 次 Rust 子进程运行各通过 1 项同目标串行验证（合计 853 项通过）。 |
 | 依赖图默认构建与 `cargo test --locked --test dependency_graph --all-features -- -q` | 各通过 8 项。`arbitrate-state` 的跨 crate 依赖边界与 JSON 键顺序门禁保持通过。 |
-| `git diff --exit-code 6420715 -- assets/webfrontend.html assets/LICENSE assets/NOTICE assets/builtin-skills` | 冻结资源零差异 |
+| `git diff --exit-code main -- assets/webfrontend.html assets/LICENSE assets/NOTICE assets/builtin-skills Cargo.toml Cargo.lock` | 冻结资源与依赖清单零差异 |
 | `cargo clippy -p arbitrate-state --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings` | Windows GNU 目标交叉检查通过 |
 
-定向结果包含 [检查点](../../../crates/arbitrate-state/tests/checkpoint.rs) 34 项、[记忆与 Soul](../../../crates/arbitrate-state/tests/memory_soul.rs) 11 项、[项目身份](../../../crates/arbitrate-state/tests/project_identity.rs) 4 项、[技能包](../../../crates/arbitrate-state/tests/skill_and_mgr.rs) 44 项，以及 [Plan 3 损坏矩阵](../../../crates/arbitrate-state/tests/corruption_state.rs) 8 项。M2.0 已有契约测试通过。
+定向结果包含 `arbitrate-state` 单元测试 146 项、[检查点](../../../crates/arbitrate-state/tests/checkpoint.rs) 49 项、[记忆与 Soul](../../../crates/arbitrate-state/tests/memory_soul.rs) 11 项、[项目身份](../../../crates/arbitrate-state/tests/project_identity.rs) 6 项、[技能包](../../../crates/arbitrate-state/tests/skill_and_mgr.rs) 67 项、[Plan 3 损坏矩阵](../../../crates/arbitrate-state/tests/corruption_state.rs) 8 项，以及 M2.0 既有契约测试（[contracts.rs](../../../crates/arbitrate-state/tests/contracts.rs)）1 项全部通过。
 
 ## 三平台原生 CI
 
-实现首轮推送 `0646601` 的 Windows 原生构建通过，Clippy 检出 Windows 专用分支的多余 `return` 和清除只读属性的 lint。`05a084f` 修正这两处，并在 Git fixture 固定 LF。 [首轮 Windows 日志](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47489903149/job/145580013511)
+早期迭代中，`0646601`→`05a084f`→`d9dd57a` 解决了 Windows 专有 Clippy lint、Git fixture LF 换行与 `\\?\` 路径比较，并在 `d9dd57a` 首次三平台通过（[历史实现 CI](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47495802121)）。
 
-`05a084f` 的 Windows 原生构建与 Clippy 通过。项目身份测试将归一化路径与标准库保留 `\\?\` 前缀的输出直接比较，导致测试失败。`d9dd57a` 改为验证物理路径等价，保留独立的前缀归一化断言，并修复旧目录 fixture 的 JSON 转义。 [第二轮 Windows 日志](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47491524959/job/145585131416)
+二轮终审修复推送 `b9b6dc9` 的 `ubuntu-latest` 与 `macos-latest` 全部通过；`windows-latest` 检出既有测试 `checkpoint_case_alias_uses_the_same_path_history_after_reopening` 在 `target_cases.rs` 中硬编码 `/` 拼接路径导致与 Windows 规范化索引键不匹配（[Windows 日志](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47739894209/job/146368445214)）。`dc9409d` 改为使用平台原生 `Path::join` 拼接后重新推送。
 
-冻结 SHA `d9dd57a` 的 Push 三平台全部通过。 [实现 CI](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47495802121)
+冻结实现 SHA `dc9409d33b0f5e50517b4fc3de489d8c25129d39` 的 Push 三平台原生 CI 全部通过。 [实现 CI](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47740612063)
 
 | Runner | 结果 | 证据 |
 | --- | --- | --- |
-| `ubuntu-latest` | `completed / success`，格式、严格 Clippy、工作区锁定测试、`cargo-deny` 与 `x86_64-unknown-linux-musl` 检查 | [原生 job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47495802121/job/145598511963) |
-| `macos-latest` | `completed / success`，格式、严格 Clippy 与工作区锁定测试 | [原生 job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47495802121/job/145598512110) |
-| `windows-latest` | `completed / success`，Windows 原生构建与链接、格式、严格 Clippy 和工作区锁定测试 | [原生 job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47495802121/job/145598512120) |
+| `ubuntu-latest` | `completed / success`，格式、严格 Clippy、工作区锁定测试、`cargo-deny` 与 `x86_64-unknown-linux-musl` 检查 | [原生 job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47740612063/job/146370690658) |
+| `macos-latest` | `completed / success`，格式、严格 Clippy 与工作区锁定测试 | [原生 job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47740612063/job/146370691060) |
+| `windows-latest` | `completed / success`，Windows 原生构建与链接、格式、严格 Clippy 和工作区锁定测试 | [原生 job](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/47740612063/job/146370691115) |
 
 ## 后续联动
 
