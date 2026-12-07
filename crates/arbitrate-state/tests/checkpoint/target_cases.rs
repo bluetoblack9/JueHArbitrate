@@ -93,7 +93,7 @@ fn checkpoint_case_alias_uses_the_same_path_history_after_reopening() {
     fs::create_dir(&parent).unwrap();
     let original = parent.join("Note");
     fs::write(&original, b"original").unwrap();
-    let alias = area.project.join("workspace/note");
+    let alias = area.project.join("workspace").join("note");
     if !alias.exists() {
         // A case-sensitive filesystem has no alias at this path.
         return;
