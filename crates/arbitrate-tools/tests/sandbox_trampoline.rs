@@ -1,8 +1,14 @@
 use std::env;
 use std::fs;
-use std::net::{TcpListener, TcpStream};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::net::TcpListener;
+use std::net::TcpStream;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::Command;
+use std::process::ExitCode;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -13,10 +19,12 @@ use arbitrate_tools::sandbox::{
 
 const PROBE_ARG: &str = "__arbitrate_sandbox_test_probe";
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 struct TestDir {
     path: PathBuf,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl TestDir {
     fn new(tag: &str) -> Self {
         static N: AtomicUsize = AtomicUsize::new(0);
@@ -37,6 +45,7 @@ impl TestDir {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
@@ -300,11 +309,6 @@ fn test_platform_confinement() {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn test_platform_confinement() {
-    let _ = (
-        TcpListener::bind,
-        TcpStream::connect_timeout,
-        Duration::ZERO,
-    );
     assert_eq!(
         capabilities(),
         Capabilities {
