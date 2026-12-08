@@ -5,6 +5,7 @@ pub mod bgjob;
 pub mod callbacks;
 pub mod cancel;
 pub mod fsobserve;
+pub mod lspclient;
 pub mod permission;
 pub mod registry;
 pub mod repeatguard;

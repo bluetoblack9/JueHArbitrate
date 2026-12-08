@@ -857,71 +857,72 @@ git diff --exit-code main -- assets/webfrontend.html assets/LICENSE assets/NOTIC
 
 ### 1. `internal/permission`（53 项上游测试 + 11 项安全/补缺强化）
 
-| 上游测试 / 设计锚点 | 目标 Rust 验收位置与用例映射 |
+| 上游测试 / 设计锚点 | 实际 Rust 验收位置与用例映射 |
 |---|---|
-| `permission_test.go`: `TestYoloAllowsEverything`, `TestBashRequiresYolo`, `TestWriteInsideCWD`, `TestWriteOutsideCWD`, `TestEditAlsoCWDGated`, `TestUnknownKind` | `crates/arbitrate-tools/tests/permission.rs`: `preference_workflow_full_matrix_and_cwd_boundaries` |
-| `permission_test.go`: `TestModeAsk_*` (4 项), `TestSetMode_*` (2 项) | `crates/arbitrate-tools/tests/permission.rs`: `ask_callback_allow_deny_fail_closed_and_live_transition` |
-| `permission_test.go`: `TestIsWithin_SymlinkInsideCWDPointingOutsideIsDenied`, `TestIsWithin_RelativePathUnderSymlinkedCWD`（4 子场景）+ **P1 / P2 强化**：悬空符号链接拒绝、`link/..` 先解链接再回弹、**按目标平台的 `tail` 纯普通段约束（未解析 `..` 如 `missing/../../outside/pwn.txt` 直接拒绝且全程零写入；Unix 允许文件名含 `\` 如 `foo\bar.txt` 正常读写）**、Unix 真实无写端 FIFO（`mkfifo`）经三个打开入口 `O_NONBLOCK` 瞬间拒绝不挂起、工作区内合法目录符号链接成功打开与列目录（覆盖 macOS `openat(O_DIRECTORY\|O_NOFOLLOW)` 返 `ENOTDIR`）、逐段句柄步进锚定（Unix `openat` 零全路径重开 / Windows `NtCreateFile(RootDirectory)` 零先建后删）、经由符号链接/junction 越界零文件/零目录创建断言、目录对象被 `rename` 移出工作区时写前句柄路径复核拒绝写入、准备后首次打开前替换全链拦截、`open_read_or_list_dir_verified` 安全目录浅列表（含目录替换拦截，对接 Plan 5 `read`）、`edit` 两阶段绑定（含中途 `reanchor` 与写前句柄复核）、`..foo` 合法文件放行、Windows 盘符根/junction/NT `\??\` | `crates/arbitrate-tools/tests/permission.rs`: `is_within_anchored_walk_platform_tail_fifo_dir_symlink_rename_out_and_two_phase_edit` |
-| `permission_test.go`: `TestWorkflowAnalyze_*` (9 项), `TestPlan_Method`, `TestWorkflowExecute_FallsBackToPref`, `TestSetWorkflow_ResetsPreApproved` | `crates/arbitrate-tools/tests/permission.rs`: `workflow_plan_analyze_trumps_pref_and_plan_execute_fallback` |
-| `permission_test.go`: `TestCheck_ConcurrentCallsRaceFree` | `crates/arbitrate-tools/tests/permission.rs`: `concurrent_check_and_mode_mutations_are_race_free` |
-| `spawn_test.go`: 全部 7 项 + Rust `tighten` | `crates/arbitrate-tools/tests/permission.rs`: `spawn_and_tighten_monotonic_transitions_and_isolation` |
-| `preapproved_test.go`: 全部 9 项 | `crates/arbitrate-tools/tests/permission.rs`: `pre_approved_lifecycle_and_readonly_bash_short_circuit` |
-| `alwaysallow_test.go`: 全部 8 项 + `always_allow` 不绕过 `PrefDeny`/字段校验 + 等待审批期 `set_workflow`/`set_pref`/`reanchor` `generation` fail-closed | `crates/arbitrate-tools/tests/permission.rs`: `always_allow_lifecycle_generation_guard_and_concurrency` |
-| `reanchor_test.go`: 全部 2 项（含 `reanchor` 清 `always_allow`） | `crates/arbitrate-tools/tests/permission.rs`: `reanchor_moves_cwd_resolve_and_relative_is_within` |
-| 补缺锚点：`on_destructive` 触发时机与 panic 恢复、`Action::to_approval_request` 物理路径投影、`KindGit`/`KindMemoryRemember`/`KindSkillInstall` 拒绝文案与空名校验 | `crates/arbitrate-tools/tests/permission.rs`: `on_destructive_hook_fires_only_when_allowed_and_recovers_panic`, `memory_skill_git_validation_projection_and_denial_messages` |
+| `permission_test.go`: `TestYoloAllowsEverything`, `TestBashRequiresYolo`, `TestWriteInsideCWD`, `TestWriteOutsideCWD`, `TestEditAlsoCWDGated`, `TestUnknownKind` | `crates/arbitrate-tools/tests/permission.rs`: `yolo_allows_everything_under_workflow_none`, `bash_requires_yolo_under_deny`, `write_inside_and_outside_cwd_under_deny` |
+| `permission_test.go`: `TestModeAsk_*` (4 项), `TestSetMode_*` (2 项) | `crates/arbitrate-tools/tests/permission.rs`: `ask_mode_callback_decisions_and_safe_action_bypass` |
+| `permission_test.go`: `TestIsWithin_SymlinkInsideCWDPointingOutsideIsDenied`, `TestIsWithin_RelativePathUnderSymlinkedCWD`（4 子场景）+ **P1 / P2 强化**（悬空链接、`link/..`、平台 `tail` 普通段约束与 Unix 合法 `\`、Unix `O_NONBLOCK` FIFO、目录符号链接 `ENOTDIR`、逐段句柄锚定、越界零创建、`rename` 移出预检、替换拦截、目录浅列表、`edit` 两阶段绑定、`..foo`） | `crates/arbitrate-tools/tests/permission.rs`: `unresolved_parent_after_missing_component_is_rejected_with_zero_writes`, `unix_allows_backslash_in_normal_filename`, `unix_fifo_is_rejected_immediately_without_blocking`, `unix_valid_dir_symlink_and_dangling_symlink_and_escape_symlink`, `unix_rename_out_prewrite_check_and_post_prepare_swap_blocked`, `edit_two_phase_loop_and_file_replacement_rejection`, `symlinked_cwd_relative_paths_and_parent_escape`, `directory_replaced_by_outside_symlink_is_blocked_on_list` |
+| `permission_test.go`: `TestWorkflowAnalyze_*` (9 项), `TestPlan_Method`, `TestWorkflowExecute_FallsBackToPref`, `TestSetWorkflow_ResetsPreApproved` | `crates/arbitrate-tools/tests/permission.rs`: `workflow_matrix_plan_analyze_and_plan_execute_pre_approved` |
+| `permission_test.go`: `TestCheck_ConcurrentCallsRaceFree` + `cancel`/`ExecContext` | `crates/arbitrate-tools/tests/permission.rs`: `validation_display_utf8_truncation_and_concurrent_policy_updates`, `cancel_signal_triggers_and_dropped_source_does_not_false_trigger`, `exec_context_shares_policy_and_cancel` |
+| `spawn_test.go`: 全部 7 项 + Rust `tighten` | `crates/arbitrate-tools/tests/permission.rs`: `spawn_and_tighten_enforce_monotonic_restrictions` |
+| `preapproved_test.go`: 全部 9 项 | `crates/arbitrate-tools/tests/permission.rs`: `workflow_matrix_plan_analyze_and_plan_execute_pre_approved` |
+| `alwaysallow_test.go`: 全部 8 项 + `generation`/`cwd` 审批期复核 | `crates/arbitrate-tools/tests/permission.rs`: `always_allow_semantics_and_reset_boundaries`, `generation_and_cwd_recheck_invalidates_inflight_approval` |
+| `reanchor_test.go`: 全部 2 项 | `crates/arbitrate-tools/tests/permission.rs`: `reanchor_moves_cwd_and_resolve` |
+| 补缺锚点：`on_destructive` panic 恢复、`Display` 投影与空名校验、UTF-8 截断、`FileIdentity` fail-closed | `crates/arbitrate-tools/tests/permission.rs`: `on_destructive_fires_only_on_allowed_destructive_and_catches_panic`, `validation_display_utf8_truncation_and_concurrent_policy_updates` |
 
 ### 2. `internal/askuser`（23 项上游测试 + 2 项强化）
 
-| 上游测试 / 设计锚点 | 目标 Rust 验收位置与用例映射 |
+| 上游测试 / 设计锚点 | 实际 Rust 验收位置与用例映射 |
 |---|---|
 | `askuser_test.go`: `TestValidate_*`（7 项）+ 允许空 `AskQuestion.id` | `crates/arbitrate-tools/src/askuser.rs` (`mod tests`): `validate_question_rules` |
-| `askuser_test.go`: `TestPolicy_AskRoundtrip`, `DisabledMode`, `NoCallbackRegistered`, `ConcurrentAskAndSetMode` + `ask` 委托批量回调 | `crates/arbitrate-tools/src/askuser.rs` (`mod tests`): `policy_ask_roundtrip_disabled_no_callback_and_concurrency` |
-| `askbatch_test.go`: `TestValidateBatch_*`（4 项） | `crates/arbitrate-tools/src/askuser.rs` (`mod tests`): `validate_batch_range_and_indexed_errors` |
-| `askbatch_test.go`: `TestAskBatch_*`（8 项）+ 单问回调报错早停 | `crates/arbitrate-tools/src/askuser.rs` (`mod tests`): `ask_batch_callback_precedence_fallback_cancel_pad_truncate` |
-| 强化锚点：`Answer` 三态精确互斥校验（拒绝全空与空项） | `crates/arbitrate-tools/src/askuser.rs` (`mod tests`): `validate_answer_mutual_exclusion` |
+| `askuser_test.go`: `TestPolicy_AskRoundtrip`, `DisabledMode`, `NoCallbackRegistered`, `ConcurrentAskAndSetMode` + `ask` 委托批量回调 | `crates/arbitrate-tools/src/askuser.rs` (`mod tests`): `single_and_batch_callbacks_fallback_cancel_and_bounds`, `concurrent_ask_and_set_mode` |
+| `askbatch_test.go`: `TestValidateBatch_*`（4 项） | `crates/arbitrate-tools/src/askuser.rs` (`mod tests`): `validate_batch_rules` |
+| `askbatch_test.go`: `TestAskBatch_*`（8 项）+ 单问回调报错早停 | `crates/arbitrate-tools/src/askuser.rs` (`mod tests`): `single_and_batch_callbacks_fallback_cancel_and_bounds` |
+| 强化锚点：`Answer` 三态精确互斥校验（拒绝全空与空项） | `crates/arbitrate-tools/src/askuser.rs` (`mod tests`): `validate_answer_strict_three_way_mutex` |
 
 ### 3. `internal/tools` 核心与 `repeatguard`（42 项上游测试 + D11 强化）
 
-| 上游测试 / 设计锚点 | 目标 Rust 验收位置与用例映射 |
+| 上游测试 / 设计锚点 | 实际 Rust 验收位置与用例映射 |
 |---|---|
-| `tool_test.go`: `TestAddAndLookup`（经 `meta()` 验证元信息且不暴露可执行句柄）, `TestAddDuplicatePanics`（`Err(DuplicateTool)`）, `TestWire_SortedAndDeterministic`, `TestWire_FrozenAfterFirstCall`（`Err(AlreadyFrozen)`）, `TestNames_Sorted`, `TestDispatch`, `TestDispatch_UnknownTool`, `TestDispatch_CancelledContext`（`ExecContext::with_cancel`）, `TestWire_ConcurrentReads`, `TestInterfaceContractsSurviveRegistry` + 非对象 schema 拒绝 | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `registry_register_meta_wire_freeze_dispatch_and_concurrency` |
-| `tool_test.go`: `TestUnmarshalStrict_*`（4 项）, `TestMissingField`, `TestTruncateArgs`（含非对象入参拒绝与中文 UTF-8 边界安全） | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `unmarshal_strict_missing_field_and_utf8_truncate_args` |
-| `whitelist_test.go`: 全部 5 项 + 冻结后 `AlreadyFrozen` | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `registry_whitelist_semantics_and_post_freeze_rejection` |
-| `streaming_invariant_test.go`: `TestNoToolStreamsAndIsReadOnly` | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `registry_rejects_streaming_and_read_only_conflict` |
-| D11 设计锚点：唯一受控派发 `dispatch`/`dispatch_stream` 共用 `ctx.policy()`，按 hooks 改写后最终参数执行 `plan_analyze_check`（普通与流式均断言拒绝时执行次数 == 0 且 0 次 `StreamDelta`；受委托工具经共享 `ctx.policy()` 零副作用拒检；`Skill` 分析态跳过遥测写入） | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `dispatch_and_stream_enforce_shared_policy_zero_executions_and_skill_telemetry_skip` |
-| `repeatguard_test.go`: 全部 20 项（含 `Error::source()`、`permission denied:` 前缀、流式不发 `ToolDelta` 且不双计数、透传 `plan_analyze_check`、50 并发计数） | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `repeat_guard_thresholds_normalization_error_wrapping_streaming_and_concurrency` |
+| `tool_test.go`: 注册/重名/非对象 schema/`meta()`/`wire()` 排序冻结/并发读/`whitelist` | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `registry_register_meta_wire_sorting_freezing_and_whitelist`, `dispatch_plan_analyze_shared_policy_cancel_and_skill_telemetry` |
+| `tool_test.go`: `TestUnmarshalStrict_*`（4 项）, `TestMissingField`, `TestTruncateArgs`（含 UTF-8 字符边界安全） | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `unmarshal_strict_missing_field_and_utf8_truncate_args` |
+| `whitelist_test.go`: 全部 5 项 | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `registry_register_meta_wire_sorting_freezing_and_whitelist` |
+| `streaming_invariant_test.go`: `TestNoToolStreamsAndIsReadOnly` | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `streaming_and_read_only_mutual_exclusion_check` |
+| D11 设计锚点：唯一受控派发 `dispatch`/`dispatch_stream` 共用 `ctx.policy()`、`PlanAnalyze` 零执行零 `StreamDelta`、`Skill` 分析态跳过遥测 | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `dispatch_plan_analyze_shared_policy_cancel_and_skill_telemetry` |
+| `repeatguard_test.go`: 全部 20 项（含 `Error::source()`、`permission denied:` 前缀、流式不发 `StreamDelta`、并发计数） | `crates/arbitrate-tools/tests/registry_repeatguard.rs`: `repeat_guard_thresholds_canonical_errors_streaming_and_concurrency` |
 
 ### 4. `internal/sandbox`（4 项上游测试 + D13 三平台强化）
 
-| 上游测试 / 设计锚点 | 目标 Rust 验收位置与用例映射 |
+| 上游测试 / 设计锚点 | 实际 Rust 验收位置与用例映射 |
 |---|---|
-| `sandbox_darwin_test.go`: `TestProfileFor_Shape`, `TestSeatbelt_ConfinesWrites` + macOS 真实回环监听同端口 `allow_network=true` 成功 vs `allow_network=false` 失败双对照、控制字符（含 DEL）与空路径拒绝、`--` 隔离与尾斜杠剥离 | `crates/arbitrate-tools/src/sandbox/macos.rs` (`mod tests`) & `crates/arbitrate-tools/tests/sandbox_trampoline.rs` (`#[cfg(target_os = "macos")]`) |
-| `sandbox_linux_test.go`: `TestLandlock_ConfinesWrites`, `TestEncodeDecodeOptions` + D13 Linux ABI ≥ V3 截断防护 & `allow_network=false` 双层 fail-closed（`UnsupportedNetworkIsolation` / `exit(127)`）& 畸形 trampoline `exit(127)` & 非目录/相对路径处理（产品 `arbitrate` 二进制入口接线与端到端验收交接 M2.4 D1 / Plan 7） | `crates/arbitrate-tools/src/sandbox.rs` (`mod tests`) & `crates/arbitrate-tools/tests/sandbox_trampoline.rs` (`#[cfg(target_os = "linux")]`) |
-| D13 Windows / 其他能力矩阵：`capabilities() == {false, false}`、`!available()`、`argv() -> Err(Unavailable)` | `crates/arbitrate-tools/tests/sandbox_trampoline.rs` (`#[cfg(not(any(target_os = "macos", target_os = "linux")))]`) |
+| `sandbox_darwin_test.go` + macOS 实测回环同端口联网/禁网双对照、控制字符拒绝、`--` 隔离与尾斜杠剥离 | `crates/arbitrate-tools/src/sandbox.rs` (`mod tests::macos_profile_shape_and_control_char_rejection`) & `crates/arbitrate-tools/tests/sandbox_trampoline.rs` (`sandbox_trampoline::platform_confinement` `#[cfg(target_os = "macos")]`) |
+| `sandbox_linux_test.go` + D13 Linux ABI V3 截断防护 & `allow_network=false` 双层 fail-closed（`NetworkConfinementUnsupported` / `exit(127)`） | `crates/arbitrate-tools/src/sandbox.rs` (`mod tests::encode_decode_roundtrip_and_invalid_rejected`) & `crates/arbitrate-tools/tests/sandbox_trampoline.rs` (`sandbox_trampoline::platform_confinement` `#[cfg(target_os = "linux")]`) |
+| D13 Windows / 其他能力矩阵 | `crates/arbitrate-tools/tests/sandbox_trampoline.rs` (`sandbox_trampoline::platform_confinement` `#[cfg(not(any(target_os = "macos", target_os = "linux")))]`) |
 
 ### 5. `internal/bgjob`（14 项上游测试 + 单所有者、独立退出判据与有界失败收尾强化）
 
-| 上游测试 / 设计锚点 | 目标 Rust 验收位置与用例映射 |
+| 上游测试 / 设计锚点 | 实际 Rust 验收位置与用例映射 |
 |---|---|
-| `bgjob_test.go`: `TestRing_IncrementalRead`, `TestRing_Overflow` | `crates/arbitrate-tools/tests/bgjob.rs`: `ring_incremental_read_and_overflow_gap` |
-| `bgjob_test.go`: `TestManager_LaunchAndPoll`, `TestManager_ConcurrencyCap`, `TestManager_UnknownJob` + spawn 失败不漏槽位 + **前台 `Manager::spawn_foreground -> ForegroundJob` 全生命周期持续登记与 8 KiB 头部保留（验收 ① 首次读取前短时高输出超环形缓冲容量时 `head_tail_snapshot()` 仍完整保留头 8 KiB 与尾部且 `total_bytes` 精确；② 启动成功后立即调用 `Manager::shutdown().await` 终止并回收该前台进程；③ 前台回滚失败/超时与 `shutdown()` 并发交错并在返回 `Vec` 中包含该前台进程）** + Windows 分别注入 `AssignProcessToJobObject` 失败、`ResumeThread` 失败及回滚终止/等待失败或超时（覆盖后台 `launch_process`、前台 `spawn_foreground` 与独立 `ProcessTree::spawn` 本地重试） | `crates/arbitrate-tools/tests/bgjob.rs`: `manager_launch_poll_cap_foreground_head_tail_shutdown_and_windows_rollback` |
-| `bgjob_test.go`: `TestManager_Wait_Exit`, `Wait_UntilRegex`（含 `Some("")` 归一化与 `regex::bytes::Regex`）, `Wait_Timeout`（含 `Some(Duration::ZERO)` 归一化）, `Wait_CtxCancel_JobSurvives`（返 `Err(BgJobError::Cancelled(..))` 且作业存活）, `Wait_BadRegex` | `crates/arbitrate-tools/tests/bgjob.rs`: `manager_wait_exit_regex_timeout_cancel_and_bad_regex` |
-| `bgjob_test.go`: `TestManager_Kill`, `Shutdown_KillsRunningOnly`, `KillVsFinish_Race`（200 次竞争）, `Concurrent`（16 并发）+ 启动期与 `shutdown()`/`kill()` 交错不提前报 `Killed` + **`CleanupFailed` 保留可观察读任务句柄并持续占槽位，仅当进程清理与全部读任务均确认退出后才释放槽位（验证进程清理完但读任务未退时仍占槽位）** + Unix 首次 reap 组长成功但探测超时转 `CleanupFailed` 后再次重试仅执行只读观察（零二次 `SIGKILL`）并在后代退出后恢复终态 + 终止失败且管道写端仍打开时 500ms 有界发布 `CleanupFailed`（不卡死） + 并发 `kill()`/`shutdown()` 串行等待 `Terminating` 结算 | `crates/arbitrate-tools/tests/bgjob.rs`: `manager_kill_startup_interleave_observable_readers_slot_retention_reaped_retry_and_races` |
-| **单所有者进程树与独立后代判据设计锚点**：`process_owner_task` 独占终止与 reap（自然退出提前 EOF 与超时双分支均必清理；Unix `waitid(WNOWAIT)`+`killpg`+`waitpid`+只读 `killpg(pgid, 0) == ESRCH` 并明示非特权 `setsid`/`setpgid` 边界；Windows `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`+`CREATE_SUSPENDED` 入 Job+先 `TerminateJobObject`/`ActiveProcesses == 0` 再收管道）验收 ① 存活子+孙 `kill`/`shutdown`；② 直接子进程早退带**已关 stdio fd 的长期孙进程**（提前 EOF 分支）并用独立于管道的 `kill(grandchild_pid, 0) == ESRCH` / Job 校验后代退出；③ 孙进程占管触发读取超时后不卡死且读线程退出；④ 4 作业并发各自管道独立 EOF | `crates/arbitrate-tools/tests/bgjob.rs`: `single_owner_process_tree_independent_descendant_check_pipe_timeout_and_concurrent_eof` |
+| `bgjob_test.go`: `TestRing_*`, `TestManager_LaunchAndPoll`, `TestManager_ConcurrencyCap`, `TestManager_UnknownJob` | `crates/arbitrate-tools/tests/bgjob.rs`: `manual_launch_poll_ring_overflow_and_concurrency_cap` |
+| 前台 `ForegroundJob` 8 KiB 头部保留（65 KiB 重叠 `capture_gap_bytes() == 0` + >128 KiB 突发）与启动后立即 `shutdown()` | `crates/arbitrate-tools/tests/bgjob.rs`: `foreground_head_tail_preservation_65k_overlap_and_128k_burst`, `foreground_spawn_success_immediately_followed_by_shutdown_is_tracked_and_killed`, `adopt_uncleaned_transfers_process_tree_to_manager_cleanup_failed` |
+| `bgjob_test.go`: `TestManager_Wait_*`（全部 5 项） | `crates/arbitrate-tools/tests/bgjob.rs`: `manual_wait_exit_regex_timeout_cancel_and_bad_regex` |
+| `CleanupFailed` 槽位保留、启动/关闭交错、保留读任务句柄、Unix `LeaderReapedObserving` 零二次 `SIGKILL`、Windows 注入回滚故障、并发 `kill`/`finish`/`shutdown` | `crates/arbitrate-tools/tests/bgjob.rs`: `cleanup_failed_still_occupies_slot_until_retry_succeeds`, `kill_vs_finish_race_shutdown_running_only_and_concurrent_stress`; `crates/arbitrate-tools/src/bgjob.rs` (`mod tests`): `startup_and_shutdown_interleaving_waits_for_owner_cleanup`, `bounded_pipe_join_retains_unexited_handle_and_releases_slot_only_when_done`; `proc_unix.rs` (`mod tests::leader_reaped_observing_retry_sends_zero_second_sigkill`); `proc_windows.rs` (`mod tests::windows_spawn_fault_injection_assign_resume_and_rollback_timeout`) |
+| 单所有者进程树早退带关/开 stdio 孙进程独立 `kill(gc_pid, 0) == ESRCH` 验证 + 4 作业并发独立 EOF | `crates/arbitrate-tools/tests/bgjob.rs`: `unix_early_exit_leader_with_closed_stdio_and_open_stdio_grandchildren_are_reaped`, `four_concurrent_process_jobs_have_independent_pipe_eof` |
 
 ### 6. `internal/fsobserve`（22 项上游测试 + 句柄与三平台身份强化）
 
-| 上游测试 / 设计锚点 | 目标 Rust 验收位置与用例映射 |
+| 上游测试 / 设计锚点 | 实际 Rust 验收位置与用例映射 |
 |---|---|
-| `fsobserve_test.go`: `TestCheck_NewFileIsAlwaysAllowed` 等 15 项核心矩阵 | `crates/arbitrate-tools/tests/fsobserve.rs`: `observe_elided_stale_forget_explain_and_opt_store_matrix` |
-| `fsobserve_test.go`: `TestCheck_RenameOverIsDetected`（Unix `(dev, ino)` 与 Windows NTFS `GetFileInformationByHandle` `(volume_serial, file_index)` 同 size+mtime 替换；元数据无句柄/FAT 降级边界写入 §B1）, `TestCheck_InPlaceModificationStillDetected`, `TestStore_ConcurrentObserveAndCheck` | `crates/arbitrate-tools/tests/fsobserve.rs`: `rename_over_cross_platform_identity_and_concurrent_access` |
-| `fsobserve_test.go`: `TestPlan_*` (4 项) + `Token::matches`/`Decision::matches_file` 统一 fail-closed + 读后登记前替换回归（`observe_token`/`note_elided_token` 保持拒写 `Stale`） | `crates/arbitrate-tools/tests/fsobserve.rs`: `plan_decision_handle_matches_and_post_read_replacement_regression` |
+| `fsobserve_test.go`: `TestCheck_*` 核心矩阵、`TestPlan_*`、`TestExplain_*`、`Token::matches` fail-closed | `crates/arbitrate-tools/tests/fsobserve.rs`: `basic_lifecycle_new_unseen_observed_stale_elided_forget_and_explain` |
+| 读后登记前替换回归（句柄绑定 `observe_token`） | `crates/arbitrate-tools/tests/fsobserve.rs`: `handle_bound_observe_token_catches_swap_between_read_and_register` |
+| `fsobserve_test.go`: `TestCheck_RenameOverIsDetected`（Unix `(dev, ino)` 与 Windows NTFS `GetFileInformationByHandle` 同 size+mtime 替换） | `crates/arbitrate-tools/tests/fsobserve.rs`: `same_size_same_mtime_rename_over_is_detected` |
+| `fsobserve_test.go`: `TestStore_ConcurrentObserveAndCheck`（20 线程并发） | `crates/arbitrate-tools/tests/fsobserve.rs`: `twenty_thread_concurrent_observe_and_check` |
 
-### 7. `internal/lspclient`（20 项上游测试 + 冷启动任务隔离与排干超时断连强化）
+### 7. `internal/lspclient`（20 项上游测试 + 统一批次 `Closing` 与全链路强化）
 
-| 上游测试 / 设计锚点 | 目标 Rust 验收位置与用例映射 |
+| 上游测试 / 设计锚点 | 实际 Rust 验收位置与用例映射 |
 |---|---|
-| `framing_test.go`: `TestFraming_RoundTrip`, `ToleratesExtraHeaders`, `MissingContentLength` + 8 KiB 行上限/64 头上限/64 MiB 帧上限/冲突重复头/EOF 映射 `Closed` | `crates/arbitrate-tools/tests/lspclient.rs`: `framing_roundtrip_extra_headers_missing_and_limits` |
-| `client_test.go`: 全部 9 项 + `CallOptions` 区分超时与取消 + RAII `PendingGuard` + CAS+RAII 原子字节预算并发多生产者满队不超 16 MiB 且回收归零 + `close()` 显式 reap | `crates/arbitrate-tools/tests/lspclient.rs`: `client_handshake_demux_cancel_concurrent_bounded_queue_and_reap` |
-| `manager_test.go`: 全部 8 项 + 并发冷启动零踩踏 + 关闭后拒启 `Closed` + 会话保持开启时冷启动超时/`initialize` 失败由不可中止的 `coordinator_task` 立即回收已创建子进程并干净重启同语言 + 挂起 launcher（含 `LaunchHandle::spawn_server` 同步创建临界区瞬间触发 `shutdown()`/`abort()` 的“进程已创建、登记尚未完成”窗口）100% 同步登记并由 `coordinator_task` 完整回收 + 独立可重试 `reaper_task` 共享回收结果屏障（排干超时并发 `shutdown()`、首个 `close()` 等待者被取消后 `shutdown()` 仍等到真实回收完成）+ **统一批次 `EntryState::Closing { batch_id, attempts }` 与多交错场景（同语言不同 URI B 共同等待本批绝不启第二个进程；第 1 批失败提交前新查询与 `shutdown()` 均共享结果零偷跑；`shutdown()` 先看到 `Ready` 优雅退出后重读复用第 1 批；双客户端批量重试一成一败时并发查询与关闭共享同一 `batch_id` 结果且管理器仅保留失败者、剔除成功者）** + `CloseFailed` 后管理器全链路（冷启动失败与排干超时双路径：保权于 `EntryState::CleanupFailed`；解除故障后 `references` 先重试回收再重启、`Manager::shutdown()` 首次返非空 `Vec` 并在重试回收后返空 `Vec`） + 同 URI 取消后延迟旧请求双场景与不同 URI 并发屏障 | `crates/arbitrate-tools/tests/lspclient.rs`: `manager_cold_start_sync_track_batch_closing_partial_retry_and_shutdown_reread` |
-| 强化锚点：`path_to_uri`/`uri_to_path`（Unix + Windows 盘符/`\\?\UNC\`/`localhost`/`%3A`/中文 UTF-8 `%HH` 单趟往返）与真实子进程 `childenv`（含值内 `=`）清洗验证 | `crates/arbitrate-tools/tests/lspclient.rs`: `uri_roundtrip_cross_platform_and_childenv_sanitization` |
+| `framing_test.go` + 有界行/头/帧上限/冲突重复头/EOF 映射 `Closed` | `crates/arbitrate-tools/tests/lspclient.rs`: `framing_roundtrip_extra_headers_missing_and_limits` |
+| `client_test.go` + 16 MiB 有界写队列 + 首个 `close()` 等待者取消后独立 `reaper_task` 屏障 | `crates/arbitrate-tools/tests/lspclient.rs`: `client_handshake_bounded_queue_and_first_waiter_cancel_reaper_barrier` |
+| `manager_test.go` + 冷启动失败回收重启 + 挂起 launcher `coordinator_task` 回收 + 同 URI 取消排干复用与 `ClosedBeforeSend` 重选 + 统一批次 `EntryState::Closing { batch_id, attempts }`（同语言不同 URI 等待 + 双客户端一成一败部分重试仅保留失者）+ `shutdown()` 优雅等待后重读复用并发批次 + 并发冷启动单次启动与关闭后拒启 | `crates/arbitrate-tools/tests/lspclient.rs`: `manager_cold_start_init_fail_reaps_and_allows_immediate_restart`, `manager_hanging_launcher_tracked_client_reaped_by_coordinator_on_shutdown`, `manager_same_uri_cancel_drain_grace_reuse_and_timeout_reselect_closed_before_send`, `manager_unified_batch_closing_prevents_second_launch_and_handles_partial_dual_client_retry`, `manager_shutdown_rereads_entry_after_graceful_wait_and_reuses_drain_closing_batch`, `manager_concurrent_cold_start_single_launch_different_uris_parallel_and_post_shutdown_closed` |
+| 强化锚点：`path_to_uri`/`uri_to_path` 跨平台 UTF-8 往返与真实子进程 `childenv`（含值内 `=`）清洗验证 | `crates/arbitrate-tools/tests/lspclient.rs`: `uri_roundtrip_and_language_detection`, `real_subprocess_childenv_sanitization_and_value_with_equals` |
