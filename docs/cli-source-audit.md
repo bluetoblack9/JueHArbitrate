@@ -1,6 +1,6 @@
 # CLI Source Coverage Audit — Task 11 (M0.2)
 
-Upstream reference: `/Users/deep/Documents/workspaceB/openC/seek`, pinned commit
+Upstream reference: `../workspaceB/openC/seek`, `main` branch, pinned commit
 `cb27b90d2979f5f840526100b28ade586d034df9` (READ-ONLY).
 
 Method: **static source reading only**. No Go code was compiled, run, or tested; no Go

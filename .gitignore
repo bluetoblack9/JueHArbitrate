@@ -30,5 +30,8 @@
 .DS_Store
 Thumbs.db
 
+# 本地机器上游只读参考路径覆盖（不入仓）
+/UPSTREAM-REFERENCE.local.txt
+
 # 注意：Cargo.lock 必须提交（binary 项目，--locked 构建），不忽略。
 # assets/、reference/upstream/、tests/fixtures/ 是审计链 part，全部提交，不忽略。
