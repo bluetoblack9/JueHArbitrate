@@ -28,7 +28,7 @@ pub(crate) type DrainTimeoutHook =
     Arc<dyn Fn(Arc<Client>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 enum ChildReaper {
-    Subprocess(Child),
+    Subprocess(Box<Child>),
     Custom(CustomReaperFn),
 }
 
@@ -312,7 +312,7 @@ impl Client {
         Ok(Self::from_parts(
             stdout,
             stdin,
-            Some(ChildReaper::Subprocess(child)),
+            Some(ChildReaper::Subprocess(Box::new(child))),
         ))
     }
 

@@ -2243,7 +2243,7 @@ mod windows_fs {
         };
         let start = path_base.saturating_add(sub_offset);
         let end = start.saturating_add(sub_len);
-        if end > len || (sub_len % 2) != 0 {
+        if end > len || !sub_len.is_multiple_of(2) {
             return Err(PermissionError::denied("invalid reparse target bounds"));
         }
         let wide: Vec<u16> = buf[start..end]

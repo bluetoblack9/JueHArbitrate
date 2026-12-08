@@ -502,7 +502,7 @@ fn spawn_inner(spec: &SpawnSpec, fault: SpawnFault) -> Result<ProcessTree, Spawn
         });
     }
 
-    let mut si_ex = StartupInfoExW {
+    let si_ex = StartupInfoExW {
         startup_info: StartupInfoW {
             cb: std::mem::size_of::<StartupInfoExW>() as u32,
             dw_flags: STARTF_USESTDHANDLES,
@@ -536,7 +536,7 @@ fn spawn_inner(spec: &SpawnSpec, fault: SpawnFault) -> Result<ProcessTree, Spawn
                 .as_mut()
                 .map_or(ptr::null_mut(), |v| v.as_mut_ptr().cast::<c_void>()),
             cwd_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
-            &mut si_ex.startup_info,
+            &si_ex.startup_info,
             &mut pi,
         )
     };

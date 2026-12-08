@@ -208,14 +208,22 @@ async fn foreground_head_tail_preservation_65k_overlap_and_128k_burst() {
 
     // 1. 65 KiB output: 8 KiB head + 64 KiB tail overlap -> capture_gap_bytes() == 0
     #[cfg(unix)]
-    let script_65k =
-        r#"awk 'BEGIN { printf "HEAD65K:"; for(i=0;i<66544;i++) printf "A"; printf ":TAIL65K" }'"#;
+    let spec_65k = shell_spec(
+        r#"awk 'BEGIN { printf "HEAD65K:"; for(i=0;i<66544;i++) printf "A"; printf ":TAIL65K" }'"#,
+    );
     #[cfg(windows)]
-    let script_65k = r#"powershell -NoProfile -Command "$s='HEAD65K:'+('A'*66544)+':TAIL65K'; [Console]::Out.Write($s)""#;
+    let spec_65k = SpawnSpec {
+        program: PathBuf::from("powershell.exe"),
+        args: vec![
+            "-NoProfile".into(),
+            "-Command".into(),
+            "$s='HEAD65K:'+('A'*66544)+':TAIL65K'; [Console]::Out.Write($s)".into(),
+        ],
+        cwd: None,
+        env: None,
+    };
 
-    let fg1 = m
-        .spawn_foreground("burst-65k", &shell_spec(script_65k))
-        .unwrap();
+    let fg1 = m.spawn_foreground("burst-65k", &spec_65k).unwrap();
     let wr1 = fg1.wait(Some(Duration::from_secs(10)), None).await.unwrap();
     assert_eq!(
         wr1.status,
@@ -235,14 +243,22 @@ async fn foreground_head_tail_preservation_65k_overlap_and_128k_burst() {
 
     // 2. > 128 KiB burst BEFORE any poll()/wait() still preserves first 8 KiB head + last 64 KiB tail
     #[cfg(unix)]
-    let script_128k =
-        r#"awk 'BEGIN { printf "HEAD128:"; for(i=0;i<140000;i++) printf "B"; printf ":TAIL128" }'"#;
+    let spec_128k = shell_spec(
+        r#"awk 'BEGIN { printf "HEAD128:"; for(i=0;i<140000;i++) printf "B"; printf ":TAIL128" }'"#,
+    );
     #[cfg(windows)]
-    let script_128k = r#"powershell -NoProfile -Command "$s='HEAD128:'+('B'*140000)+':TAIL128'; [Console]::Out.Write($s)""#;
+    let spec_128k = SpawnSpec {
+        program: PathBuf::from("powershell.exe"),
+        args: vec![
+            "-NoProfile".into(),
+            "-Command".into(),
+            "$s='HEAD128:'+('B'*140000)+':TAIL128'; [Console]::Out.Write($s)".into(),
+        ],
+        cwd: None,
+        env: None,
+    };
 
-    let fg2 = m
-        .spawn_foreground("burst-128k", &shell_spec(script_128k))
-        .unwrap();
+    let fg2 = m.spawn_foreground("burst-128k", &spec_128k).unwrap();
     // Wait without polling first so ring overflows well before first read
     let wr2 = fg2.wait(Some(Duration::from_secs(10)), None).await.unwrap();
     assert_eq!(wr2.status, Status::Exited);
