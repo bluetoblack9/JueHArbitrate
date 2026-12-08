@@ -1090,3 +1090,88 @@ async fn validation_display_utf8_truncation_and_concurrent_policy_updates() {
         h.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn approve_prepared_path_uses_prepared_physical_target_and_rejects_reanchor_aba() {
+    let cwd1 = TempDirGuard::new("prep-target-cwd1");
+    let cwd2 = TempDirGuard::new("prep-target-cwd2");
+    let outside = TempDirGuard::new("prep-target-outside");
+
+    let secret = outside.path().join("secret.txt");
+    fs::write(&secret, b"top-secret").unwrap();
+    let innocent = cwd1.path().join("innocent.txt");
+    fs::write(&innocent, b"harmless").unwrap();
+
+    // 1. Mismatched action.path vs PreparedTarget: approval callback, destructive hook,
+    //    and auto-deny error MUST all display PreparedTarget::physical(), NOT action.path.
+    let cb = RecordingApproval::new(ApprovalDecision::AllowOnce);
+    let seen_hook_path: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    let seen_hook_path_c = Arc::clone(&seen_hook_path);
+
+    let p = Policy::new(cwd1.path(), Preference::Ask).unwrap();
+    p.set_approval_callback(Some(Arc::clone(&cb) as Arc<dyn ApprovalCallback>));
+    p.set_on_destructive(Some(Arc::new(move |act: &Action| {
+        *seen_hook_path_c.lock().unwrap() = act.path.clone();
+    })));
+
+    let target = p.prepare_path(&secret).unwrap();
+    assert!(!target.within_cwd());
+    let mismatched_action = action_path(Kind::Write, &innocent);
+    p.approve_prepared_path(&target, &mismatched_action)
+        .await
+        .unwrap();
+
+    let expected_phys = target.physical().to_path_buf();
+    let req = cb.last_request().expect("approval callback must be called");
+    assert_eq!(
+        req.path.as_deref(),
+        Some(expected_phys.as_path()),
+        "approval callback must receive PreparedTarget::physical(), never caller's mismatched action.path"
+    );
+    assert!(
+        req.summary.contains(&expected_phys.display().to_string())
+            && !req.summary.contains("innocent.txt"),
+        "approval summary must cite PreparedTarget::physical(), got: {}",
+        req.summary
+    );
+    assert_eq!(
+        seen_hook_path.lock().unwrap().as_deref(),
+        Some(expected_phys.as_path()),
+        "destructive hook must observe PreparedTarget::physical()"
+    );
+
+    // Without approval callback, denial message must also cite PreparedTarget::physical().
+    let p_deny = Policy::new(cwd1.path(), Preference::Ask).unwrap();
+    let target_deny = p_deny.prepare_path(&secret).unwrap();
+    let err = p_deny
+        .approve_prepared_path(&target_deny, &mismatched_action)
+        .await
+        .unwrap_err();
+    let err_text = err.to_string();
+    assert!(
+        err_text.contains(&target_deny.physical().display().to_string()),
+        "denial error must report PreparedTarget::physical(), got: {err_text}"
+    );
+    assert!(
+        !err_text.contains("innocent.txt"),
+        "denial error must not display mismatched caller path, got: {err_text}"
+    );
+
+    // 2. ABA reanchor (cwd1 -> cwd2 -> cwd1) after prepare_path must fail closed
+    //    because cwd_generation is checked under the same read lock as policy snapshot.
+    let p_aba = Policy::new(cwd1.path(), Preference::Ask).unwrap();
+    let target_in = p_aba.prepare_path(&innocent).unwrap();
+    assert!(target_in.within_cwd());
+    p_aba.reanchor(cwd2.path()).unwrap();
+    p_aba.reanchor(cwd1.path()).unwrap();
+    let err_aba = p_aba
+        .approve_prepared_path(&target_in, &action_path(Kind::Write, &innocent))
+        .await
+        .unwrap_err();
+    assert!(
+        err_aba
+            .to_string()
+            .contains("working directory changed after prepare_path"),
+        "ABA reanchor must fail closed, got: {err_aba}"
+    );
+}

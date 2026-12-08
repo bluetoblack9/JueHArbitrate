@@ -498,6 +498,18 @@ impl Client {
         }
     }
 
+    /// Enqueues a best-effort synchronous `$/cancelRequest` notification (no `.await`).
+    fn enqueue_cancel_request(&self, id: i64) {
+        let obj = json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": id }
+        });
+        if let Ok(body) = serde_json::to_vec(&obj) {
+            let _ = self.inner.enqueue_body(&body);
+        }
+    }
+
     /// Sends a JSON-RPC notification without expecting a response.
     pub async fn notify(
         &self,
@@ -639,61 +651,134 @@ impl Client {
             "position": pos,
             "context": { "includeDeclaration": include_decl }
         });
-        let (id, mut rx, mut pending_guard) =
-            self.send_request("textDocument/references", params)?;
+        let (id, rx, pending_guard) = self.send_request("textDocument/references", params)?;
+
+        struct InFlightDrainGuard {
+            client: Arc<Client>,
+            id: i64,
+            rx: Option<oneshot::Receiver<Result<Value, LspError>>>,
+            pending_guard: Option<PendingGuard>,
+            uri_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+            on_drain_timeout: Option<DrainTimeoutHook>,
+            armed: bool,
+        }
+
+        impl InFlightDrainGuard {
+            fn disarm(&mut self, disarm_pending: bool) {
+                self.armed = false;
+                if disarm_pending {
+                    if let Some(mut pg) = self.pending_guard.take() {
+                        pg.disarm();
+                    }
+                } else {
+                    drop(self.pending_guard.take());
+                }
+                drop(self.rx.take());
+                drop(self.uri_guard.take());
+            }
+
+            fn spawn_drain(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.armed = false;
+                self.client.enqueue_cancel_request(self.id);
+
+                let client_arc = Arc::clone(&self.client);
+                let rx = self.rx.take();
+                let pending_guard = self.pending_guard.take();
+                let uri_guard = self.uri_guard.take();
+                let on_drain_timeout = self.on_drain_timeout.take();
+                let grace = Duration::from_millis(
+                    client_arc
+                        .inner
+                        .cancel_drain_grace_ms
+                        .load(Ordering::Relaxed),
+                );
+
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let mut closed_rx = client_arc.inner.closed_tx.subscribe();
+                        let drained = match rx {
+                            Some(mut rx) => tokio::select! {
+                                _ = &mut rx => true,
+                                _ = async {
+                                    loop {
+                                        if *closed_rx.borrow_and_update() {
+                                            break;
+                                        }
+                                        if closed_rx.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } => true,
+                                _ = tokio::time::sleep(grace) => false,
+                            },
+                            None => true,
+                        };
+                        drop(pending_guard);
+                        if !drained && client_arc.is_alive() {
+                            if let Some(hook) = on_drain_timeout {
+                                hook(Arc::clone(&client_arc)).await;
+                            } else {
+                                let _ = client_arc.begin_close().wait().await;
+                            }
+                        }
+                        // Release per-URI mutex ONLY AFTER drain succeeds or stale close commits!
+                        drop(uri_guard);
+                    });
+                } else {
+                    drop(pending_guard);
+                    let _ = client_arc.begin_close();
+                    drop(uri_guard);
+                }
+            }
+        }
+
+        impl Drop for InFlightDrainGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.spawn_drain();
+                }
+            }
+        }
+
+        let mut drain_guard = InFlightDrainGuard {
+            client: Arc::clone(self),
+            id,
+            rx: Some(rx),
+            pending_guard: Some(pending_guard),
+            uri_guard: Some(uri_guard),
+            on_drain_timeout,
+            armed: true,
+        };
 
         let call_opts = CallOptions {
             timeout: remaining_from(deadline),
             cancel: opts.cancel.clone(),
         };
-        match self.await_response_mut(&mut rx, &call_opts).await {
+        let rx_ref = drain_guard.rx.as_mut().expect("in-flight rx present");
+        match self.await_response_mut(rx_ref, &call_opts).await {
             Ok(raw) => {
-                pending_guard.disarm();
-                drop(uri_guard);
+                drain_guard.disarm(true);
                 decode_locations(raw)
             }
             Err(err @ (LspError::Cancelled | LspError::Timeout)) => {
-                // Best-effort standard LSP $/cancelRequest notification.
-                let _ = self
-                    .notify(
-                        "$/cancelRequest",
-                        json!({ "id": id }),
-                        &CallOptions::default(),
-                    )
-                    .await;
-                let grace =
-                    Duration::from_millis(self.inner.cancel_drain_grace_ms.load(Ordering::Relaxed));
-                let client_arc = Arc::clone(self);
-                tokio::spawn(async move {
-                    let mut closed_rx = client_arc.inner.closed_tx.subscribe();
-                    let drained = tokio::select! {
-                        _ = &mut rx => true,
-                        _ = async {
-                            loop {
-                                if *closed_rx.borrow_and_update() {
-                                    break;
-                                }
-                                if closed_rx.changed().await.is_err() {
-                                    break;
-                                }
-                            }
-                        } => true,
-                        _ = tokio::time::sleep(grace) => false,
-                    };
-                    drop(pending_guard);
-                    if !drained && client_arc.is_alive() {
-                        if let Some(hook) = on_drain_timeout {
-                            hook(Arc::clone(&client_arc)).await;
-                        } else {
-                            let _ = client_arc.begin_close().wait().await;
-                        }
-                    }
-                    // Release per-URI mutex ONLY AFTER drain succeeds or stale close commits!
-                    drop(uri_guard);
-                });
+                drain_guard.spawn_drain();
                 Err(err)
             }
-            Err(err) => Err(err),
+            Err(err @ LspError::Rpc { .. }) => {
+                drain_guard.disarm(true);
+                Err(err)
+            }
+            Err(err) => {
+                if self.is_alive() {
+                    drain_guard.spawn_drain();
+                } else {
+                    drain_guard.disarm(false);
+                }
+                Err(err)
+            }
         }
     }
 
@@ -880,16 +965,17 @@ async fn run_reaper_task(
 
     let outcome: Result<(), String> = {
         let mut child_slot = inner.child.lock().await;
-        if let Some(mut reaper) = child_slot.take() {
-            let res = match &mut reaper {
+        if let Some(reaper) = child_slot.as_mut() {
+            let res = match reaper {
                 ChildReaper::Subprocess(child) => {
                     child.kill().await.map_err(|e| format!("child.kill: {e}"))
                 }
                 ChildReaper::Custom(func) => func().await,
             };
-            if res.is_err() {
-                // Retain child/reaper ownership on CloseFailed so subsequent rounds can retry!
-                *child_slot = Some(reaper);
+            if res.is_ok() {
+                // Only release child/reaper ownership once reap is confirmed successful;
+                // errors AND panics retain `Some(reaper)` in `child_slot` for retries.
+                *child_slot = None;
             }
             res
         } else {

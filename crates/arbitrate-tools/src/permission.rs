@@ -261,8 +261,7 @@ pub struct PreparedTarget {
     phys_root: Option<PathBuf>,
     within_cwd: bool,
     cwd_snapshot: PathBuf,
-    #[allow(dead_code)]
-    generation: u64,
+    cwd_generation: u64,
     anchor: TargetAnchor,
 }
 
@@ -359,6 +358,7 @@ struct PolicyState {
     pre_approved: bool,
     always_allow: HashSet<Kind>,
     generation: u64,
+    cwd_generation: u64,
 }
 
 /// Thread-safe, two-axis permission policy for an agent or subagent session.
@@ -396,6 +396,7 @@ impl Policy {
                 pre_approved: false,
                 always_allow: HashSet::new(),
                 generation: 0,
+                cwd_generation: 0,
             }),
         })
     }
@@ -406,6 +407,7 @@ impl Policy {
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
         guard.cwd = abs;
         guard.generation = guard.generation.wrapping_add(1);
+        guard.cwd_generation = guard.cwd_generation.wrapping_add(1);
         Ok(())
     }
 
@@ -512,34 +514,29 @@ impl Policy {
         if raw.as_os_str().is_empty() {
             return Err(PermissionError::denied("path cannot be empty"));
         }
-        let (cwd_snapshot, generation) = {
+        let (cwd_snapshot, cwd_generation) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            (guard.cwd.clone(), guard.generation)
+            (guard.cwd.clone(), guard.cwd_generation)
         };
 
         let abs_target = join_against_cwd(&cwd_snapshot, raw)?;
-        platform_prepare_path(&cwd_snapshot, &abs_target, generation)
+        platform_prepare_path(&cwd_snapshot, &abs_target, cwd_generation)
     }
 
     /// Phase 2: runs the full permission decision against an already-prepared target.
     ///
-    /// Fails closed if [`Policy::reanchor`] moved `cwd` after `prepare_path`.
+    /// Always derives the evaluated/displayed file path from `target.physical()`,
+    /// and validates `cwd` atomically under the same policy read lock as the
+    /// decision snapshot so a concurrent [`Policy::reanchor`] cannot mix an old
+    /// `within_cwd` boundary with a new policy snapshot.
     pub async fn approve_prepared_path(
         &self,
         target: &PreparedTarget,
         action: &Action,
     ) -> Result<(), PermissionError> {
-        let current_cwd = self.cwd();
-        if current_cwd != target.cwd_snapshot {
-            return Err(PermissionError::denied(
-                "working directory changed after prepare_path",
-            ));
-        }
         let mut effective = action.clone();
-        if effective.path.is_none() {
-            effective.path = Some(target.physical.clone());
-        }
-        self.evaluate(&effective, Some(target.within_cwd)).await
+        effective.path = Some(target.physical.clone());
+        self.evaluate(&effective, Some(target)).await
     }
 
     /// Convenience single-phase wrapper combining [`Policy::prepare_path`] and
@@ -607,6 +604,7 @@ impl Policy {
                 pre_approved: false,
                 always_allow: HashSet::new(),
                 generation: 0,
+                cwd_generation: 0,
             }),
         })
     }
@@ -633,9 +631,10 @@ impl Policy {
     async fn evaluate(
         &self,
         action: &Action,
-        precomputed_within_cwd: Option<bool>,
+        prepared: Option<&PreparedTarget>,
     ) -> Result<(), PermissionError> {
-        // Snapshot mutable policy state under read lock and release before any I/O or `.await`.
+        // Validate prepared target cwd & snapshot mutable policy state under ONE read lock
+        // and release before any I/O or `.await`.
         let (
             pref,
             workflow,
@@ -647,6 +646,14 @@ impl Policy {
             generation,
         ) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(target) = prepared
+                && (guard.cwd != target.cwd_snapshot
+                    || guard.cwd_generation != target.cwd_generation)
+            {
+                return Err(PermissionError::denied(
+                    "working directory changed after prepare_path",
+                ));
+            }
             (
                 guard.pref,
                 guard.workflow,
@@ -658,6 +665,7 @@ impl Policy {
                 guard.generation,
             )
         };
+        let precomputed_within_cwd = prepared.map(|t| t.within_cwd);
 
         // 0. ReadOnly bash short-circuit (mirrors upstream step 0).
         if action.kind == Kind::Bash && action.read_only {
@@ -1099,9 +1107,9 @@ fn platform_file_id(_file: &File, meta: &std::fs::Metadata) -> io::Result<(u64, 
 fn platform_prepare_path(
     cwd: &Path,
     abs_target: &Path,
-    generation: u64,
+    cwd_generation: u64,
 ) -> Result<PreparedTarget, PermissionError> {
-    unix_fs::prepare_path(cwd, abs_target, generation)
+    unix_fs::prepare_path(cwd, abs_target, cwd_generation)
 }
 
 #[cfg(unix)]
@@ -1483,7 +1491,7 @@ mod unix_fs {
             phys_root: Some(phys_root),
             within_cwd,
             cwd_snapshot: cwd.to_path_buf(),
-            generation,
+            cwd_generation: generation,
             anchor: TargetAnchor {
                 dir_fd: target_walk.dir_fd,
                 tail: target_walk.tail,
@@ -1814,9 +1822,9 @@ fn platform_file_id(file: &File, _meta: &std::fs::Metadata) -> io::Result<(u64, 
 fn platform_prepare_path(
     cwd: &Path,
     abs_target: &Path,
-    generation: u64,
+    cwd_generation: u64,
 ) -> Result<PreparedTarget, PermissionError> {
-    windows_fs::prepare_path(cwd, abs_target, generation)
+    windows_fs::prepare_path(cwd, abs_target, cwd_generation)
 }
 
 #[cfg(windows)]
@@ -2437,7 +2445,7 @@ mod windows_fs {
             phys_root: Some(phys_root),
             within_cwd,
             cwd_snapshot: cwd.to_path_buf(),
-            generation,
+            cwd_generation: generation,
             anchor: TargetAnchor {
                 dir_handle: target_walk.dir_handle,
                 tail: target_walk.tail,

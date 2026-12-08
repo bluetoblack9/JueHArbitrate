@@ -57,7 +57,7 @@ impl PipeReader {
                 )
             };
             if n > 0 {
-                job.write_output(&buf[..n as usize]);
+                job.append_output_internal(&buf[..n as usize]);
             } else if n == 0 {
                 break;
             } else {
@@ -101,8 +101,20 @@ fn make_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UnixTreePhase {
-    Live { pid: i32, pgid: i32 },
-    LeaderReapedObserving { pgid: i32 },
+    Live {
+        pid: i32,
+        pgid: i32,
+    },
+    /// Irreversible no-signal phase entered BEFORE submitting `waitpid(pid)`.
+    /// Even if awaiting `reap_join` is cancelled, retries and `Drop` will never
+    /// send `SIGKILL` to `pgid` again.
+    ReapingLeader {
+        pid: i32,
+        pgid: i32,
+    },
+    LeaderReapedObserving {
+        pgid: i32,
+    },
     Clean,
 }
 
@@ -113,9 +125,17 @@ pub struct ProcessTree {
     stderr: Option<PipeReader>,
     waiter_rx: Option<oneshot::Receiver<io::Result<i32>>>,
     waiter_join: Option<tokio::task::JoinHandle<()>>,
+    reap_join: Option<tokio::task::JoinHandle<Result<(), String>>>,
     descendant_timeout: Duration,
     #[cfg(test)]
     sigkill_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    reap_pause: Option<
+        Box<(
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        )>,
+    >,
 }
 
 impl std::fmt::Debug for ProcessTree {
@@ -180,9 +200,12 @@ impl ProcessTree {
             stderr: Some(PipeReader { fd: err_r }),
             waiter_rx: None,
             waiter_join: None,
+            reap_join: None,
             descendant_timeout: DESCENDANT_EXIT_TIMEOUT,
             #[cfg(test)]
             sigkill_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            reap_pause: None,
         })
     }
 
@@ -224,11 +247,13 @@ impl ProcessTree {
     }
 
     /// Exclusively terminates and verifies process-group cleanup with an irreversible
-    /// `leader_reaped` transition.
+    /// no-signal transition BEFORE `waitpid(pid)` is submitted.
     ///
     /// Destructive `killpg(pgid, SIGKILL)` is ONLY ever sent while in `Live` phase
-    /// (before the leader is reaped). Once reaped (`LeaderReapedObserving`), all future
-    /// retries perform ONLY read-only `killpg(pgid, 0) == ESRCH` polling.
+    /// (before `waitpid` is submitted). Once `ReapingLeader` or `LeaderReapedObserving`
+    /// is entered, retries and `Drop` NEVER send `SIGKILL` to `pgid`: retries first
+    /// await the preserved `reap_join` handle until leader reap completes, then perform
+    /// ONLY read-only `killpg(pgid, 0) == ESRCH` polling.
     pub async fn terminate_and_verify_reap(&mut self) -> Result<(), String> {
         match self.phase {
             UnixTreePhase::Clean => return Ok(()),
@@ -236,25 +261,57 @@ impl ProcessTree {
                 self.send_sigkill_pgid(pid, pgid)?;
 
                 // Ensure leader has entered zombie state (waitid WNOWAIT) before second killpg.
-                if let Some(join) = self.waiter_join.take() {
-                    let _ = join.await;
-                    self.waiter_rx = None;
-                } else {
-                    let _ = tokio::task::spawn_blocking(move || waitid_nowait(pid)).await;
+                // Preserve waiter_join across cancellation so we don't leak extra blocking tasks.
+                if self.waiter_join.is_none() {
+                    let (tx, rx) = oneshot::channel();
+                    let join = tokio::task::spawn_blocking(move || {
+                        let res = waitid_nowait(pid);
+                        let _ = tx.send(res);
+                    });
+                    self.waiter_rx = Some(rx);
+                    self.waiter_join = Some(join);
                 }
+                if let Some(join) = self.waiter_join.as_mut() {
+                    let _ = join.await;
+                }
+                self.waiter_join = None;
+                self.waiter_rx = None;
 
                 // Second killpg while leader is still unreaped zombie closes fork race window.
                 self.send_sigkill_pgid(pid, pgid)?;
 
-                // Reap the leader via waitpid(pid).
-                tokio::task::spawn_blocking(move || reap_pid(pid))
-                    .await
-                    .map_err(|e| format!("reap join failed: {e}"))??;
-
-                // Irreversible phase transition: no destructive signals ever again for `pgid`.
-                self.phase = UnixTreePhase::LeaderReapedObserving { pgid };
+                // Enter irreversible no-signal phase BEFORE submitting waitpid(pid) so
+                // cancellation while awaiting `reap_join` can never cause a retry or Drop
+                // to SIGKILL a potentially reused PGID.
+                self.phase = UnixTreePhase::ReapingLeader { pid, pgid };
+                #[cfg(test)]
+                let pause = self.reap_pause.take();
+                self.reap_join = Some(tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    if let Some(pause) = pause {
+                        let (entered_tx, release_rx) = *pause;
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv();
+                    }
+                    reap_pid(pid)
+                }));
             }
-            UnixTreePhase::LeaderReapedObserving { .. } => {}
+            UnixTreePhase::ReapingLeader { .. } | UnixTreePhase::LeaderReapedObserving { .. } => {}
+        }
+
+        if let UnixTreePhase::ReapingLeader { pid, pgid } = self.phase {
+            if self.reap_join.is_none() {
+                self.reap_join = Some(tokio::task::spawn_blocking(move || reap_pid(pid)));
+            }
+            // Await via `&mut` without taking first so cancellation preserves `reap_join`.
+            let join_res = self
+                .reap_join
+                .as_mut()
+                .expect("reap_join initialized")
+                .await;
+            self.reap_join = None;
+            join_res.map_err(|e| format!("reap join failed: {e}"))??;
+            self.phase = UnixTreePhase::LeaderReapedObserving { pgid };
         }
 
         if let UnixTreePhase::LeaderReapedObserving { pgid } = self.phase {
@@ -322,6 +379,8 @@ impl ProcessTree {
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         if let UnixTreePhase::Live { pid, pgid } = self.phase {
+            #[cfg(test)]
+            self.sigkill_count.fetch_add(1, Ordering::SeqCst);
             let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
             let mut status: libc::c_int = 0;
             let _ = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
@@ -435,5 +494,79 @@ mod tests {
             0,
             "LeaderReapedObserving must NEVER send SIGKILL on retry"
         );
+    }
+
+    #[tokio::test]
+    async fn cancel_during_reaping_leader_never_resends_sigkill_on_retry_or_drop() {
+        // Case 1: Cancel `terminate_and_verify_reap()` while `waitpid` blocking task is
+        // in flight -> phase is already ReapingLeader and reap_join is preserved ->
+        // background reap finishes -> retry transitions to Clean with ZERO new SIGKILLs.
+        let spec = SpawnSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "sleep 30".into()],
+            cwd: None,
+            env: None,
+        };
+        let mut tree = ProcessTree::spawn(&spec).unwrap();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        tree.reap_pause = Some(Box::new((entered_tx, release_rx)));
+        let kills = Arc::clone(&tree.sigkill_count);
+
+        let mut entered_rx = entered_rx;
+        tokio::select! {
+            _ = tree.terminate_and_verify_reap() => panic!("expected cancellation while reap is gated"),
+            _ = &mut entered_rx => {}
+        }
+
+        assert!(
+            matches!(tree.phase, UnixTreePhase::ReapingLeader { .. }),
+            "must enter ReapingLeader before waitpid runs: {:?}",
+            tree.phase
+        );
+        assert!(
+            tree.reap_join.is_some(),
+            "cancellation must preserve in-flight reap_join"
+        );
+        assert_eq!(kills.load(Ordering::SeqCst), 2);
+
+        // Allow background waitpid to finish reaping while nobody is awaiting it.
+        release_tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Retry awaits the preserved reap_join and reaches Clean with ZERO new SIGKILLs!
+        tree.terminate_and_verify_reap()
+            .await
+            .expect("retry after cancelled reap must reach Clean");
+        assert_eq!(tree.phase, UnixTreePhase::Clean);
+        assert_eq!(
+            kills.load(Ordering::SeqCst),
+            2,
+            "retry from ReapingLeader must NEVER send SIGKILL again"
+        );
+
+        // Case 2: Cancel in ReapingLeader and immediately Drop ProcessTree ->
+        // Drop must NEVER send SIGKILL to the potentially reused PGID.
+        let mut tree2 = ProcessTree::spawn(&spec).unwrap();
+        let (entered_tx2, mut entered_rx2) = oneshot::channel();
+        let (release_tx2, release_rx2) = std::sync::mpsc::channel();
+        tree2.reap_pause = Some(Box::new((entered_tx2, release_rx2)));
+        let kills2 = Arc::clone(&tree2.sigkill_count);
+
+        tokio::select! {
+            _ = tree2.terminate_and_verify_reap() => panic!("expected cancellation while reap is gated"),
+            _ = &mut entered_rx2 => {}
+        }
+        assert!(matches!(tree2.phase, UnixTreePhase::ReapingLeader { .. }));
+        assert_eq!(kills2.load(Ordering::SeqCst), 2);
+
+        drop(tree2);
+        assert_eq!(
+            kills2.load(Ordering::SeqCst),
+            2,
+            "Drop in ReapingLeader must NEVER send SIGKILL"
+        );
+        // Release background blocking thread so the test process exits cleanly without leaking zombies.
+        let _ = release_tx2.send(());
     }
 }

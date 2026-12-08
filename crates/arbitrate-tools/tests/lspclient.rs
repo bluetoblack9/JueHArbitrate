@@ -1254,3 +1254,147 @@ async fn manager_concurrent_cold_start_single_launch_different_uris_parallel_and
         LspError::Closed
     );
 }
+
+#[tokio::test]
+async fn aborted_references_task_drains_and_blocks_next_same_uri_did_close() {
+    // 1. Server ignores $/cancelRequest until manually released via ref_gate:
+    //    aborting query #1 mid-flight must STILL send $/cancelRequest and hold the per-URI
+    //    mutex until query #1 drains, preventing query #2 from sending didClose early!
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+
+    let cli = spawn_fake_lsp(
+        FakeServerBehavior {
+            ref_entered: Some(Arc::clone(&entered)),
+            ref_gate: Some(Arc::clone(&gate)),
+            seen_methods: Arc::clone(&seen),
+            ignore_cancel: true,
+            ..Default::default()
+        },
+        None,
+    );
+    cli.set_cancel_drain_grace(Duration::from_millis(500));
+    cli.initialize("file:///repo", &CallOptions::default())
+        .await
+        .unwrap();
+
+    let uri = "file:///repo/abort_drain.go";
+    let cli_q1 = Arc::clone(&cli);
+    let q1 = tokio::spawn(async move {
+        cli_q1
+            .sync_and_references(
+                uri,
+                "go",
+                "package main // v1",
+                Position {
+                    line: 0,
+                    character: 0,
+                },
+                true,
+                &CallOptions::default(),
+            )
+            .await
+    });
+
+    // Wait until server actually received request #1, then abort the task!
+    entered.notified().await;
+    q1.abort();
+    assert!(q1.await.unwrap_err().is_cancelled());
+
+    // Immediately launch query #2 on the SAME URI.
+    let cli_q2 = Arc::clone(&cli);
+    let q2 = tokio::spawn(async move {
+        cli_q2
+            .sync_and_references(
+                uri,
+                "go",
+                "package main // v2",
+                Position {
+                    line: 0,
+                    character: 0,
+                },
+                true,
+                &CallOptions::default(),
+            )
+            .await
+    });
+
+    // Give drain task & q2 time to run: $/cancelRequest must be sent, but NO didClose yet!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    {
+        let log = seen.lock().unwrap();
+        assert!(
+            log.iter().any(|(m, _)| m == "$/cancelRequest"),
+            "aborted request must still emit $/cancelRequest; seen={log:?}"
+        );
+        assert!(
+            !log.iter().any(|(m, _)| m == "textDocument/didClose"),
+            "query #2 must NOT send didClose before aborted query #1 finishes draining; seen={log:?}"
+        );
+    }
+
+    // Release reply for query #1 (and allow query #2 to complete): drain completes and q2 succeeds!
+    gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    gate.notify_one();
+
+    let locs = tokio::time::timeout(Duration::from_secs(2), q2)
+        .await
+        .expect("q2 should complete after q1 drains")
+        .unwrap()
+        .unwrap();
+    assert_eq!(locs.len(), 1);
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m == "textDocument/didClose"),
+        "didClose should run once drain releases the per-URI mutex"
+    );
+
+    cli.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn reaper_panic_retains_reaper_for_subsequent_retry() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+
+    let reaper: CustomReaperFn = Arc::new(move || {
+        let n = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+        Box::pin(async move {
+            match n {
+                1 => panic!("simulated reaper panic"),
+                2 => Err("process still alive on 2nd attempt".into()),
+                _ => Ok(()),
+            }
+        })
+    });
+
+    let cli = spawn_fake_lsp(FakeServerBehavior::default(), Some(reaper));
+
+    // Attempt 1: reaper panics -> CloseFailed, reaper MUST stay retained in child_slot.
+    let err1 = cli.close().await.unwrap_err();
+    assert!(
+        matches!(err1, LspError::CloseFailed(_)),
+        "expected CloseFailed on panic, got {err1:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Attempt 2: MUST invoke reaper again (NOT falsely return Ok(())!), returning real error.
+    let err2 = cli.close().await.unwrap_err();
+    assert!(
+        matches!(err2, LspError::CloseFailed(ref msg) if msg.contains("still alive")),
+        "expected CloseFailed from 2nd reaper attempt, got {err2:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Attempt 3: reaper succeeds and releases ownership.
+    cli.close().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Attempt 4: already closed, reaper is NOT called again.
+    cli.close().await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}

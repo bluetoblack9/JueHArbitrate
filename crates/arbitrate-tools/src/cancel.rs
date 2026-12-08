@@ -25,9 +25,9 @@ impl CancelSource {
         (Self { tx }, CancelSignal { rx })
     }
 
-    /// Triggers cancellation across all signals created from this source.
+    /// Triggers cancellation across all current and future signals created from this source.
     pub fn cancel(&self) {
-        let _ = self.tx.send(true);
+        self.tx.send_replace(true);
     }
 
     /// Reports whether cancellation has already been requested.
@@ -121,5 +121,27 @@ impl ExecContext {
     /// Reports whether cancellation has been requested on this context.
     pub fn is_cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(CancelSignal::is_cancelled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancel_without_subscribers_persists_for_future_signals() {
+        let (src, initial_sig) = CancelSource::new();
+        // Drop the only receiver before cancelling so watch receiver_count() == 0.
+        drop(initial_sig);
+
+        src.cancel();
+        assert!(src.is_cancelled());
+
+        // Later subscribers must still observe the persisted cancelled state.
+        let late_sig = src.signal();
+        assert!(late_sig.is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(1), late_sig.cancelled())
+            .await
+            .expect("late subscriber must resolve immediately");
     }
 }

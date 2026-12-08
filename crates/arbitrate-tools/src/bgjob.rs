@@ -296,30 +296,58 @@ impl Job {
 
     /// Appends bytes to the output ring buffer (and foreground head buffer when configured)
     /// and notifies any active waiters.
+    ///
+    /// Manual-job API: no-op on process-managed jobs created via [`Manager::launch_process`]
+    /// or [`Manager::spawn_foreground`].
     pub fn write_output(&self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.managed {
+            return;
+        }
+        Self::write_output_locked(&mut guard, data);
+        drop(guard);
+        self.bump_seq();
+    }
+
+    pub(crate) fn append_output_internal(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::write_output_locked(&mut guard, data);
+        drop(guard);
+        self.bump_seq();
+    }
+
+    fn write_output_locked(guard: &mut JobInner, data: &[u8]) {
         if guard.head_cap > 0 && guard.head.len() < guard.head_cap {
             let take = (guard.head_cap - guard.head.len()).min(data.len());
             guard.head.extend_from_slice(&data[..take]);
         }
         guard.ring.write(data);
-        drop(guard);
-        self.bump_seq();
     }
 
     /// Registers a retryable killer closure for manual jobs created via [`Manager::launch`].
+    ///
+    /// Manual-job API: no-op on process-managed jobs.
     pub fn set_killer(&self, killer: KillerFn) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.managed {
+            return;
+        }
         guard.killer = Some(killer);
     }
 
-    /// Marks a manual job exited with `exit_code`. No-op if already transitioned.
+    /// Marks a manual job exited with `exit_code`.
+    ///
+    /// Manual-job API: no-op if already transitioned or if this job is process-managed
+    /// (created via [`Manager::launch_process`] or [`Manager::spawn_foreground`]).
     pub fn finish(&self, exit_code: i32) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.status != Status::Running {
+        if guard.managed || guard.status != Status::Running {
             return;
         }
         guard.status = Status::Exited;

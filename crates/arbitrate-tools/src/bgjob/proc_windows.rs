@@ -248,7 +248,7 @@ impl PipeReader {
                 if ok == 0 || read == 0 {
                     break;
                 }
-                job.write_output(&buf[..read as usize]);
+                job.append_output_internal(&buf[..read as usize]);
             }
         })
         .await;

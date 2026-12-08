@@ -507,3 +507,46 @@ async fn kill_vs_finish_race_shutdown_running_only_and_concurrent_stress() {
         t.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn manual_apis_are_noop_on_managed_process_jobs() {
+    let m = Manager::with_config(DEFAULT_RING_CAP, 1);
+    #[cfg(unix)]
+    let sleep_cmd = "sleep 30";
+    #[cfg(windows)]
+    let sleep_cmd = "ping -n 30 127.0.0.1 >nul";
+
+    let job = m
+        .launch_process("managed-sleep", &shell_spec(sleep_cmd))
+        .unwrap();
+
+    // Calling manual-job APIs on a process-managed job must be a complete no-op.
+    let fake_killer_calls = Arc::new(AtomicUsize::new(0));
+    let fk = Arc::clone(&fake_killer_calls);
+    job.set_killer(Arc::new(move || {
+        fk.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }));
+    job.write_output(b"forged-output");
+    job.finish(0);
+
+    // Status remains Running, output does not contain forged bytes, and concurrency slot stays held.
+    assert_eq!(job.status(), Status::Running);
+    let polled = m.poll(job.id()).unwrap();
+    assert_eq!(polled.status, Status::Running);
+    assert!(
+        !polled.window.windows(13).any(|w| w == b"forged-output"),
+        "write_output must be a no-op on managed jobs"
+    );
+    assert!(matches!(
+        m.launch("should-not-fit"),
+        Err(BgJobError::TooManyJobs { running: 1, max: 1 })
+    ));
+
+    // shutdown() must actually terminate the live process tree (not skip it as Exited,
+    // and not call the ignored manual killer).
+    let errs = m.shutdown().await;
+    assert!(errs.is_empty(), "shutdown errors: {errs:?}");
+    assert_eq!(job.status(), Status::Killed);
+    assert_eq!(fake_killer_calls.load(Ordering::SeqCst), 0);
+}
