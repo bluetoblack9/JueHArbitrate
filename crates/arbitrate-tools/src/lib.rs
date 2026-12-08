@@ -4,4 +4,6 @@ pub mod askuser;
 pub mod callbacks;
 pub mod cancel;
 pub mod permission;
+pub mod registry;
+pub mod repeatguard;
 pub mod spawner;
