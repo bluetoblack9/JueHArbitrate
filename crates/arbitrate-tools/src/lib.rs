@@ -4,6 +4,7 @@ pub mod askuser;
 pub mod bgjob;
 pub mod callbacks;
 pub mod cancel;
+pub mod fsobserve;
 pub mod permission;
 pub mod registry;
 pub mod repeatguard;
