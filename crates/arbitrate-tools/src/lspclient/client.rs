@@ -180,6 +180,7 @@ struct ClientInner {
     child: AsyncMutex<Option<ChildReaper>>,
     reap: StdMutex<ReapStateHolder>,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl ClientInner {
@@ -339,6 +340,7 @@ impl Client {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        let runtime = tokio::runtime::Handle::current();
         let (out_tx, mut out_rx) = mpsc::channel::<QueuedFrame>(MAX_OUTBOUND_QUEUE_MESSAGES);
         let (closed_tx, _) = watch::channel(false);
         let inner = Arc::new(ClientInner {
@@ -358,10 +360,11 @@ impl Client {
                 state: ReapState::Open,
             }),
             tasks: StdMutex::new(Vec::new()),
+            runtime: runtime.clone(),
         });
 
         let inner_w = Arc::clone(&inner);
-        let writer_handle = tokio::spawn(async move {
+        let writer_handle = runtime.spawn(async move {
             while let Some(frame) = out_rx.recv().await {
                 let res = writer.write_all(&frame.bytes).await;
                 let flush_res = if res.is_ok() {
@@ -378,7 +381,7 @@ impl Client {
         });
 
         let inner_r = Arc::clone(&inner);
-        let reader_handle = tokio::spawn(async move {
+        let reader_handle = runtime.spawn(async move {
             let mut buf_reader = BufReader::new(reader);
             loop {
                 match read_message(&mut buf_reader).await {
@@ -696,7 +699,9 @@ impl Client {
                         .load(Ordering::Relaxed),
                 );
 
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let handle = tokio::runtime::Handle::try_current()
+                    .unwrap_or_else(|_| client_arc.inner.runtime.clone());
+                let spawn_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     handle.spawn(async move {
                         let mut closed_rx = client_arc.inner.closed_tx.subscribe();
                         let drained = match rx {
@@ -727,10 +732,9 @@ impl Client {
                         // Release per-URI mutex ONLY AFTER drain succeeds or stale close commits!
                         drop(uri_guard);
                     });
-                } else {
-                    drop(pending_guard);
-                    let _ = client_arc.begin_close();
-                    drop(uri_guard);
+                }));
+                if spawn_res.is_err() {
+                    let _ = self.client.begin_close();
                 }
             }
         }
@@ -817,9 +821,22 @@ impl Client {
                 drop(holder);
 
                 let inner = Arc::clone(&self.inner);
-                tokio::spawn(async move {
-                    run_reaper_task(inner, round, tx).await;
-                });
+                let handle =
+                    tokio::runtime::Handle::try_current().unwrap_or_else(|_| inner.runtime.clone());
+                // Construct settlement guard BEFORE spawning so even if `handle.spawn`
+                // drops the future unpolled (shut-down runtime) or unwinds, `Closing`
+                // is guaranteed to settle to `CloseFailed` rather than sticking forever.
+                let settlement_guard = ReaperSettlementGuard {
+                    inner: Arc::clone(&inner),
+                    round,
+                    tx,
+                    settled: false,
+                };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    handle.spawn(async move {
+                        run_reaper_task(inner, settlement_guard).await;
+                    });
+                }));
 
                 CloseAttempt { round, rx }
             }
@@ -915,39 +932,42 @@ impl Client {
     }
 }
 
-async fn run_reaper_task(
+struct ReaperSettlementGuard {
     inner: Arc<ClientInner>,
     round: u64,
     tx: watch::Sender<Option<Result<(), String>>>,
-) {
-    struct PanicGuard {
-        inner: Arc<ClientInner>,
-        round: u64,
-        tx: watch::Sender<Option<Result<(), String>>>,
-        completed: bool,
-    }
-    impl Drop for PanicGuard {
-        fn drop(&mut self) {
-            if !self.completed {
-                let err = "reaper task panicked".to_string();
-                let mut holder = self.inner.reap.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(holder.state, ReapState::Closing { round, .. } if round == self.round) {
-                    holder.state = ReapState::CloseFailed {
+    settled: bool,
+}
+
+impl ReaperSettlementGuard {
+    fn settle(&mut self, outcome: Result<(), String>) {
+        self.settled = true;
+        {
+            let mut holder = self.inner.reap.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(holder.state, ReapState::Closing { round, .. } if round == self.round) {
+                holder.state = match &outcome {
+                    Ok(()) => ReapState::Closed,
+                    Err(err) => ReapState::CloseFailed {
                         last_err: err.clone(),
-                    };
-                }
-                let _ = self.tx.send_replace(Some(Err(err)));
+                    },
+                };
             }
         }
+        let _ = self.tx.send_replace(Some(outcome));
     }
+}
 
-    let mut panic_guard = PanicGuard {
-        inner: Arc::clone(&inner),
-        round,
-        tx: tx.clone(),
-        completed: false,
-    };
+impl Drop for ReaperSettlementGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.inner.fail(LspError::Closed);
+            let err = "reaper task did not complete (panicked or runtime unavailable)".to_string();
+            self.settle(Err(err));
+        }
+    }
+}
 
+async fn run_reaper_task(inner: Arc<ClientInner>, mut settlement_guard: ReaperSettlementGuard) {
     inner.fail(LspError::Closed);
     inner
         .open_docs
@@ -983,17 +1003,7 @@ async fn run_reaper_task(
         }
     };
 
-    {
-        let mut holder = inner.reap.lock().unwrap_or_else(|e| e.into_inner());
-        holder.state = match &outcome {
-            Ok(()) => ReapState::Closed,
-            Err(err) => ReapState::CloseFailed {
-                last_err: err.clone(),
-            },
-        };
-    }
-    let _ = tx.send_replace(Some(outcome));
-    panic_guard.completed = true;
+    settlement_guard.settle(outcome);
 }
 
 async fn acquire_mutex_with_options(

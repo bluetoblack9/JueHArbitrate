@@ -1398,3 +1398,171 @@ async fn reaper_panic_retains_reaper_for_subsequent_retry() {
     cli.close().await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
+
+#[test]
+fn dropping_references_future_outside_tokio_schedules_drain_and_allows_close() {
+    use std::task::{Context, Poll};
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+
+    let cli = rt.block_on(async {
+        let cli = spawn_fake_lsp(
+            FakeServerBehavior {
+                ref_entered: Some(Arc::clone(&entered)),
+                ref_gate: Some(Arc::clone(&gate)),
+                seen_methods: Arc::clone(&seen),
+                ignore_cancel: true,
+                ..Default::default()
+            },
+            None,
+        );
+        cli.set_cancel_drain_grace(Duration::from_millis(500));
+        cli.initialize("file:///repo", &CallOptions::default())
+            .await
+            .unwrap();
+        cli
+    });
+
+    // Build and poll the query future inside `rt` until request #1 is actually in flight
+    // on the fake server (so `InFlightDrainGuard` is armed and holding the per-URI lock).
+    let uri = "file:///repo/outside_drop.go".to_string();
+    let cli_for_fut = Arc::clone(&cli);
+    let mut fut = Box::pin(async move {
+        cli_for_fut
+            .sync_and_references(
+                &uri,
+                "go",
+                "package main // v1",
+                Position {
+                    line: 0,
+                    character: 0,
+                },
+                true,
+                &CallOptions::default(),
+            )
+            .await
+    });
+
+    rt.block_on(async {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+            "query future must be pending while server holds reply"
+        );
+        entered.notified().await;
+    });
+
+    // Drop the armed future on a plain OS thread completely OUTSIDE any Tokio context!
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        drop(fut);
+    })
+    .join()
+    .expect("dropping query future outside Tokio runtime must NOT panic");
+
+    // Back on the original runtime: drain task must have been scheduled via client's saved
+    // runtime handle, emitted $/cancelRequest, and held the per-URI mutex against query #2!
+    rt.block_on(async {
+        let cli_q2 = Arc::clone(&cli);
+        let q2 = tokio::spawn(async move {
+            cli_q2
+                .sync_and_references(
+                    "file:///repo/outside_drop.go",
+                    "go",
+                    "package main // v2",
+                    Position {
+                        line: 0,
+                        character: 0,
+                    },
+                    true,
+                    &CallOptions::default(),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let log = seen.lock().unwrap();
+            assert!(
+                log.iter().any(|(m, _)| m == "$/cancelRequest"),
+                "drop outside Tokio must still emit $/cancelRequest; seen={log:?}"
+            );
+            assert!(
+                !log.iter().any(|(m, _)| m == "textDocument/didClose"),
+                "drain task on saved runtime must block query #2 didClose until drained; seen={log:?}"
+            );
+        }
+
+        // Release query #1 & query #2 replies, then close cleanly on original runtime.
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        gate.notify_one();
+
+        let locs = tokio::time::timeout(Duration::from_secs(2), q2)
+            .await
+            .expect("q2 completes after drain")
+            .unwrap()
+            .unwrap();
+        assert_eq!(locs.len(), 1);
+
+        cli.close()
+            .await
+            .expect("close() on original runtime must succeed without sticking in Closing");
+    });
+}
+
+#[test]
+fn begin_close_on_shutdown_runtime_settles_to_close_failed_and_retries_in_new_runtime() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let reaper: CustomReaperFn = Arc::new(move || {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    });
+
+    let rt1 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let cli = rt1.block_on(async { spawn_fake_lsp(FakeServerBehavior::default(), Some(reaper)) });
+
+    // Shut down rt1 so `cli`'s saved runtime handle can no longer run spawned tasks.
+    drop(rt1);
+
+    // Calling begin_close() outside any runtime when saved runtime is gone must NOT panic
+    // and must settle round 1 to CloseFailed rather than leaving ReapState::Closing stuck.
+    let attempt1 = cli.begin_close();
+    assert_eq!(attempt1.round(), 1);
+    assert!(!cli.is_alive());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Entering a fresh runtime allows wait() to observe round 1's settled CloseFailed
+    // AND allows close() to start round 2, invoke the retained reaper, and succeed!
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt2.block_on(async {
+        let err1 = attempt1.wait().await.unwrap_err();
+        assert!(
+            matches!(err1, LspError::CloseFailed(_)),
+            "unstarted reaper round must settle to CloseFailed, got {err1:?}"
+        );
+
+        let attempt2 = cli.begin_close();
+        assert_eq!(attempt2.round(), 2);
+        attempt2
+            .wait()
+            .await
+            .expect("retry on live runtime must run retained reaper and succeed");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    });
+}
