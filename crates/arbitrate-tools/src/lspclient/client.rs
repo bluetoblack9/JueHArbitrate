@@ -699,9 +699,39 @@ impl Client {
                         .load(Ordering::Relaxed),
                 );
 
-                let handle = tokio::runtime::Handle::try_current()
-                    .unwrap_or_else(|_| client_arc.inner.runtime.clone());
-                let spawn_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                struct DrainTaskGuard {
+                    client: Arc<Client>,
+                    pending_guard: Option<PendingGuard>,
+                    uri_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+                    finished: bool,
+                }
+
+                impl Drop for DrainTaskGuard {
+                    fn drop(&mut self) {
+                        drop(self.pending_guard.take());
+                        if !self.finished && self.client.is_alive() {
+                            // If the drain task is dropped before completing (e.g. runtime
+                            // shutdown or task abort), mark the connection un-reusable BEFORE
+                            // releasing the per-URI mutex so queued queries fail with
+                            // `ClosedBeforeSend` instead of issuing `didClose` early.
+                            self.client.inner.fail(LspError::Closed);
+                            let _ = self.client.begin_close();
+                        }
+                        drop(self.uri_guard.take());
+                    }
+                }
+
+                let mut task_guard = DrainTaskGuard {
+                    client: Arc::clone(&client_arc),
+                    pending_guard,
+                    uri_guard,
+                    finished: false,
+                };
+
+                // Always schedule drain on the client's own saved runtime (never an unrelated
+                // caller runtime that might shut down while the client is still alive).
+                let handle = client_arc.inner.runtime.clone();
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     handle.spawn(async move {
                         let mut closed_rx = client_arc.inner.closed_tx.subscribe();
                         let drained = match rx {
@@ -721,7 +751,7 @@ impl Client {
                             },
                             None => true,
                         };
-                        drop(pending_guard);
+                        drop(task_guard.pending_guard.take());
                         if !drained && client_arc.is_alive() {
                             if let Some(hook) = on_drain_timeout {
                                 hook(Arc::clone(&client_arc)).await;
@@ -729,13 +759,11 @@ impl Client {
                                 let _ = client_arc.begin_close().wait().await;
                             }
                         }
+                        task_guard.finished = true;
                         // Release per-URI mutex ONLY AFTER drain succeeds or stale close commits!
-                        drop(uri_guard);
+                        drop(task_guard);
                     });
                 }));
-                if spawn_res.is_err() {
-                    let _ = self.client.begin_close();
-                }
             }
         }
 

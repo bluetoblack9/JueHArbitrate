@@ -1566,3 +1566,209 @@ fn begin_close_on_shutdown_runtime_settles_to_close_failed_and_retries_in_new_ru
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     });
 }
+
+#[test]
+fn dual_runtime_drop_in_runtime_b_then_shutdown_b_keeps_drain_on_runtime_a() {
+    use std::task::{Context, Poll};
+
+    // Runtime A owns the LSP client; Runtime B is an unrelated runtime where the
+    // caller drops the in-flight query future and then immediately shuts down B.
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+
+    let cli = rt_a.block_on(async {
+        let cli = spawn_fake_lsp(
+            FakeServerBehavior {
+                ref_entered: Some(Arc::clone(&entered)),
+                ref_gate: Some(Arc::clone(&gate)),
+                seen_methods: Arc::clone(&seen),
+                ignore_cancel: true,
+                ..Default::default()
+            },
+            None,
+        );
+        cli.set_cancel_drain_grace(Duration::from_millis(500));
+        cli.initialize("file:///repo", &CallOptions::default())
+            .await
+            .unwrap();
+        cli
+    });
+
+    let uri = "file:///repo/dual_rt.go".to_string();
+    let cli_for_fut = Arc::clone(&cli);
+    let mut fut = Box::pin(async move {
+        cli_for_fut
+            .sync_and_references(
+                &uri,
+                "go",
+                "package main // v1",
+                Position {
+                    line: 0,
+                    character: 0,
+                },
+                true,
+                &CallOptions::default(),
+            )
+            .await
+    });
+
+    rt_a.block_on(async {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        entered.notified().await;
+    });
+
+    // Drop `fut` inside Runtime B's context, then immediately shut down Runtime B!
+    {
+        let _enter_b = rt_b.enter();
+        drop(fut);
+    }
+    drop(rt_b);
+
+    // Back on Runtime A: drain must still be alive on Runtime A, blocking query #2's
+    // `didClose` until request #1 replies.
+    rt_a.block_on(async {
+        let cli_q2 = Arc::clone(&cli);
+        let q2 = tokio::spawn(async move {
+            cli_q2
+                .sync_and_references(
+                    "file:///repo/dual_rt.go",
+                    "go",
+                    "package main // v2",
+                    Position {
+                        line: 0,
+                        character: 0,
+                    },
+                    true,
+                    &CallOptions::default(),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let log = seen.lock().unwrap();
+            assert!(
+                log.iter().any(|(m, _)| m == "$/cancelRequest"),
+                "must emit $/cancelRequest; seen={log:?}"
+            );
+            assert!(
+                !log.iter().any(|(m, _)| m == "textDocument/didClose"),
+                "shutting down unrelated runtime B must NOT release URI lock early on runtime A; seen={log:?}"
+            );
+        }
+
+        // Release request #1 and request #2 replies; drain completes and q2 succeeds cleanly.
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        gate.notify_one();
+
+        let locs = tokio::time::timeout(Duration::from_secs(2), q2)
+            .await
+            .expect("q2 should finish after drain")
+            .unwrap()
+            .unwrap();
+        assert_eq!(locs.len(), 1);
+
+        cli.close().await.unwrap();
+    });
+}
+
+#[test]
+fn unfinished_drain_drop_marks_client_unreusable_before_releasing_uri_lock() {
+    use std::task::{Context, Poll};
+
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let cli = rt_a.block_on(async {
+        let cli = spawn_fake_lsp(
+            FakeServerBehavior {
+                ref_entered: Some(Arc::clone(&entered)),
+                ref_gate: Some(Arc::clone(&gate)),
+                ignore_cancel: true,
+                ..Default::default()
+            },
+            None,
+        );
+        cli.initialize("file:///repo", &CallOptions::default())
+            .await
+            .unwrap();
+        cli
+    });
+
+    let uri = "file:///repo/unfinished_drain.go".to_string();
+    let cli_for_fut = Arc::clone(&cli);
+    let mut fut = Box::pin(async move {
+        cli_for_fut
+            .sync_and_references(
+                &uri,
+                "go",
+                "package main // v1",
+                Position {
+                    line: 0,
+                    character: 0,
+                },
+                true,
+                &CallOptions::default(),
+            )
+            .await
+    });
+
+    rt_a.block_on(async {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        entered.notified().await;
+    });
+
+    // Shut down Runtime A first so spawning the drain task on Runtime A drops the drain
+    // future immediately without running -> DrainTaskGuard must mark client un-reusable
+    // before releasing the URI lock.
+    drop(rt_a);
+    assert!(cli.is_alive());
+    drop(fut);
+    assert!(
+        !cli.is_alive(),
+        "dropping unfinished drain task must mark client un-reusable"
+    );
+
+    // Any subsequent query on a live runtime sees ClosedBeforeSend (zero didClose sent).
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt_b.block_on(async {
+        let err = cli
+            .sync_and_references(
+                "file:///repo/unfinished_drain.go",
+                "go",
+                "package main // v2",
+                Position {
+                    line: 0,
+                    character: 0,
+                },
+                true,
+                &CallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, LspError::ClosedBeforeSend);
+        cli.close().await.unwrap();
+    });
+}
