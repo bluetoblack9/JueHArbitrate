@@ -13,7 +13,7 @@ use tokio::sync::watch;
 
 use crate::cancel::CancelSource;
 
-use super::client::{Client, DrainTimeoutHook, wait_attempt_rx};
+use super::client::{Client, DrainAbortHook, DrainHooks, DrainTimeoutHook, wait_attempt_rx};
 use super::types::{
     CallOptions, LanguageSpec, Location, LspError, MissingBinaryError, Position, ServerConfig,
 };
@@ -360,7 +360,7 @@ impl Manager {
             let client = self
                 .select_or_start_client(lang, abs_file, &rem_opts)
                 .await?;
-            let hook = make_drain_timeout_hook(Arc::clone(&self.inner), lang.id.to_string());
+            let hooks = make_drain_hooks(Arc::clone(&self.inner), lang.id.to_string());
             let call_opts = CallOptions {
                 timeout: remaining_from(deadline),
                 cancel: opts.cancel.clone(),
@@ -373,7 +373,7 @@ impl Manager {
                     pos,
                     true,
                     &call_opts,
-                    Some(hook),
+                    Some(hooks),
                 )
                 .await
             {
@@ -772,10 +772,12 @@ async fn await_and_commit_closing_batch(
     }
 }
 
-fn make_drain_timeout_hook(inner: Arc<ManagerInner>, lang_id: String) -> DrainTimeoutHook {
-    Arc::new(move |stale_client: Arc<Client>| {
-        let inner = Arc::clone(&inner);
-        let lang_id = lang_id.clone();
+fn make_drain_hooks(inner: Arc<ManagerInner>, lang_id: String) -> DrainHooks {
+    let inner_timeout = Arc::clone(&inner);
+    let lang_timeout = lang_id.clone();
+    let on_timeout: DrainTimeoutHook = Arc::new(move |stale_client: Arc<Client>| {
+        let inner = Arc::clone(&inner_timeout);
+        let lang_id = lang_timeout.clone();
         Box::pin(async move {
             let batch = {
                 let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -788,7 +790,11 @@ fn make_drain_timeout_hook(inner: Arc<ManagerInner>, lang_id: String) -> DrainTi
                         );
                         Some((bid, attempts))
                     }
-                    Some(EntryState::Closing { batch_id, attempts }) => {
+                    Some(EntryState::Closing { batch_id, attempts })
+                        if attempts
+                            .iter()
+                            .any(|a| Arc::ptr_eq(&a.client, &stale_client)) =>
+                    {
                         Some((*batch_id, attempts.clone()))
                     }
                     _ => None,
@@ -803,11 +809,24 @@ fn make_drain_timeout_hook(inner: Arc<ManagerInner>, lang_id: String) -> DrainTi
                     &CallOptions::default(),
                 )
                 .await;
-            } else {
-                let _ = stale_client.begin_close().wait().await;
             }
         })
-    })
+    });
+
+    let on_abort: DrainAbortHook = Arc::new(move |stale_client: Arc<Client>| {
+        let mut guard = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(EntryState::Ready(cur)) = guard.entries.get(&lang_id)
+            && Arc::ptr_eq(cur, &stale_client)
+        {
+            let _ =
+                start_closing_batch_locked(&mut guard, &lang_id, vec![Arc::clone(&stale_client)]);
+        }
+    });
+
+    DrainHooks {
+        on_timeout,
+        on_abort,
+    }
 }
 
 type LaunchTaskHandle = tokio::task::JoinHandle<Result<Arc<Client>, LspError>>;

@@ -1772,3 +1772,128 @@ fn unfinished_drain_drop_marks_client_unreusable_before_releasing_uri_lock() {
         cli.close().await.unwrap();
     });
 }
+
+#[test]
+fn managed_unfinished_drain_registers_closing_batch_and_shutdown_reports_first_failure() {
+    use std::task::{Context, Poll};
+
+    // Reproduce: client runs on Runtime A under Manager; reaper fails on attempt #1 and
+    // succeeds on attempt #2. Runtime A shuts down while query #1 is in flight, then query #1
+    // future is dropped inside live Runtime B -> DrainTaskGuard::drop() must register batch 1
+    // inside Manager (NOT bypass Manager with raw begin_close()), so Manager::shutdown() on B
+    // observes and reports attempt #1's failure rather than silently starting attempt #2 and
+    // returning an empty error list!
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let reaper_calls = Arc::new(AtomicUsize::new(0));
+    let entered_c = Arc::clone(&entered);
+    let gate_c = Arc::clone(&gate);
+    let rc = Arc::clone(&reaper_calls);
+
+    let mgr = Arc::new(Manager::with_launcher(
+        PathBuf::from("/repo"),
+        Arc::new(move |_lang: LanguageSpec, handle: LaunchHandle| {
+            let e = Arc::clone(&entered_c);
+            let g = Arc::clone(&gate_c);
+            let rc = Arc::clone(&rc);
+            let reaper: CustomReaperFn = Arc::new(move || {
+                let n = rc.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    if n == 1 {
+                        Err("first reap failed".into())
+                    } else {
+                        Ok(())
+                    }
+                })
+            });
+            let cli = spawn_fake_lsp(
+                FakeServerBehavior {
+                    ref_entered: Some(e),
+                    ref_gate: Some(g),
+                    ignore_cancel: true,
+                    ..Default::default()
+                },
+                Some(reaper),
+            );
+            handle.track(Arc::clone(&cli));
+            Box::pin(async move { Ok(cli) })
+        }),
+    ));
+
+    let mgr_for_fut = Arc::clone(&mgr);
+    let mut fut = Box::pin(async move {
+        mgr_for_fut
+            .references(
+                Path::new("/repo/drain_abort_mgr.go"),
+                "package main",
+                Position {
+                    line: 0,
+                    character: 0,
+                },
+                &CallOptions::default(),
+            )
+            .await
+    });
+
+    rt_a.block_on(async {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        // Drive cold start & request submission until fake server receives `references`.
+        loop {
+            tokio::select! {
+                _ = entered.notified() => break,
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+                }
+            }
+        }
+    });
+
+    // Shut down Runtime A so spawning the drain task on Runtime A drops it immediately ->
+    // DrainTaskGuard::drop() runs inside live Runtime B.
+    drop(rt_a);
+    rt_b.block_on(async {
+        drop(fut);
+        // Yield so round 1 reaper task spawned on Runtime B completes and fails before shutdown().
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(reaper_calls.load(Ordering::SeqCst), 1);
+
+        // First Manager::shutdown() MUST await Manager's registered Closing batch (round 1)
+        // and report its CloseFailed error — NEVER start round 2 and return empty!
+        let errs1 = mgr.shutdown().await;
+        assert_eq!(
+            errs1.len(),
+            1,
+            "shutdown() must report round 1 CloseFailed instead of swallowing it: {errs1:?}"
+        );
+        assert_eq!(errs1[0].0, "go");
+        assert!(
+            matches!(&errs1[0].1, LspError::CloseFailed(msg) if msg.contains("first reap failed")),
+            "unexpected shutdown error: {:?}",
+            errs1[0]
+        );
+        assert_eq!(
+            reaper_calls.load(Ordering::SeqCst),
+            1,
+            "first shutdown() must NOT start a second reaper round"
+        );
+
+        // Second Manager::shutdown() retries from CleanupFailed -> invokes round 2 -> succeeds!
+        let errs2 = mgr.shutdown().await;
+        assert!(
+            errs2.is_empty(),
+            "second shutdown retry should succeed: {errs2:?}"
+        );
+        assert_eq!(reaper_calls.load(Ordering::SeqCst), 2);
+    });
+}

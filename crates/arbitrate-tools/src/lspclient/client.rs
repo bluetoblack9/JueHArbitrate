@@ -27,6 +27,13 @@ pub type CustomReaperFn =
 pub(crate) type DrainTimeoutHook =
     Arc<dyn Fn(Arc<Client>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+pub(crate) type DrainAbortHook = Arc<dyn Fn(Arc<Client>) + Send + Sync>;
+
+pub(crate) struct DrainHooks {
+    pub on_timeout: DrainTimeoutHook,
+    pub on_abort: DrainAbortHook,
+}
+
 enum ChildReaper {
     Subprocess(Box<Child>),
     Custom(CustomReaperFn),
@@ -621,7 +628,7 @@ impl Client {
         pos: Position,
         include_decl: bool,
         opts: &CallOptions,
-        on_drain_timeout: Option<DrainTimeoutHook>,
+        drain_hooks: Option<DrainHooks>,
     ) -> Result<Vec<Location>, LspError> {
         let deadline = opts.timeout.map(|d| Instant::now() + d);
         let uri_mutex = self.inner.uri_lock(uri);
@@ -662,7 +669,7 @@ impl Client {
             rx: Option<oneshot::Receiver<Result<Value, LspError>>>,
             pending_guard: Option<PendingGuard>,
             uri_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-            on_drain_timeout: Option<DrainTimeoutHook>,
+            drain_hooks: Option<DrainHooks>,
             armed: bool,
         }
 
@@ -691,7 +698,10 @@ impl Client {
                 let rx = self.rx.take();
                 let pending_guard = self.pending_guard.take();
                 let uri_guard = self.uri_guard.take();
-                let on_drain_timeout = self.on_drain_timeout.take();
+                let (on_timeout, on_abort) = match self.drain_hooks.take() {
+                    Some(hooks) => (Some(hooks.on_timeout), Some(hooks.on_abort)),
+                    None => (None, None),
+                };
                 let grace = Duration::from_millis(
                     client_arc
                         .inner
@@ -703,19 +713,25 @@ impl Client {
                     client: Arc<Client>,
                     pending_guard: Option<PendingGuard>,
                     uri_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+                    on_abort: Option<DrainAbortHook>,
                     finished: bool,
                 }
 
                 impl Drop for DrainTaskGuard {
                     fn drop(&mut self) {
                         drop(self.pending_guard.take());
-                        if !self.finished && self.client.is_alive() {
+                        if !self.finished {
                             // If the drain task is dropped before completing (e.g. runtime
-                            // shutdown or task abort), mark the connection un-reusable BEFORE
-                            // releasing the per-URI mutex so queued queries fail with
-                            // `ClosedBeforeSend` instead of issuing `didClose` early.
+                            // shutdown or task abort), mark the connection un-reusable and
+                            // register close (via Manager when managed) BEFORE releasing the
+                            // per-URI mutex so queued queries observe `ClosedBeforeSend` and
+                            // Manager owns & reports this close round.
                             self.client.inner.fail(LspError::Closed);
-                            let _ = self.client.begin_close();
+                            if let Some(on_abort) = self.on_abort.take() {
+                                on_abort(Arc::clone(&self.client));
+                            } else {
+                                let _ = self.client.begin_close();
+                            }
                         }
                         drop(self.uri_guard.take());
                     }
@@ -725,6 +741,7 @@ impl Client {
                     client: Arc::clone(&client_arc),
                     pending_guard,
                     uri_guard,
+                    on_abort,
                     finished: false,
                 };
 
@@ -753,7 +770,7 @@ impl Client {
                         };
                         drop(task_guard.pending_guard.take());
                         if !drained && client_arc.is_alive() {
-                            if let Some(hook) = on_drain_timeout {
+                            if let Some(hook) = on_timeout {
                                 hook(Arc::clone(&client_arc)).await;
                             } else {
                                 let _ = client_arc.begin_close().wait().await;
@@ -781,7 +798,7 @@ impl Client {
             rx: Some(rx),
             pending_guard: Some(pending_guard),
             uri_guard: Some(uri_guard),
-            on_drain_timeout,
+            drain_hooks,
             armed: true,
         };
 
