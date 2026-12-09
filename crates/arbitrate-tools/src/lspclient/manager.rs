@@ -13,7 +13,7 @@ use tokio::sync::watch;
 
 use crate::cancel::CancelSource;
 
-use super::client::{Client, DrainAbortHook, DrainHooks, DrainTimeoutHook, wait_attempt_rx};
+use super::client::{Client, CloseAttempt, DrainAbortHook, DrainHooks, DrainTimeoutHook};
 use super::types::{
     CallOptions, LanguageSpec, Location, LspError, MissingBinaryError, Position, ServerConfig,
 };
@@ -251,9 +251,7 @@ enum StartOutcome {
 #[derive(Clone)]
 struct ClosingAttempt {
     client: Arc<Client>,
-    #[allow(dead_code)]
-    round: u64,
-    attempt_rx: watch::Receiver<Option<Result<(), String>>>,
+    attempt: CloseAttempt,
 }
 
 enum EntryState {
@@ -684,12 +682,8 @@ fn start_closing_batch_locked(
     let attempts: Vec<ClosingAttempt> = clients
         .into_iter()
         .map(|client| {
-            let att = client.begin_close();
-            ClosingAttempt {
-                client,
-                round: att.round,
-                attempt_rx: att.rx,
-            }
+            let attempt = client.begin_close();
+            ClosingAttempt { client, attempt }
         })
         .collect();
     guard.entries.insert(
@@ -718,7 +712,7 @@ async fn await_and_commit_closing_batch(
             timeout: remaining_from(deadline),
             cancel: opts.cancel.clone(),
         };
-        match wait_attempt_rx(att.attempt_rx, &rem).await {
+        match att.attempt.wait_with_options(&rem).await {
             Ok(()) => {}
             Err(LspError::Cancelled) => return Err(LspError::Cancelled),
             Err(LspError::Timeout) => return Err(LspError::Timeout),

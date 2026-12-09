@@ -52,10 +52,19 @@ impl Drop for QueuedFrame {
 }
 
 /// Handle returned by [`Client::begin_close`] bound to a specific reap round.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CloseAttempt {
     pub round: u64,
     pub(crate) rx: watch::Receiver<Option<Result<(), String>>>,
+    driver: Option<Arc<ReapRoundDriver>>,
+}
+
+impl std::fmt::Debug for CloseAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloseAttempt")
+            .field("round", &self.round)
+            .finish()
+    }
 }
 
 impl CloseAttempt {
@@ -63,13 +72,18 @@ impl CloseAttempt {
         self.round
     }
 
-    /// Awaits completion of this specific reap round.
+    /// Awaits completion of this specific reap round, starting the reaper on the
+    /// current Tokio runtime if the originally scheduled task has not started yet.
     pub async fn wait(&self) -> Result<(), LspError> {
-        wait_attempt_rx(self.rx.clone(), &CallOptions::default()).await
+        self.wait_with_options(&CallOptions::default()).await
     }
 
-    /// Awaits completion of this specific reap round bounded by `opts`.
+    /// Awaits completion of this specific reap round bounded by `opts`, starting
+    /// the reaper on the current Tokio runtime if it has not started yet.
     pub async fn wait_with_options(&self, opts: &CallOptions) -> Result<(), LspError> {
+        if let Some(driver) = &self.driver {
+            driver.ensure_running_on_current_runtime();
+        }
         wait_attempt_rx(self.rx.clone(), opts).await
     }
 }
@@ -122,6 +136,7 @@ enum ReapState {
     Closing {
         round: u64,
         rx: watch::Receiver<Option<Result<(), String>>>,
+        driver: Arc<ReapRoundDriver>,
     },
     Closed,
     CloseFailed {
@@ -844,46 +859,53 @@ impl Client {
     pub fn begin_close(&self) -> CloseAttempt {
         let mut holder = self.inner.reap.lock().unwrap_or_else(|e| e.into_inner());
         match &holder.state {
-            ReapState::Closing { round, rx } => CloseAttempt {
-                round: *round,
-                rx: rx.clone(),
-            },
+            ReapState::Closing { round, rx, driver } => {
+                let attempt = CloseAttempt {
+                    round: *round,
+                    rx: rx.clone(),
+                    driver: Some(Arc::clone(driver)),
+                };
+                let driver = Arc::clone(driver);
+                drop(holder);
+                driver.ensure_running_on_current_runtime();
+                attempt
+            }
             ReapState::Closed => {
                 let (_tx, rx) = watch::channel(Some(Ok(())));
                 CloseAttempt {
                     round: holder.next_round,
                     rx,
+                    driver: None,
                 }
             }
             ReapState::Open | ReapState::CloseFailed { .. } => {
+                self.inner.fail(LspError::Closed);
                 holder.next_round = holder.next_round.wrapping_add(1);
                 let round = holder.next_round;
                 let (tx, rx) = watch::channel(None);
-                holder.state = ReapState::Closing {
-                    round,
-                    rx: rx.clone(),
-                };
-                drop(holder);
-
-                let inner = Arc::clone(&self.inner);
-                let handle =
-                    tokio::runtime::Handle::try_current().unwrap_or_else(|_| inner.runtime.clone());
-                // Construct settlement guard BEFORE spawning so even if `handle.spawn`
-                // drops the future unpolled (shut-down runtime) or unwinds, `Closing`
-                // is guaranteed to settle to `CloseFailed` rather than sticking forever.
                 let settlement_guard = ReaperSettlementGuard {
-                    inner: Arc::clone(&inner),
+                    inner: Arc::clone(&self.inner),
                     round,
                     tx,
                     settled: false,
                 };
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    handle.spawn(async move {
-                        run_reaper_task(inner, settlement_guard).await;
-                    });
-                }));
+                let driver = ReapRoundDriver::new(Arc::clone(&self.inner), settlement_guard);
+                holder.state = ReapState::Closing {
+                    round,
+                    rx: rx.clone(),
+                    driver: Arc::clone(&driver),
+                };
+                drop(holder);
 
-                CloseAttempt { round, rx }
+                let handle = tokio::runtime::Handle::try_current()
+                    .unwrap_or_else(|_| self.inner.runtime.clone());
+                driver.spawn_on(&handle);
+
+                CloseAttempt {
+                    round,
+                    rx,
+                    driver: Some(driver),
+                }
             }
         }
     }
@@ -973,6 +995,101 @@ impl Client {
             } => {
                 Err(LspError::Cancelled)
             }
+        }
+    }
+}
+
+struct ReapRoundDriverState {
+    pending_spawns: usize,
+    started: bool,
+    spawned_runtimes: Vec<tokio::runtime::Id>,
+    guard: Option<ReaperSettlementGuard>,
+}
+
+/// Coordinates at-most-once execution of a single reap round across runtimes.
+///
+/// If the initial `begin_close()` spawned onto an undriven runtime (e.g. a
+/// `current_thread` runtime only entered via `rt.enter()`), an active waiter on
+/// another driven runtime can call [`ReapRoundDriver::ensure_running_on_current_runtime`]
+/// to start the same reap round without losing or duplicating the round.
+/// If all spawned runner tasks drop before any of them ever runs (e.g. shut-down
+/// runtime), the last `SpawnTicket` settles the round to `CloseFailed`.
+struct ReapRoundDriver {
+    inner: Arc<ClientInner>,
+    state: StdMutex<ReapRoundDriverState>,
+}
+
+struct SpawnTicket {
+    driver: Arc<ReapRoundDriver>,
+}
+
+impl Drop for SpawnTicket {
+    fn drop(&mut self) {
+        let orphan_guard = {
+            let mut st = self.driver.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending_spawns = st.pending_spawns.saturating_sub(1);
+            if st.pending_spawns == 0 && !st.started {
+                st.started = true;
+                st.guard.take()
+            } else {
+                None
+            }
+        };
+        // Drop outside `ReapRoundDriver::state` lock to preserve strict lock ordering.
+        drop(orphan_guard);
+    }
+}
+
+impl ReapRoundDriver {
+    fn new(inner: Arc<ClientInner>, guard: ReaperSettlementGuard) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            state: StdMutex::new(ReapRoundDriverState {
+                pending_spawns: 0,
+                started: false,
+                spawned_runtimes: Vec::new(),
+                guard: Some(guard),
+            }),
+        })
+    }
+
+    fn try_claim(&self) -> Option<ReaperSettlementGuard> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.started {
+            return None;
+        }
+        st.started = true;
+        st.guard.take()
+    }
+
+    fn spawn_on(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        let rt_id = handle.id();
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.started || st.guard.is_none() || st.spawned_runtimes.contains(&rt_id) {
+                return;
+            }
+            st.spawned_runtimes.push(rt_id);
+            st.pending_spawns += 1;
+        }
+        let driver = Arc::clone(self);
+        let ticket = SpawnTicket {
+            driver: Arc::clone(self),
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            handle.spawn(async move {
+                let claim = driver.try_claim();
+                drop(ticket);
+                if let Some(guard) = claim {
+                    run_reaper_task(Arc::clone(&driver.inner), guard).await;
+                }
+            });
+        }));
+    }
+
+    fn ensure_running_on_current_runtime(self: &Arc<Self>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.spawn_on(&handle);
         }
     }
 }

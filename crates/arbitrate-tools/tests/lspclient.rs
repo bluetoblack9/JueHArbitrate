@@ -1897,3 +1897,119 @@ fn managed_unfinished_drain_registers_closing_batch_and_shutdown_reports_first_f
         assert_eq!(reaper_calls.load(Ordering::SeqCst), 2);
     });
 }
+
+#[test]
+fn closing_batch_scheduled_on_undriven_runtime_is_started_by_active_shutdown_waiter() {
+    use std::task::{Context, Poll};
+
+    // Reproduce 3-runtime scenario:
+    // 1. Client runs on Runtime A (`rt_a`), query #1 enters server.
+    // 2. Runtime A shuts down.
+    // 3. Query #1 future is dropped inside `rt_b.enter()` where `rt_b` is an UNDRIVEN
+    //    single-thread runtime -> `begin_close()` schedules round 1 onto `rt_b` (not polled).
+    // 4. Active caller on driven Runtime C (`rt_c`) calls `Manager::shutdown().await` ->
+    //    MUST preserve round 1 / batch 1, start the unstarted reaper task on `rt_c`, invoke
+    //    the reaper ONCE, and finish promptly without hanging/timing out!
+    let rt_a = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt_b = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let rt_c = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let reaper_calls = Arc::new(AtomicUsize::new(0));
+    let entered_c = Arc::clone(&entered);
+    let gate_c = Arc::clone(&gate);
+    let rc = Arc::clone(&reaper_calls);
+
+    let mgr = Arc::new(Manager::with_launcher(
+        PathBuf::from("/repo"),
+        Arc::new(move |_lang: LanguageSpec, handle: LaunchHandle| {
+            let e = Arc::clone(&entered_c);
+            let g = Arc::clone(&gate_c);
+            let rc = Arc::clone(&rc);
+            let reaper: CustomReaperFn = Arc::new(move || {
+                rc.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            });
+            let cli = spawn_fake_lsp(
+                FakeServerBehavior {
+                    ref_entered: Some(e),
+                    ref_gate: Some(g),
+                    ignore_cancel: true,
+                    ..Default::default()
+                },
+                Some(reaper),
+            );
+            handle.track(Arc::clone(&cli));
+            Box::pin(async move { Ok(cli) })
+        }),
+    ));
+
+    let mgr_for_fut = Arc::clone(&mgr);
+    let mut fut = Box::pin(async move {
+        mgr_for_fut
+            .references(
+                Path::new("/repo/undriven_rt_batch.go"),
+                "package main",
+                Position {
+                    line: 0,
+                    character: 0,
+                },
+                &CallOptions::default(),
+            )
+            .await
+    });
+
+    rt_a.block_on(async {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        loop {
+            tokio::select! {
+                _ = entered.notified() => break,
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                    assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+                }
+            }
+        }
+    });
+
+    // Shut down Runtime A, then drop `fut` inside UNDRIVEN Runtime B (`enter()` only).
+    drop(rt_a);
+    {
+        let _enter_b = rt_b.enter();
+        drop(fut);
+    }
+    // Runtime B has NOT been driven -> reaper has not run yet!
+    assert_eq!(reaper_calls.load(Ordering::SeqCst), 0);
+
+    // Driven Runtime C runs Manager::shutdown() -> must start the unstarted batch 1 reaper
+    // on Runtime C and complete cleanly without timing out!
+    rt_c.block_on(async {
+        let errs = tokio::time::timeout(Duration::from_secs(2), mgr.shutdown())
+            .await
+            .expect("shutdown() must NOT hang on undriven Runtime B");
+        assert!(errs.is_empty(), "shutdown should succeed: {errs:?}");
+    });
+    assert_eq!(
+        reaper_calls.load(Ordering::SeqCst),
+        1,
+        "reaper must execute exactly once on the original closing batch"
+    );
+
+    // Dropping or driving Runtime B later must be a complete no-op (zero duplicate reap calls).
+    rt_b.block_on(async {
+        tokio::task::yield_now().await;
+    });
+    drop(rt_b);
+    assert_eq!(reaper_calls.load(Ordering::SeqCst), 1);
+}
