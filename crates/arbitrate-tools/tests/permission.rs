@@ -3,15 +3,19 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::SystemTime;
 
 use arbitrate_tools::callbacks::{
     ApprovalCallback, ApprovalDecision, ApprovalFuture, ApprovalRequest,
 };
 use arbitrate_tools::cancel::{CancelSource, ExecContext};
+#[cfg(unix)]
+use arbitrate_tools::permission::VerifiedRead;
 use arbitrate_tools::permission::{
     Action, Display, ERR_DENIED_PREFIX, FileIdentity, Kind, Policy, Preference, Restriction,
-    VerifiedRead, Workflow,
+    Workflow,
 };
 
 struct TempDirGuard {
@@ -1149,7 +1153,7 @@ async fn approve_prepared_path_uses_prepared_physical_target_and_rejects_reancho
         .unwrap_err();
     let err_text = err.to_string();
     assert!(
-        err_text.contains(&target_deny.physical().display().to_string()),
+        err_text.contains(&format!("{:?}", target_deny.physical())),
         "denial error must report PreparedTarget::physical(), got: {err_text}"
     );
     assert!(
