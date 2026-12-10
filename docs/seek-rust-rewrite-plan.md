@@ -13,8 +13,8 @@
 **Tech Stack:** Rust (stable 发行版，edition 2024；M0 开工时选定具体 `x.y.z` 写入 `rust-toolchain.toml`，禁浮动 channel) · tokio · reqwest(rustls) · serde/serde_json · ratatui+crossterm · pulldown-cmark+syntect · landlock(Linux) · include_str!/include_dir!；提交 Cargo.lock，CI/发布构建均使用 `--locked`。
 
 **源码参照:**
-- 本地: `/Users/deep/Documents/workspaceB/openC/seek`（相对路径均基于此）
-- 原始仓库: https://github.com/whyiyhw/seek/tree/main
+- 本地: `../workspaceB/openC/seek`（相对路径均基于此；上游源码为 `main` 分支，`cb27b90d2979f5f840526100b28ade586d034df9` 提交版本）
+- 原始仓库: https://github.com/whyiyhw/seek/tree/main（`main` 分支，锁定提交 `cb27b90d2979f5f840526100b28ade586d034df9`）
 - 架构图: https://gitdiagram.com/whyiyhw/seek （外部参考；本目录未收录 `seek.md` 孪生文件，不把该文件作为执行前置）
 - 设计文档: `docs/guide-architecture.md`（9 节核心设计）· `docs/prd/`（功能 PRD，行为规格来源）
 

@@ -95,6 +95,7 @@ dependencies = [
  "arbitrate-state",
  "base64 0.22.1",
  "landlock",
+ "libc",
  "regex",
  "reqwest",
  "serde",
