@@ -29,7 +29,7 @@ impl TempDir {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        Self(path.canonicalize().unwrap())
+        Self(arbitrate_core::paths::canonical_project_root(&path).unwrap())
     }
 
     fn path(&self) -> &std::path::Path {
@@ -175,7 +175,7 @@ impl Sink for Apply {
 #[tokio::test]
 async fn reconstruction_ignores_markdown_changes() {
     let temp = TempDir::new();
-    let cwd = temp.path().canonicalize().unwrap();
+    let cwd = temp.path().to_path_buf();
     let paths = Paths::from_root(cwd.join("data"));
     let plan = Arc::new(Plan::new(None));
     let policy = Arc::new(Policy::new(&cwd, Preference::Yolo).unwrap());

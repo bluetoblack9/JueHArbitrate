@@ -31,7 +31,7 @@ impl Fixture {
             NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(root.join("project")).unwrap();
-        let root = root.canonicalize().unwrap();
+        let root = arbitrate_core::paths::canonical_project_root(&root).unwrap();
         Self {
             cwd: root.join("project"),
             user_dir: root.join("home").join("skills"),

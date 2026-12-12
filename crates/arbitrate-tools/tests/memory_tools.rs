@@ -33,7 +33,7 @@ impl Fixture {
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("project")).unwrap();
-        let cwd = root.join("project").canonicalize().unwrap();
+        let cwd = arbitrate_core::paths::canonical_project_root(&root.join("project")).unwrap();
         let paths = Paths::from_root(root.join("data"));
         let memory = Arc::new(ProjectMemory::load_or_create(&paths, &cwd, 20).unwrap());
         Self {

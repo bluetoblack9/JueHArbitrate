@@ -18,7 +18,7 @@ impl Fixture {
             std::process::id()
         ));
         fs::create_dir(&path).unwrap();
-        Self(path.canonicalize().unwrap())
+        Self(arbitrate_core::paths::canonical_project_root(&path).unwrap())
     }
 }
 
