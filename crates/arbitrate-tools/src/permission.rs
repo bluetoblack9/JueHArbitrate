@@ -3375,7 +3375,7 @@ mod windows_fs {
         let handle = nt_create_file(
             parent_handle as Handle,
             leaf,
-            FILE_GENERIC_WRITE | SYNCHRONIZE,
+            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
             FILE_ATTRIBUTE_NORMAL,
             FILE_CREATE,
             FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,

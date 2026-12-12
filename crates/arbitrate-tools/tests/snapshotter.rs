@@ -120,7 +120,7 @@ async fn nested_write_and_existing_edit_record_complete_cas_and_survive_reopen()
     let edited = fx.project.join("existing.txt");
     fs::write(&edited, b"alpha\r\nbravo\r\n").unwrap();
 
-    registry
+    let write = registry
         .dispatch(
             &ctx,
             "write",
@@ -128,7 +128,8 @@ async fn nested_write_and_existing_edit_record_complete_cas_and_survive_reopen()
         )
         .await
         .unwrap();
-    registry
+    assert!(!write.contains("\nfile written"), "{write}");
+    let edit = registry
         .dispatch(
             &ctx,
             "edit",
@@ -136,6 +137,7 @@ async fn nested_write_and_existing_edit_record_complete_cas_and_survive_reopen()
         )
         .await
         .unwrap();
+    assert!(!edit.contains("\nfile written"), "{edit}");
 
     let events = manager.file_events().unwrap();
     assert_eq!(events.len(), 2);
