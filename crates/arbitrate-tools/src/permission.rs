@@ -13,6 +13,9 @@ use std::time::SystemTime;
 
 use crate::callbacks::{ApprovalCallback, ApprovalDecision, ApprovalRequest};
 
+#[cfg(test)]
+mod effects_tests;
+
 /// Frozen protocol prefix for all permission denials.
 pub const ERR_DENIED_PREFIX: &str = "permission denied";
 
@@ -214,6 +217,62 @@ pub enum VerifiedRead {
     Dir { entries: Vec<VerifiedDirEntry> },
 }
 
+pub(crate) struct VerifiedDirectory {
+    anchor: TargetAnchor,
+}
+
+pub(crate) struct DirectoryEntry {
+    pub(crate) name: OsString,
+    pub(crate) is_dir: bool,
+    pub(crate) size: u64,
+    is_regular: bool,
+}
+
+pub(crate) enum ReadNode {
+    File { file: File, identity: FileIdentity },
+    Directory(VerifiedDirectory),
+}
+
+impl ReadNode {
+    pub(crate) fn verify_scope(&self, boundary: Option<&Path>) -> Result<(), PermissionError> {
+        match self {
+            Self::File { file, .. } => verify_file_scope(file, boundary),
+            Self::Directory(dir) => dir.verify_scope(boundary),
+        }
+    }
+}
+
+impl VerifiedDirectory {
+    pub(crate) fn verify_scope(&self, boundary: Option<&Path>) -> Result<(), PermissionError> {
+        if let Some(root) = boundary {
+            verify_inside(root, &platform_anchor_current_path(&self.anchor)?)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn entries(
+        &self,
+        boundary: Option<&Path>,
+    ) -> Result<Vec<DirectoryEntry>, PermissionError> {
+        self.verify_scope(boundary)?;
+        let mut entries = platform_directory_entries(&self.anchor)?;
+        self.verify_scope(boundary)?;
+        entries.retain(|e| e.is_regular);
+        Ok(entries)
+    }
+
+    pub(crate) fn open_child(
+        &self,
+        name: &std::ffi::OsStr,
+        boundary: Option<&Path>,
+    ) -> Result<ReadNode, PermissionError> {
+        self.verify_scope(boundary)?;
+        let child = platform_open_child(&self.anchor, name)?;
+        child.verify_scope(boundary)?;
+        Ok(child)
+    }
+}
+
 /// Monotonic restriction applied by [`Policy::spawn`] and [`Policy::tighten`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Restriction {
@@ -265,6 +324,40 @@ pub struct PreparedTarget {
     anchor: TargetAnchor,
 }
 
+pub(crate) struct PreparedCreate {
+    anchor: TargetAnchor,
+    physical_parent: PathBuf,
+}
+
+#[derive(Debug)]
+pub(crate) enum CreateFileError {
+    AlreadyExists(PermissionError),
+    Validation(PermissionError),
+    Other(PermissionError),
+}
+
+impl From<PermissionError> for CreateFileError {
+    fn from(error: PermissionError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl PreparedCreate {
+    pub(crate) fn handle(&self) -> Result<File, PermissionError> {
+        platform_fs::duplicate_dir(&self.anchor)
+    }
+
+    pub(crate) fn create(&self, permit: &EffectPermit) -> Result<File, CreateFileError> {
+        let verify = || {
+            permit.verify()?;
+            let actual = platform_anchor_current_path(&self.anchor)?;
+            verify_same_path(&self.physical_parent, &actual)
+        };
+        verify().map_err(CreateFileError::Validation)?;
+        platform_fs::create_leaf(&self.anchor)
+    }
+}
+
 impl PreparedTarget {
     /// Returns the resolved physical path (anchored existing directory + validated tail).
     pub fn physical(&self) -> &Path {
@@ -293,6 +386,50 @@ impl PreparedTarget {
         platform_open_read_or_list_dir_verified(&self.anchor)
     }
 
+    pub(crate) fn read_boundary(
+        &self,
+        permit: &EffectPermit,
+    ) -> Result<Option<&Path>, PermissionError> {
+        permit.verify()?;
+        if permit.workflow() != Workflow::PlanAnalyze {
+            return Ok(None);
+        }
+        self.workspace_read_boundary()
+    }
+
+    pub(crate) fn direct_read_boundary(
+        &self,
+        permit: &EffectPermit,
+    ) -> Result<Option<&Path>, PermissionError> {
+        permit.verify()?;
+        if !self.within_cwd {
+            return Ok(None);
+        }
+        self.workspace_read_boundary()
+    }
+
+    fn workspace_read_boundary(&self) -> Result<Option<&Path>, PermissionError> {
+        let root = self
+            .phys_root
+            .as_deref()
+            .ok_or_else(|| PermissionError::denied("missing physical root for workspace read"))?;
+        verify_inside(root, &platform_anchor_current_path(&self.anchor)?)?;
+        Ok(Some(root))
+    }
+
+    pub(crate) fn open_read_node(
+        &self,
+        boundary: Option<&Path>,
+    ) -> Result<ReadNode, PermissionError> {
+        validate_tail_segments(&self.anchor.tail)?;
+        if let Some(root) = boundary {
+            verify_inside(root, &platform_anchor_current_path(&self.anchor)?)?;
+        }
+        let node = platform_open_read_node(&self.anchor)?;
+        node.verify_scope(boundary)?;
+        Ok(node)
+    }
+
     /// Creates missing parent directories and a brand-new file strictly under the anchored handle.
     pub fn open_create_new_verified(&self) -> Result<File, PermissionError> {
         validate_tail_segments(&self.anchor.tail)?;
@@ -305,11 +442,67 @@ impl PreparedTarget {
         platform_open_create_new_verified(&self.anchor)
     }
 
+    pub(crate) fn prepare_create_parent(
+        &self,
+        permit: &EffectPermit,
+    ) -> Result<PreparedCreate, PermissionError> {
+        validate_tail_segments(&self.anchor.tail)?;
+        let parent = self
+            .physical
+            .parent()
+            .filter(|_| !self.anchor.tail.is_empty())
+            .ok_or_else(|| {
+                PermissionError::denied("cannot create a file at an existing directory")
+            })?;
+        let anchor = platform_fs::prepare_create_parent(&self.anchor, |current, remaining| {
+            permit.verify()?;
+            let expected = parent
+                .ancestors()
+                .nth(remaining)
+                .ok_or_else(|| PermissionError::denied("invalid anchored parent depth"))?;
+            verify_same_path(expected, current)
+        })?;
+        let actual = platform_anchor_current_path(&anchor)?;
+        verify_same_path(parent, &actual)?;
+        Ok(PreparedCreate {
+            anchor,
+            physical_parent: parent.into(),
+        })
+    }
+
+    pub(crate) fn parent_handle(&self) -> Result<File, PermissionError> {
+        validate_tail_segments(&self.anchor.tail)?;
+        if self.anchor.tail.is_empty() {
+            return Err(PermissionError::denied("file path points to a directory"));
+        }
+        platform_fs::open_parent(&self.anchor)
+    }
+
+    pub(crate) fn verify_write_handle(&self, file: &File) -> Result<(), PermissionError> {
+        let actual = platform_file_current_path(file)?;
+        verify_same_path(&self.physical, &actual)
+    }
+
+    pub(crate) fn open_edit_existing_verified(
+        &self,
+        expected: &FileIdentity,
+    ) -> Result<File, PermissionError> {
+        self.open_existing_for_change(expected, true)
+    }
+
     /// Opens an existing regular file for writing through the anchored handle and verifies
     /// that its live handle identity still matches `expected`.
     pub fn open_write_existing_verified(
         &self,
         expected: &FileIdentity,
+    ) -> Result<File, PermissionError> {
+        self.open_existing_for_change(expected, false)
+    }
+
+    fn open_existing_for_change(
+        &self,
+        expected: &FileIdentity,
+        read: bool,
     ) -> Result<File, PermissionError> {
         validate_tail_segments(&self.anchor.tail)?;
         if self.anchor.tail.is_empty() {
@@ -318,7 +511,7 @@ impl PreparedTarget {
             ));
         }
         self.verify_anchor_still_within_cwd()?;
-        let file = platform_open_write_existing_verified(&self.anchor)?;
+        let file = platform_fs::open_write_existing_verified(&self.anchor, read)?;
         let current = FileIdentity::from_file(&file)
             .map_err(|e| PermissionError::denied(format!("stat opened file: {e}")))?;
         if !expected.matches(&current) {
@@ -359,6 +552,55 @@ struct PolicyState {
     always_allow: HashSet<Kind>,
     generation: u64,
     cwd_generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Evaluation {
+    Legacy,
+    Effect,
+    FileChange { generation: u64 },
+    SkillStage,
+    ForceInstall,
+}
+
+impl Evaluation {
+    fn uses_session_grant(self) -> bool {
+        !matches!(self, Self::SkillStage | Self::ForceInstall)
+    }
+}
+
+#[derive(Debug)]
+struct PolicySnapshot {
+    generation: u64,
+    cwd: PathBuf,
+    workflow: Workflow,
+}
+
+/// Approval and the policy generation it covered. Check at each effect boundary.
+#[derive(Debug)]
+pub(crate) struct EffectPermit {
+    policy: Arc<Policy>,
+    snapshot: PolicySnapshot,
+}
+
+impl EffectPermit {
+    pub(crate) fn verify(&self) -> Result<(), PermissionError> {
+        let state = self.policy.state.read().unwrap_or_else(|e| e.into_inner());
+        if state.generation != self.snapshot.generation || state.cwd != self.snapshot.cwd {
+            return Err(PermissionError::denied(
+                "policy changed after tool authorization",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cwd(&self) -> &Path {
+        &self.snapshot.cwd
+    }
+
+    pub(crate) fn workflow(&self) -> Workflow {
+        self.snapshot.workflow
+    }
 }
 
 /// Thread-safe, two-axis permission policy for an agent or subagent session.
@@ -536,7 +778,9 @@ impl Policy {
     ) -> Result<(), PermissionError> {
         let mut effective = action.clone();
         effective.path = Some(target.physical.clone());
-        self.evaluate(&effective, Some(target)).await
+        self.evaluate(&effective, Some(target), Evaluation::Legacy)
+            .await
+            .map(|_| ())
     }
 
     /// Convenience single-phase wrapper combining [`Policy::prepare_path`] and
@@ -616,7 +860,138 @@ impl Policy {
 
     /// Evaluates `action` against the two-axis policy and invokes `on_destructive` on allow.
     pub async fn check(&self, action: &Action) -> Result<(), PermissionError> {
-        self.evaluate(action, None).await
+        self.evaluate(action, None, Evaluation::Legacy)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn authorize_effect(
+        self: &Arc<Self>,
+        action: &Action,
+    ) -> Result<EffectPermit, PermissionError> {
+        self.issue_permit(action, None, Evaluation::Effect).await
+    }
+
+    pub(crate) async fn authorize_prepared_read(
+        self: &Arc<Self>,
+        target: &PreparedTarget,
+    ) -> Result<EffectPermit, PermissionError> {
+        let action = Action {
+            kind: Kind::Read,
+            path: Some(target.physical.clone()),
+            command: None,
+            read_only: true,
+            display: Display::default(),
+        };
+        self.issue_permit(&action, Some(target), Evaluation::Effect)
+            .await
+    }
+
+    /// Issues a permit for a tool's optional read without prompting for access.
+    pub(crate) fn authorize_direct_read(
+        self: &Arc<Self>,
+        target: &PreparedTarget,
+    ) -> Result<EffectPermit, PermissionError> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        verify_prepared_cwd(target, &guard)?;
+        let allowed = target.within_cwd
+            || (guard.workflow != Workflow::PlanAnalyze
+                && (guard.pref == Preference::Yolo
+                    || (guard.pref == Preference::Ask
+                        && guard.always_allow.contains(&Kind::Read))));
+        if !allowed {
+            return Err(PermissionError::denied("additional read requires approval"));
+        }
+        Ok(EffectPermit {
+            policy: Arc::clone(self),
+            snapshot: PolicySnapshot {
+                generation: guard.generation,
+                cwd: guard.cwd.clone(),
+                workflow: guard.workflow,
+            },
+        })
+    }
+
+    pub(crate) fn preflight_file_change(
+        self: &Arc<Self>,
+        target: &PreparedTarget,
+    ) -> Result<EffectPermit, PermissionError> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        verify_prepared_cwd(target, &guard)?;
+        verify_file_change_scope(target, &guard)?;
+        Ok(EffectPermit {
+            policy: Arc::clone(self),
+            snapshot: PolicySnapshot {
+                generation: guard.generation,
+                cwd: guard.cwd.clone(),
+                workflow: guard.workflow,
+            },
+        })
+    }
+
+    pub(crate) async fn approve_file_change(
+        self: &Arc<Self>,
+        target: &PreparedTarget,
+        action: &Action,
+        preflight: &EffectPermit,
+    ) -> Result<EffectPermit, PermissionError> {
+        if !Arc::ptr_eq(self, &preflight.policy) {
+            return Err(PermissionError::denied(
+                "file preview belongs to another policy",
+            ));
+        }
+        let mut effective = action.clone();
+        effective.path = Some(target.physical.clone());
+        self.issue_permit(
+            &effective,
+            Some(target),
+            Evaluation::FileChange {
+                generation: preflight.snapshot.generation,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn authorize_skill_stage(
+        self: &Arc<Self>,
+        action: &Action,
+    ) -> Result<EffectPermit, PermissionError> {
+        self.issue_permit(action, None, Evaluation::SkillStage)
+            .await
+    }
+
+    pub(crate) async fn authorize_skill_commit(
+        self: &Arc<Self>,
+        action: &Action,
+        force: bool,
+    ) -> Result<EffectPermit, PermissionError> {
+        let mode = if force {
+            Evaluation::ForceInstall
+        } else {
+            Evaluation::Effect
+        };
+        self.issue_permit(action, None, mode).await
+    }
+
+    /// Runs a short non-reentrant automatic effect while its workflow permits it.
+    pub(crate) fn allow_automatic_effect<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
+        let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (guard.workflow != Workflow::PlanAnalyze).then(effect)
+    }
+
+    async fn issue_permit(
+        self: &Arc<Self>,
+        action: &Action,
+        prepared: Option<&PreparedTarget>,
+        mode: Evaluation,
+    ) -> Result<EffectPermit, PermissionError> {
+        let snapshot = self.evaluate(action, prepared, mode).await?;
+        let permit = EffectPermit {
+            policy: Arc::clone(self),
+            snapshot,
+        };
+        permit.verify()?;
+        Ok(permit)
     }
 
     /// Reports whether `action` is destructive (triggers checkpoint hook when allowed).
@@ -632,7 +1007,8 @@ impl Policy {
         &self,
         action: &Action,
         prepared: Option<&PreparedTarget>,
-    ) -> Result<(), PermissionError> {
+        mode: Evaluation,
+    ) -> Result<PolicySnapshot, PermissionError> {
         // Validate prepared target cwd & snapshot mutable policy state under ONE read lock
         // and release before any I/O or `.await`.
         let (
@@ -646,13 +1022,14 @@ impl Policy {
             generation,
         ) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(target) = prepared
-                && (guard.cwd != target.cwd_snapshot
-                    || guard.cwd_generation != target.cwd_generation)
-            {
-                return Err(PermissionError::denied(
-                    "working directory changed after prepare_path",
-                ));
+            if let Some(target) = prepared {
+                verify_prepared_cwd(target, &guard)?;
+                if let Evaluation::FileChange { generation } = mode {
+                    if guard.generation != generation {
+                        return Err(PermissionError::denied("policy changed after file preview"));
+                    }
+                    verify_file_change_scope(target, &guard)?;
+                }
             }
             (
                 guard.pref,
@@ -660,19 +1037,16 @@ impl Policy {
                 guard.cwd.clone(),
                 guard.approval_cb.clone(),
                 guard.pre_approved,
-                guard.always_allow.contains(&action.kind),
+                mode.uses_session_grant() && guard.always_allow.contains(&action.kind),
                 guard.on_destructive.clone(),
                 guard.generation,
             )
         };
         let precomputed_within_cwd = prepared.map(|t| t.within_cwd);
 
-        // 0. ReadOnly bash short-circuit (mirrors upstream step 0).
-        if action.kind == Kind::Bash && action.read_only {
-            return Ok(());
-        }
-
         let decision = match workflow {
+            // Read-only bash is a zero-process lookup, including during analysis.
+            _ if action.kind == Kind::Bash && action.read_only => Ok(()),
             Workflow::PlanAnalyze => self.plan_analyze_gate(action, &cwd, precomputed_within_cwd),
             Workflow::PlanExecute
                 if pre_approved && matches!(action.kind, Kind::Bash | Kind::Write | Kind::Edit) =>
@@ -688,19 +1062,25 @@ impl Policy {
                     kind_granted,
                     generation,
                     precomputed_within_cwd,
+                    mode,
                 )
                 .await
             }
         };
 
-        if decision.is_ok()
+        decision?;
+        if mode == Evaluation::Legacy
             && Self::is_destructive(action)
             && let Some(hook) = on_destructive
         {
             let _ = catch_unwind(AssertUnwindSafe(|| hook(action)));
         }
 
-        decision
+        Ok(PolicySnapshot {
+            generation,
+            cwd,
+            workflow,
+        })
     }
 
     fn plan_analyze_gate(
@@ -748,6 +1128,7 @@ impl Policy {
         kind_granted: bool,
         snap_generation: u64,
         precomputed_within_cwd: Option<bool>,
+        mode: Evaluation,
     ) -> Result<(), PermissionError> {
         if pref == Preference::Yolo {
             return Ok(());
@@ -799,15 +1180,26 @@ impl Policy {
         if pref == Preference::Ask
             && let Some(cb) = approval_cb
         {
-            let req = action.to_approval_request();
+            let mut req = action.to_approval_request();
+            match mode {
+                Evaluation::SkillStage => {
+                    let name = action.display.skill_name.as_deref().unwrap_or("");
+                    let source = action.display.skill_source.as_deref().unwrap_or("");
+                    req.summary = format!("stage {name} from {source}");
+                }
+                Evaluation::ForceInstall => req.summary.push_str(" (force overwrite)"),
+                _ => {}
+            }
             let outcome = cb.approve(&req).await;
             return match outcome {
                 Ok(ApprovalDecision::AllowOnce) => {
                     self.verify_unchanged_after_approval(snap_generation, cwd, None)
                 }
-                Ok(ApprovalDecision::AllowKindForSession) => {
-                    self.verify_unchanged_after_approval(snap_generation, cwd, Some(action.kind))
-                }
+                Ok(ApprovalDecision::AllowKindForSession) => self.verify_unchanged_after_approval(
+                    snap_generation,
+                    cwd,
+                    mode.uses_session_grant().then_some(action.kind),
+                ),
                 Ok(ApprovalDecision::Deny { reason }) => {
                     let detail = match reason.as_deref() {
                         Some(r) if !r.is_empty() => {
@@ -897,6 +1289,64 @@ impl Policy {
 // ---------------------------------------------------------------------------
 // Shared path helpers
 // ---------------------------------------------------------------------------
+
+fn verify_inside(root: &Path, path: &Path) -> Result<(), PermissionError> {
+    if !is_path_within(root, path) {
+        return Err(PermissionError::denied(format!(
+            "anchored target moved outside working directory {}",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
+fn verify_same_path(expected: &Path, actual: &Path) -> Result<(), PermissionError> {
+    if !is_path_within(expected, actual) || !is_path_within(actual, expected) {
+        return Err(PermissionError::denied(
+            "anchored path moved after authorization",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_file_scope(
+    file: &File,
+    boundary: Option<&Path>,
+) -> Result<(), PermissionError> {
+    if let Some(root) = boundary {
+        verify_inside(root, &platform_file_current_path(file)?)?;
+    }
+    Ok(())
+}
+
+fn verify_prepared_cwd(
+    target: &PreparedTarget,
+    state: &PolicyState,
+) -> Result<(), PermissionError> {
+    if state.cwd != target.cwd_snapshot || state.cwd_generation != target.cwd_generation {
+        return Err(PermissionError::denied(
+            "working directory changed after prepare_path",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_file_change_scope(
+    target: &PreparedTarget,
+    state: &PolicyState,
+) -> Result<(), PermissionError> {
+    if state.workflow == Workflow::PlanAnalyze {
+        return Err(PermissionError::denied(
+            "plan mode: file changes are not allowed",
+        ));
+    }
+    if !target.within_cwd && state.pref != Preference::Yolo {
+        return Err(PermissionError::denied(
+            "file changes outside the working directory require --yolo",
+        ));
+    }
+    Ok(())
+}
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     if max_bytes >= s.len() {
@@ -1086,6 +1536,63 @@ fn is_path_within(root: &Path, target: &Path) -> bool {
     }
 }
 
+#[cfg(unix)]
+use unix_fs as platform_fs;
+#[cfg(windows)]
+use windows_fs as platform_fs;
+
+fn platform_open_read_node(anchor: &TargetAnchor) -> Result<ReadNode, PermissionError> {
+    platform_fs::open_read_node(anchor)
+}
+
+fn platform_directory_entries(
+    anchor: &TargetAnchor,
+) -> Result<Vec<DirectoryEntry>, PermissionError> {
+    platform_fs::directory_entries(anchor)
+}
+
+fn platform_file_current_path(file: &File) -> Result<PathBuf, PermissionError> {
+    platform_fs::file_current_path(file)
+}
+
+fn platform_open_child(
+    anchor: &TargetAnchor,
+    name: &std::ffi::OsStr,
+) -> Result<ReadNode, PermissionError> {
+    let tail = vec![name.to_os_string()];
+    validate_tail_segments(&tail)?;
+    #[cfg(unix)]
+    let child = TargetAnchor {
+        dir_fd: anchor
+            .dir_fd
+            .try_clone()
+            .map_err(|e| PermissionError::denied(format!("clone directory handle: {e}")))?,
+        tail,
+    };
+    #[cfg(windows)]
+    let child = TargetAnchor {
+        dir_handle: anchor
+            .dir_handle
+            .try_clone()
+            .map_err(|e| PermissionError::denied(format!("clone directory handle: {e}")))?,
+        tail,
+    };
+    platform_open_read_node(&child)
+}
+
+fn legacy_entries(entries: Vec<DirectoryEntry>) -> Vec<VerifiedDirEntry> {
+    let mut entries: Vec<_> = entries
+        .into_iter()
+        .map(|entry| VerifiedDirEntry {
+            name: entry.name.to_string_lossy().into_owned(),
+            is_dir: entry.is_dir,
+            size: entry.size,
+        })
+        .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
 // ---------------------------------------------------------------------------
 // Unix platform implementation
 // ---------------------------------------------------------------------------
@@ -1132,11 +1639,6 @@ fn platform_open_create_new_verified(anchor: &TargetAnchor) -> Result<File, Perm
 }
 
 #[cfg(unix)]
-fn platform_open_write_existing_verified(anchor: &TargetAnchor) -> Result<File, PermissionError> {
-    unix_fs::open_write_existing_verified(anchor)
-}
-
-#[cfg(unix)]
 fn platform_anchor_current_path(anchor: &TargetAnchor) -> Result<PathBuf, PermissionError> {
     unix_fs::anchor_current_path(anchor)
 }
@@ -1152,8 +1654,9 @@ mod unix_fs {
     use std::path::{Component, Path, PathBuf};
 
     use super::{
-        FileIdentity, MAX_SYMLINK_HOPS, PermissionError, PreparedTarget, TargetAnchor,
-        VerifiedDirEntry, VerifiedRead, is_path_within, validate_tail_segments,
+        CreateFileError, DirectoryEntry, FileIdentity, MAX_SYMLINK_HOPS, PermissionError,
+        PreparedTarget, ReadNode, TargetAnchor, VerifiedDirectory, VerifiedRead, is_path_within,
+        legacy_entries, validate_tail_segments,
     };
 
     fn os_to_cstring(s: &OsStr) -> Result<CString, PermissionError> {
@@ -1500,7 +2003,14 @@ mod unix_fs {
     }
 
     pub(super) fn anchor_current_path(anchor: &TargetAnchor) -> Result<PathBuf, PermissionError> {
-        let fd = anchor.dir_fd.as_raw_fd();
+        current_path(anchor.dir_fd.as_raw_fd())
+    }
+
+    pub(super) fn file_current_path(file: &File) -> Result<PathBuf, PermissionError> {
+        current_path(file.as_raw_fd())
+    }
+
+    fn current_path(fd: RawFd) -> Result<PathBuf, PermissionError> {
         let st = fstat_fd(fd)
             .map_err(|e| PermissionError::denied(format!("fstat anchor directory: {e}")))?;
         if st.st_nlink == 0 {
@@ -1602,7 +2112,26 @@ mod unix_fs {
         Ok((file, identity))
     }
 
-    fn list_dir_from_fd(dir_fd: OwnedFd) -> Result<Vec<VerifiedDirEntry>, PermissionError> {
+    pub(super) fn directory_entries(
+        anchor: &TargetAnchor,
+    ) -> Result<Vec<DirectoryEntry>, PermissionError> {
+        let fd = unsafe {
+            libc::openat(
+                anchor.dir_fd.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(PermissionError::denied(format!(
+                "reopen anchor directory for listing: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        list_dir_from_fd(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn list_dir_from_fd(dir_fd: OwnedFd) -> Result<Vec<DirectoryEntry>, PermissionError> {
         let raw = dir_fd.into_raw_fd();
         let dir = unsafe { libc::fdopendir(raw) };
         if dir.is_null() {
@@ -1642,10 +2171,16 @@ mod unix_fs {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+            let kind = st.st_mode & libc::S_IFMT;
+            let is_dir = kind == libc::S_IFDIR;
             let size = u64::try_from(st.st_size).unwrap_or(0);
-            let name = String::from_utf8_lossy(bytes).into_owned();
-            entries.push(VerifiedDirEntry { name, is_dir, size });
+            let name = OsString::from_vec(bytes.to_vec());
+            entries.push(DirectoryEntry {
+                name,
+                is_dir,
+                size,
+                is_regular: is_dir || kind == libc::S_IFREG,
+            });
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
@@ -1665,6 +2200,15 @@ mod unix_fs {
     pub(super) fn open_read_or_list_dir_verified(
         anchor: &TargetAnchor,
     ) -> Result<VerifiedRead, PermissionError> {
+        match open_read_node(anchor)? {
+            ReadNode::File { file, identity } => Ok(VerifiedRead::File { file, identity }),
+            ReadNode::Directory(dir) => Ok(VerifiedRead::Dir {
+                entries: legacy_entries(directory_entries(&dir.anchor)?),
+            }),
+        }
+    }
+
+    pub(super) fn open_read_node(anchor: &TargetAnchor) -> Result<ReadNode, PermissionError> {
         if anchor.tail.is_empty() {
             let fd = unsafe {
                 libc::openat(
@@ -1680,8 +2224,12 @@ mod unix_fs {
                 )));
             }
             let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-            let entries = list_dir_from_fd(owned)?;
-            return Ok(VerifiedRead::Dir { entries });
+            return Ok(ReadNode::Directory(VerifiedDirectory {
+                anchor: TargetAnchor {
+                    dir_fd: owned,
+                    tail: Vec::new(),
+                },
+            }));
         }
 
         let (parent_fd, _guard) = walk_tail_parents(anchor)?;
@@ -1710,12 +2258,14 @@ mod unix_fs {
                 let file = File::from(owned);
                 let identity = FileIdentity::from_file(&file)
                     .map_err(|e| PermissionError::denied(format!("stat {:?}: {e}", leaf)))?;
-                Ok(VerifiedRead::File { file, identity })
+                Ok(ReadNode::File { file, identity })
             }
-            libc::S_IFDIR => {
-                let entries = list_dir_from_fd(owned)?;
-                Ok(VerifiedRead::Dir { entries })
-            }
+            libc::S_IFDIR => Ok(ReadNode::Directory(VerifiedDirectory {
+                anchor: TargetAnchor {
+                    dir_fd: owned,
+                    tail: Vec::new(),
+                },
+            })),
             _ => Err(PermissionError::denied(format!(
                 "refusing to read special file {:?}",
                 leaf
@@ -1723,13 +2273,46 @@ mod unix_fs {
         }
     }
 
+    pub(super) fn duplicate_dir(anchor: &TargetAnchor) -> Result<File, PermissionError> {
+        anchor
+            .dir_fd
+            .try_clone()
+            .map(File::from)
+            .map_err(|e| PermissionError::denied(format!("clone directory handle: {e}")))
+    }
+
+    pub(super) fn open_parent(anchor: &TargetAnchor) -> Result<File, PermissionError> {
+        let (_, owned) = walk_tail_parents(anchor)?;
+        match owned {
+            Some(parent) => Ok(File::from(parent)),
+            None => duplicate_dir(anchor),
+        }
+    }
+
     pub(super) fn open_create_new_verified(anchor: &TargetAnchor) -> Result<File, PermissionError> {
-        let mut owned_dir: Option<OwnedFd> = None;
+        let parent = prepare_create_parent(anchor, |_, _| Ok(()))?;
+        create_leaf(&parent).map_err(|error| match error {
+            CreateFileError::AlreadyExists(error)
+            | CreateFileError::Validation(error)
+            | CreateFileError::Other(error) => error,
+        })
+    }
+
+    pub(super) fn prepare_create_parent(
+        anchor: &TargetAnchor,
+        mut verify: impl FnMut(&Path, usize) -> Result<(), PermissionError>,
+    ) -> Result<TargetAnchor, PermissionError> {
+        let mut current = TargetAnchor {
+            dir_fd: anchor
+                .dir_fd
+                .try_clone()
+                .map_err(|e| PermissionError::denied(format!("clone directory handle: {e}")))?,
+            tail: vec![anchor.tail.last().expect("non-empty tail").clone()],
+        };
         let parent_count = anchor.tail.len().saturating_sub(1);
-        for seg in &anchor.tail[..parent_count] {
-            let cur = owned_dir
-                .as_ref()
-                .map_or_else(|| anchor.dir_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+        for (i, seg) in anchor.tail[..parent_count].iter().enumerate() {
+            verify(&anchor_current_path(&current)?, parent_count - i)?;
+            let cur = current.dir_fd.as_raw_fd();
             let c_seg = os_to_cstring(seg)?;
             let rc = unsafe { libc::mkdirat(cur, c_seg.as_ptr(), 0o755) };
             if rc != 0 {
@@ -1741,12 +2324,13 @@ mod unix_fs {
             let next = openat_dir_nofollow(cur, &c_seg).map_err(|e| {
                 PermissionError::denied(format!("open created parent {:?}: {e}", seg))
             })?;
-            owned_dir = Some(next);
+            current.dir_fd = next;
         }
+        Ok(current)
+    }
 
-        let parent_fd = owned_dir
-            .as_ref()
-            .map_or_else(|| anchor.dir_fd.as_raw_fd(), AsRawFd::as_raw_fd);
+    pub(super) fn create_leaf(anchor: &TargetAnchor) -> Result<File, CreateFileError> {
+        let parent_fd = anchor.dir_fd.as_raw_fd();
         let leaf = anchor.tail.last().expect("non-empty tail");
         let c_leaf = os_to_cstring(leaf)?;
         let fd = unsafe {
@@ -1758,11 +2342,13 @@ mod unix_fs {
             )
         };
         if fd < 0 {
-            return Err(PermissionError::denied(format!(
-                "create {:?}: {}",
-                leaf,
-                io::Error::last_os_error()
-            )));
+            let error = io::Error::last_os_error();
+            let denied = PermissionError::denied(format!("create {:?}: {error}", leaf));
+            return Err(if error.kind() == io::ErrorKind::AlreadyExists {
+                CreateFileError::AlreadyExists(denied)
+            } else {
+                denied.into()
+            });
         }
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(File::from(owned))
@@ -1770,6 +2356,7 @@ mod unix_fs {
 
     pub(super) fn open_write_existing_verified(
         anchor: &TargetAnchor,
+        read: bool,
     ) -> Result<File, PermissionError> {
         let (parent_fd, _guard) = walk_tail_parents(anchor)?;
         let leaf = anchor.tail.last().expect("non-empty tail");
@@ -1778,7 +2365,10 @@ mod unix_fs {
             libc::openat(
                 parent_fd,
                 c_leaf.as_ptr(),
-                libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                (if read { libc::O_RDWR } else { libc::O_WRONLY })
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC
+                    | libc::O_NONBLOCK,
             )
         };
         if fd < 0 {
@@ -1847,11 +2437,6 @@ fn platform_open_create_new_verified(anchor: &TargetAnchor) -> Result<File, Perm
 }
 
 #[cfg(windows)]
-fn platform_open_write_existing_verified(anchor: &TargetAnchor) -> Result<File, PermissionError> {
-    windows_fs::open_write_existing_verified(anchor)
-}
-
-#[cfg(windows)]
 fn platform_anchor_current_path(anchor: &TargetAnchor) -> Result<PathBuf, PermissionError> {
     windows_fs::anchor_current_path(anchor)
 }
@@ -1868,8 +2453,9 @@ mod windows_fs {
     use std::ptr;
 
     use super::{
-        FileIdentity, MAX_SYMLINK_HOPS, PermissionError, PreparedTarget, TargetAnchor,
-        VerifiedDirEntry, VerifiedRead, is_path_within, validate_tail_segments,
+        CreateFileError, DirectoryEntry, FileIdentity, MAX_SYMLINK_HOPS, PermissionError,
+        PreparedTarget, ReadNode, TargetAnchor, VerifiedDirectory, VerifiedRead, is_path_within,
+        legacy_entries, validate_tail_segments,
     };
 
     type Handle = *mut c_void;
@@ -2534,7 +3120,14 @@ mod windows_fs {
         Ok((file, identity))
     }
 
-    fn list_dir_from_handle(handle: RawHandle) -> Result<Vec<VerifiedDirEntry>, PermissionError> {
+    pub(super) fn file_current_path(file: &File) -> Result<PathBuf, PermissionError> {
+        final_path_from_handle(file.as_raw_handle())
+    }
+
+    pub(super) fn directory_entries(
+        anchor: &TargetAnchor,
+    ) -> Result<Vec<DirectoryEntry>, PermissionError> {
+        let handle = anchor.dir_handle.as_raw_handle();
         let mut buf = vec![0u8; 64 * 1024];
         let mut entries = Vec::new();
         let mut first = true;
@@ -2569,23 +3162,42 @@ mod windows_fs {
                     break;
                 }
                 let entry_ptr = unsafe { buf.as_ptr().add(offset).cast::<FileIdBothDirInfo>() };
-                let entry = unsafe { &*entry_ptr };
-                let name_bytes = entry.file_name_length as usize;
-                let name_units = name_bytes / 2;
-                let name_slice =
-                    unsafe { std::slice::from_raw_parts(entry.file_name.as_ptr(), name_units) };
-                let name = OsString::from_wide(name_slice)
-                    .to_string_lossy()
-                    .into_owned();
+                // The system fills a byte buffer, with per-entry offsets and a variable name.
+                let entry = unsafe { entry_ptr.read_unaligned() };
+                let name_start = offset + std::mem::offset_of!(FileIdBothDirInfo, file_name);
+                let name_len = entry.file_name_length as usize;
+                let name_end = name_start
+                    .checked_add(name_len)
+                    .filter(|&end| end <= buf.len());
+                let Some(name_end) = name_end.filter(|_| name_len.is_multiple_of(2)) else {
+                    return Err(PermissionError::denied(
+                        "invalid directory entry name length",
+                    ));
+                };
+                let name_units: Vec<_> = buf[name_start..name_end]
+                    .chunks_exact(2)
+                    .map(|bytes| u16::from_ne_bytes([bytes[0], bytes[1]]))
+                    .collect();
+                let name = OsString::from_wide(&name_units);
                 if name != "." && name != ".." {
                     let is_dir = (entry.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    let is_regular = (entry.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
                     let size = u64::try_from(entry.end_of_file).unwrap_or(0);
-                    entries.push(VerifiedDirEntry { name, is_dir, size });
+                    entries.push(DirectoryEntry {
+                        name,
+                        is_dir,
+                        size,
+                        is_regular,
+                    });
                 }
                 if entry.next_entry_offset == 0 {
                     break;
                 }
-                offset += entry.next_entry_offset as usize;
+                let next = entry.next_entry_offset as usize;
+                if next < name_end - offset || next > buf.len() - offset {
+                    return Err(PermissionError::denied("invalid directory entry offset"));
+                }
+                offset += next;
             }
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2595,6 +3207,15 @@ mod windows_fs {
     pub(super) fn open_read_or_list_dir_verified(
         anchor: &TargetAnchor,
     ) -> Result<VerifiedRead, PermissionError> {
+        match open_read_node(anchor)? {
+            ReadNode::File { file, identity } => Ok(VerifiedRead::File { file, identity }),
+            ReadNode::Directory(dir) => Ok(VerifiedRead::Dir {
+                entries: legacy_entries(directory_entries(&dir.anchor)?),
+            }),
+        }
+    }
+
+    pub(super) fn open_read_node(anchor: &TargetAnchor) -> Result<ReadNode, PermissionError> {
         if anchor.tail.is_empty() {
             let mut dup: Handle = ptr::null_mut();
             let ok = unsafe {
@@ -2616,8 +3237,12 @@ mod windows_fs {
                 )));
             }
             let owned = unsafe { OwnedHandle::from_raw_handle(dup as RawHandle) };
-            let entries = list_dir_from_handle(owned.as_raw_handle())?;
-            return Ok(VerifiedRead::Dir { entries });
+            return Ok(ReadNode::Directory(VerifiedDirectory {
+                anchor: TargetAnchor {
+                    dir_handle: owned,
+                    tail: Vec::new(),
+                },
+            }));
         }
 
         let (parent_handle, _guard) = walk_tail_parents(anchor)?;
@@ -2642,23 +3267,59 @@ mod windows_fs {
             )));
         }
         if (info.file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            let entries = list_dir_from_handle(handle.as_raw_handle())?;
-            return Ok(VerifiedRead::Dir { entries });
+            return Ok(ReadNode::Directory(VerifiedDirectory {
+                anchor: TargetAnchor {
+                    dir_handle: handle,
+                    tail: Vec::new(),
+                },
+            }));
         }
         let file = File::from(handle);
         let identity = FileIdentity::from_file(&file)
             .map_err(|e| PermissionError::denied(format!("stat {:?}: {e}", leaf)))?;
-        Ok(VerifiedRead::File { file, identity })
+        Ok(ReadNode::File { file, identity })
+    }
+
+    pub(super) fn duplicate_dir(anchor: &TargetAnchor) -> Result<File, PermissionError> {
+        anchor
+            .dir_handle
+            .try_clone()
+            .map(File::from)
+            .map_err(|e| PermissionError::denied(format!("clone directory handle: {e}")))
+    }
+
+    pub(super) fn open_parent(anchor: &TargetAnchor) -> Result<File, PermissionError> {
+        let (_, owned) = walk_tail_parents(anchor)?;
+        match owned {
+            Some(parent) => Ok(File::from(parent)),
+            None => duplicate_dir(anchor),
+        }
     }
 
     pub(super) fn open_create_new_verified(anchor: &TargetAnchor) -> Result<File, PermissionError> {
-        let mut owned_dir: Option<OwnedHandle> = None;
+        let parent = prepare_create_parent(anchor, |_, _| Ok(()))?;
+        create_leaf(&parent).map_err(|error| match error {
+            CreateFileError::AlreadyExists(error)
+            | CreateFileError::Validation(error)
+            | CreateFileError::Other(error) => error,
+        })
+    }
+
+    pub(super) fn prepare_create_parent(
+        anchor: &TargetAnchor,
+        mut verify: impl FnMut(&Path, usize) -> Result<(), PermissionError>,
+    ) -> Result<TargetAnchor, PermissionError> {
+        let mut current = TargetAnchor {
+            dir_handle: anchor
+                .dir_handle
+                .try_clone()
+                .map_err(|e| PermissionError::denied(format!("clone directory handle: {e}")))?,
+            tail: vec![anchor.tail.last().expect("non-empty tail").clone()],
+        };
         let parent_count = anchor.tail.len().saturating_sub(1);
-        for seg in &anchor.tail[..parent_count] {
-            let cur = owned_dir.as_ref().map_or_else(
-                || anchor.dir_handle.as_raw_handle(),
-                AsRawHandle::as_raw_handle,
-            );
+        for (i, seg) in anchor.tail[..parent_count].iter().enumerate() {
+            verify(&anchor_current_path(&current)?, parent_count - i)?;
+            let cur = current.dir_handle.as_raw_handle();
             let next = match nt_create_file(
                 cur as Handle,
                 seg,
@@ -2703,13 +3364,13 @@ mod windows_fs {
                     seg
                 )));
             }
-            owned_dir = Some(next);
+            current.dir_handle = next;
         }
+        Ok(current)
+    }
 
-        let parent_handle = owned_dir.as_ref().map_or_else(
-            || anchor.dir_handle.as_raw_handle(),
-            AsRawHandle::as_raw_handle,
-        );
+    pub(super) fn create_leaf(anchor: &TargetAnchor) -> Result<File, CreateFileError> {
+        let parent_handle = anchor.dir_handle.as_raw_handle();
         let leaf = anchor.tail.last().expect("non-empty tail");
         let handle = nt_create_file(
             parent_handle as Handle,
@@ -2720,20 +3381,30 @@ mod windows_fs {
             FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
         )
         .map_err(|st| {
-            PermissionError::denied(format!("create {:?}: NTSTATUS 0x{:08x}", leaf, st as u32))
+            let denied =
+                PermissionError::denied(format!("create {:?}: NTSTATUS 0x{:08x}", leaf, st as u32));
+            if st == STATUS_OBJECT_NAME_COLLISION {
+                CreateFileError::AlreadyExists(denied)
+            } else {
+                denied.into()
+            }
         })?;
         Ok(File::from(handle))
     }
 
     pub(super) fn open_write_existing_verified(
         anchor: &TargetAnchor,
+        read: bool,
     ) -> Result<File, PermissionError> {
         let (parent_handle, _guard) = walk_tail_parents(anchor)?;
         let leaf = anchor.tail.last().expect("non-empty tail");
         let handle = nt_create_file(
             parent_handle as Handle,
             leaf,
-            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_GENERIC_WRITE
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE
+                | if read { FILE_GENERIC_READ } else { 0 },
             0,
             FILE_OPEN,
             FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,

@@ -139,6 +139,13 @@ impl CheckpointManager {
 
 impl VerifiedTarget {
     pub(super) fn read(&self) -> Result<ObservedFile, CheckpointError> {
+        self.read_with_limit(None)
+    }
+
+    pub(super) fn read_with_limit(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<ObservedFile, CheckpointError> {
         self.revalidate_parents()?;
         let mut current = open_file(&self.path)?;
         self.require_file(current.as_ref())?;
@@ -146,13 +153,60 @@ impl VerifiedTarget {
             Some(file) => {
                 let mode = file_mode(&file.handle.metadata()?);
                 let mut bytes = Vec::new();
-                file.handle.read_to_end(&mut bytes)?;
+                if let Some(limit) = limit {
+                    (&mut file.handle)
+                        .take(limit.saturating_add(1) as u64)
+                        .read_to_end(&mut bytes)?;
+                    if bytes.len() > limit {
+                        return Err(CheckpointError::ExternalModification {
+                            path: self.path.clone(),
+                            op: "snapshot size verification",
+                        });
+                    }
+                } else {
+                    file.handle.read_to_end(&mut bytes)?;
+                }
                 (Some(bytes), mode)
             }
             None => (None, None),
         };
         self.revalidate()?;
         Ok(ObservedFile { bytes, mode })
+    }
+
+    pub(super) fn verify_binding(
+        &self,
+        parent: &File,
+        existing: Option<&File>,
+    ) -> Result<(), CheckpointError> {
+        let meta = parent.metadata()?;
+        if !meta.is_dir()
+            || self.parents.last().map(|(_, id)| *id) != Some(file_identity(parent, &meta)?)
+        {
+            return Err(CheckpointError::InvalidTarget(self.path.clone()));
+        }
+        let expected = existing
+            .map(|file| file_identity(file, &file.metadata()?))
+            .transpose()?;
+        if self.file.as_ref().map(|file| file.id) != expected {
+            return Err(CheckpointError::InvalidTarget(self.path.clone()));
+        }
+        self.revalidate()
+    }
+
+    pub(super) fn bind_created(&mut self, file: &File) -> Result<(), CheckpointError> {
+        self.revalidate_parents()?;
+        let meta = file.metadata()?;
+        if self.file.is_some() || !meta.is_file() {
+            return Err(CheckpointError::InvalidSnapshot);
+        }
+        let identity = file_identity(file, &meta)?;
+        let actual = open_file(&self.path)?;
+        if actual.as_ref().map(|current| current.id) != Some(identity) {
+            return Err(CheckpointError::InvalidTarget(self.path.clone()));
+        }
+        self.file = actual;
+        self.revalidate()
     }
 
     pub(super) fn revalidate(&self) -> Result<(), CheckpointError> {
@@ -164,7 +218,7 @@ impl VerifiedTarget {
         self.file = None;
     }
 
-    fn revalidate_parents(&self) -> Result<(), CheckpointError> {
+    pub(super) fn revalidate_parents(&self) -> Result<(), CheckpointError> {
         for (path, id) in &self.parents {
             if identify_directory(path, &self.path)? != *id {
                 return Err(CheckpointError::InvalidTarget(self.path.clone()));

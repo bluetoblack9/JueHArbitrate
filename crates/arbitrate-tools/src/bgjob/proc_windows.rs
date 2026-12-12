@@ -273,6 +273,14 @@ impl ProcessTree {
         spawn_inner(spec, SpawnFault::None)
     }
 
+    pub(crate) fn spawn_guarded(
+        spec: &SpawnSpec,
+        raw_tail: Option<&str>,
+        authorize: impl FnOnce() -> Result<(), SpawnError>,
+    ) -> Result<Self, SpawnError> {
+        spawn_inner_guarded(spec, SpawnFault::None, raw_tail, authorize)
+    }
+
     pub fn take_stdout(&mut self) -> Option<PipeReader> {
         self.stdout.take()
     }
@@ -425,6 +433,15 @@ fn verify_terminate_windows(
 }
 
 fn spawn_inner(spec: &SpawnSpec, fault: SpawnFault) -> Result<ProcessTree, SpawnError> {
+    spawn_inner_guarded(spec, fault, None, || Ok(()))
+}
+
+fn spawn_inner_guarded(
+    spec: &SpawnSpec,
+    fault: SpawnFault,
+    raw_tail: Option<&str>,
+    authorize: impl FnOnce() -> Result<(), SpawnError>,
+) -> Result<ProcessTree, SpawnError> {
     let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let (out_r, out_w) = create_pipe_inheritable_write()?;
@@ -515,6 +532,13 @@ fn spawn_inner(spec: &SpawnSpec, fault: SpawnFault) -> Result<ProcessTree, Spawn
     };
 
     let mut cmdline = build_command_line(&spec.program, &spec.args);
+    let application = raw_tail.map(|tail| {
+        cmdline.pop();
+        cmdline.push(u16::from(b' '));
+        cmdline.extend(tail.encode_utf16());
+        cmdline.push(0);
+        to_wide_null(spec.program.as_os_str())
+    });
     let cwd_wide = spec.cwd.as_ref().map(|p| to_wide_null(p.as_os_str()));
     let mut env_block = spec.env.as_ref().map(|vars| build_env_block(vars));
 
@@ -524,9 +548,12 @@ fn spawn_inner(spec: &SpawnSpec, fault: SpawnFault) -> Result<ProcessTree, Spawn
         flags |= CREATE_UNICODE_ENVIRONMENT;
     }
 
+    authorize()?;
     let ok = unsafe {
         CreateProcessW(
-            ptr::null(),
+            application
+                .as_ref()
+                .map_or(ptr::null(), |path| path.as_ptr()),
             cmdline.as_mut_ptr(),
             ptr::null(),
             ptr::null(),

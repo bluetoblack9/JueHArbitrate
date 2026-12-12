@@ -291,6 +291,21 @@ fn git_clean_worktree_keeps_the_turn_armed() {
 }
 
 #[test]
+fn gated_git_capture_skips_runner_and_preserves_the_turn() {
+    let fixture = GitFixture::new();
+    let manager = fixture.manager();
+    manager.maybe_create_git_gated(&action("revoked"), || false);
+    let script = fixture.git.0.lock().unwrap();
+    assert!(script.calls.is_empty());
+    assert!(script.refs.is_empty());
+    drop(script);
+    manager.maybe_create_git_gated(&action("current"), || true);
+    let rows = manager.list_git_checkpoints().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].label, "current");
+}
+
+#[test]
 fn git_non_repository_warns_once_and_invalid_session_never_invokes_git() {
     let fixture = GitFixture::new();
     fixture.git.0.lock().unwrap().not_repo = true;

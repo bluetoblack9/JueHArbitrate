@@ -37,6 +37,8 @@ mod git;
 mod snapshot;
 mod target;
 
+pub use snapshot::{SnapshotBinding, SnapshotCapture, UnrecordedSnapshot};
+
 // 保留 M2.0 既有导出：ChangeKind, ActionSummary
 pub const SCHEMA_VERSION: u32 = 1;
 pub const ZERO_SHA: &str = "0";
@@ -197,6 +199,7 @@ pub enum CheckpointError {
     InvalidSessionId(String),
     InvalidTarget(PathBuf),
     InvalidSnapshot,
+    AuthorizationChanged,
     RecoveryRequired(PathBuf),
     NoGitCheckpoints,
     TurnNotFound(u64),
@@ -422,6 +425,7 @@ impl CheckpointSink for NoopSink {
 impl fmt::Display for CheckpointError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AuthorizationChanged => f.write_str("checkpoint authorization changed"),
             Self::NotConfigured => write!(f, "checkpoint storage is not configured"),
             Self::InvalidSessionId(id) => write!(f, "invalid checkpoint session ID {id:?}"),
             Self::InvalidTarget(path) => write!(f, "invalid checkpoint target {}", path.display()),

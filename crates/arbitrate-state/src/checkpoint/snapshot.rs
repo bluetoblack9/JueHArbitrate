@@ -1,14 +1,33 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::target::{PublishError, TargetPath};
+use super::target::{ObservedFile, PublishError, TargetPath, VerifiedTarget};
 use super::{
     BINARY_SNIFF_BYTES, CheckpointError, CheckpointEvent, CheckpointEventKind, CheckpointManager,
     FileEvent, FileEventKind, PendingSnapshot, SCHEMA_VERSION, encode_row, is_link, write_index,
 };
 use crate::fs_atomic::{prepare_workspace_file, remove_dir_all_force};
+
+/// Live tool handles plus the optional text shown during edit approval.
+pub struct SnapshotBinding {
+    pub parent: File,
+    pub existing: Option<File>,
+    pub preview: Option<Vec<u8>>,
+}
+
+pub enum SnapshotCapture {
+    Skipped,
+    Recorded(PendingSnapshot),
+    Unrecorded(UnrecordedSnapshot),
+}
+
+/// Holds the project lock when a record could safely be skipped after a storage error.
+pub struct UnrecordedSnapshot {
+    pub warning: CheckpointError,
+    _lock: File,
+}
 
 impl CheckpointManager {
     pub fn snapshot_file(
@@ -33,10 +52,77 @@ impl CheckpointManager {
         let lock = self.project_lock()?;
         let target = self.verify_target(path)?;
         self.recover_file()?;
-        let mut history = self.load_file_events()?;
+        let history = self.load_file_events()?;
         self.ensure_no_pending_target(&history, &target)?;
 
         let before = target.read()?;
+        let seq = self.record_snapshot(&target, &before, history, tool, call_id)?;
+        Ok(Some(self.pending(lock, target, before, seq)))
+    }
+
+    /// Captures a target under the project lock after the caller revalidates authorization.
+    pub fn capture_for_write(
+        &self,
+        path: &Path,
+        tool: &str,
+        call_id: &str,
+        allow: impl Fn() -> bool,
+        prepare: impl FnOnce() -> Result<SnapshotBinding, CheckpointError>,
+    ) -> Result<SnapshotCapture, CheckpointError> {
+        match self.classify_target(path)? {
+            TargetPath::Workspace(_) => {}
+            TargetPath::Metadata | TargetPath::Outside => return Ok(SnapshotCapture::Skipped),
+        }
+        let lock = self.project_lock()?;
+        if !allow() {
+            return Err(CheckpointError::AuthorizationChanged);
+        }
+        let binding = prepare()?;
+        let target = self.verify_target(path)?;
+        target.verify_binding(&binding.parent, binding.existing.as_ref())?;
+        if !allow() {
+            return Err(CheckpointError::AuthorizationChanged);
+        }
+        self.recover_file()?;
+        let history = self.load_file_events()?;
+        self.ensure_no_pending_target(&history, &target)?;
+        let before = target.read_with_limit(binding.preview.as_ref().map(Vec::len))?;
+        if let Some(preview) = &binding.preview
+            && before.bytes.as_ref() != Some(preview)
+        {
+            return Err(CheckpointError::ExternalModification {
+                path: path.into(),
+                op: "checkpoint capture after edit preview",
+            });
+        }
+        if !allow() {
+            return Err(CheckpointError::AuthorizationChanged);
+        }
+        match self.record_snapshot(&target, &before, history, tool, call_id) {
+            Ok(seq) => Ok(SnapshotCapture::Recorded(
+                self.pending(lock, target, before, seq),
+            )),
+            Err(warning @ CheckpointError::Io(_)) => {
+                target.revalidate()?;
+                let history = self.load_file_events()?;
+                self.ensure_no_pending_target(&history, &target)?;
+                Ok(SnapshotCapture::Unrecorded(UnrecordedSnapshot {
+                    warning,
+                    _lock: lock,
+                }))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn record_snapshot(
+        &self,
+        target: &VerifiedTarget,
+        before: &ObservedFile,
+        mut history: Vec<FileEvent>,
+        tool: &str,
+        call_id: &str,
+    ) -> Result<u64, CheckpointError> {
         let seq = history
             .last()
             .map_or(0, |event| event.seq)
@@ -77,14 +163,24 @@ impl CheckpointManager {
         target.revalidate()?;
         history.push(event);
         write_index(&index, &history)?;
-        Ok(Some(PendingSnapshot {
+        Ok(seq)
+    }
+
+    fn pending(
+        &self,
+        lock: File,
+        target: VerifiedTarget,
+        before: ObservedFile,
+        seq: u64,
+    ) -> PendingSnapshot {
+        PendingSnapshot {
             manager: Arc::clone(&self.identity),
             target,
             before,
             seq,
             write_started: false,
             _lock: lock,
-        }))
+        }
     }
 
     /// Publishes a replacement tied to this capture. The file identity survives the rename,
@@ -119,7 +215,7 @@ impl CheckpointManager {
         after_bytes: &[u8],
     ) -> Result<(), CheckpointError> {
         self.check_snapshot_owner(&snapshot)?;
-        let after = snapshot.target.read()?;
+        let after = snapshot.target.read_with_limit(Some(after_bytes.len()))?;
         if after.bytes.as_deref() != Some(after_bytes) {
             return Err(modified(&snapshot, "snapshot finalisation"));
         }
@@ -134,7 +230,7 @@ impl CheckpointManager {
         if !after_binary {
             self.put_blob(&event.after_sha, after_bytes)?;
         }
-        if snapshot.target.read()? != after {
+        if snapshot.target.read_with_limit(Some(after_bytes.len()))? != after {
             return Err(modified(&snapshot, "snapshot finalisation"));
         }
         write_index(&index, &history)?;
@@ -148,6 +244,38 @@ impl CheckpointManager {
         drop(snapshot);
         self.emit(&notification);
         Ok(())
+    }
+
+    /// Finalises an exclusive creation using the identity of the live creation handle.
+    pub fn finalise_created_snapshot(
+        &self,
+        mut snapshot: PendingSnapshot,
+        created: &File,
+        after_bytes: &[u8],
+    ) -> Result<(), CheckpointError> {
+        self.check_snapshot_owner(&snapshot)?;
+        if snapshot.write_started || snapshot.before.bytes.is_some() {
+            return Err(CheckpointError::InvalidSnapshot);
+        }
+        snapshot.target.bind_created(created)?;
+        snapshot.write_started = true;
+        self.finalise_snapshot(snapshot, after_bytes)
+    }
+
+    /// Cancels a create capture after the caller's exclusive creation reported a collision.
+    pub fn cancel_create_collision(
+        &self,
+        snapshot: PendingSnapshot,
+    ) -> Result<(), CheckpointError> {
+        self.check_snapshot_owner(&snapshot)?;
+        if snapshot.write_started || snapshot.before.bytes.is_some() {
+            return Err(CheckpointError::InvalidSnapshot);
+        }
+        snapshot.target.revalidate_parents()?;
+        let mut history = self.load_file_events()?;
+        snapshot.latest_event(&mut history)?.cancelled = true;
+        snapshot.target.revalidate_parents()?;
+        write_index(&self.file_index_path()?, &history)
     }
 
     pub fn cancel_snapshot(&self, snapshot: PendingSnapshot) -> Result<(), CheckpointError> {

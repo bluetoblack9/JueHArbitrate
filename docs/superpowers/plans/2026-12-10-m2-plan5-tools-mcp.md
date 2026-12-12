@@ -492,3 +492,19 @@ cargo test --workspace --locked -- -q
 cargo test --locked --test dependency_graph --all-features -- -q
 cargo test -p arbitrate-tools --locked --test contracts -- -q
 ~~~
+
+## Plan 5 实施覆盖
+
+Rust 测试从锁定的本地 Seek 源码及同包测试提取行为锚点，并用本项目的契约决定期望值。下表记录实际测试落点。
+
+| 交付项 | Rust 覆盖 |
+| --- | --- |
+| F0–F2 文件和检查点 | `file_reads.rs` 的 `read_only_backs_complete_visible_text`、`invalid_text_and_output_elision_do_not_create_complete_observations`、`recursive_analysis_skips_links_and_rejects_external_roots`。 `file_writes.rs` 的读写联动、NFC、LCS 预算和越界预览用例，结合 `snapshotter.rs` 的锁等待、撤销/重做和存储故障路径。 |
+| P1 进程所有权和观测 | `shell_jobs.rs` 的 argv、受信 CWD、头尾预算、前台取消回收、后台独立和 monitor 权限。 `bgjob` 库单测及集成测试验证启动与回收边界。产品入口 trampoline 随 Plan 7 验收。 |
+| P2 Git 和语义引用 | `git_tool.rs` 的最终 argv、真实仓库只读查询及拒绝外部效果。 `references_tool.rs` 覆盖 UTF-16 坐标、受信进程、长 URI、片段及取消。Git 子进程依据稳定的仓库布局执行，外部进程并发替换元数据路径仍需隔离。 |
+| N1–N2 网络读取和 DeepSeek | `webfetch.rs` 和 `webfetch` 库单测覆盖地址、端口、逐跳解析绑定、响应预算与取消。 `deepseek_tools.rs` 覆盖费用、实际请求与流式输出、FIM 补全接真实编辑。 |
+| S1 交互、计划和重放 | `ask_user.rs`、`plan_mode_tools.rs` 和 `plan_snapshot.rs` 覆盖 picker、应用后取消、调整后重新审批、快照及已提交决定重放。Agent 取消收尾和持久恢复分别由 Plan 6 与 Plan 7 接线。 |
+| S2–S3 技能和记忆 | `skill_tool.rs`、`skill_install_tools.rs`、`memory_tools.rs` 及状态层 `skillmgr` 测试覆盖统计、暂存会话、授权后的实际目标、锁内重验和记忆效果。 |
+| B3 MCP 与 I1 会话组装 | `mcpconfig.rs`、`mcp_client.rs`、`registry_mcp.rs` 覆盖同缓冲区授权、连接生命周期与协议桥。根包 `mcp_client_stdio.rs` 经真实替身覆盖发现、白名单、冻结及收尾。 `registry_tools.rs` 覆盖 24 项 schema、分车道注册、跨会话隔离和无盘自动副作用。 |
+
+macOS 技能安装在关键阶段复核授权及父目录身份，并通过持有的目录句柄取得当前路径。事务操作仍按该路径重新打开目录。父目录遭外部进程并发改名或替换时，复核与路径重开之间的窗口有待用目录句柄相对操作闭合。现有屏障测试覆盖阶段复核，完整的目录绑定仍是本计划的签收项。

@@ -362,9 +362,22 @@ impl Job {
     }
 
     fn poll_snapshot(&self) -> PollResult {
+        self.snapshot(true)
+    }
+
+    pub(crate) fn status_snapshot(&self) -> PollResult {
+        self.snapshot(false)
+    }
+
+    fn snapshot(&self, read_output: bool) -> PollResult {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (window, new_cur, dropped) = guard.ring.read_from(guard.read_cur);
-        guard.read_cur = new_cur;
+        let (window, dropped) = if read_output {
+            let (window, new_cur, dropped) = guard.ring.read_from(guard.read_cur);
+            guard.read_cur = new_cur;
+            (window, dropped)
+        } else {
+            (Vec::new(), 0)
+        };
         let elapsed = guard.end.map_or_else(
             || self.start.elapsed(),
             |e| e.saturating_duration_since(self.start),
@@ -426,7 +439,7 @@ impl Job {
         self.bump_seq();
     }
 
-    fn request_managed_kill(&self) {
+    pub(crate) fn request_managed_kill(&self) {
         let next_gen = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.status.is_terminal_clean() {
@@ -441,7 +454,7 @@ impl Job {
         self.bump_seq();
     }
 
-    async fn kill_self(&self) -> Result<(), BgJobError> {
+    pub(crate) async fn kill_self(&self) -> Result<(), BgJobError> {
         let (managed, already_clean, manual_killer) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.status.is_terminal_clean() {
@@ -641,6 +654,10 @@ impl ForegroundJob {
 
     pub async fn kill(&self) -> Result<(), BgJobError> {
         self.job.kill_self().await
+    }
+
+    pub(crate) fn request_kill(&self) {
+        self.job.request_managed_kill();
     }
 }
 
@@ -982,6 +999,30 @@ impl Manager {
             .get(id)
             .or_else(|| guard.foreground.get(id))
             .cloned()
+    }
+
+    /// Resolve only the background namespace exposed to the monitor tool.
+    pub(crate) fn background_job(&self, id: &str) -> Result<Arc<Job>, BgJobError> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = guard.jobs.get(id) {
+            return Ok(Arc::clone(job));
+        }
+        let mut known: Vec<_> = guard.jobs.keys().cloned().collect();
+        known.sort();
+        Err(BgJobError::UnknownJob {
+            id: id.into(),
+            known,
+        })
+    }
+
+    pub(crate) fn release_foreground(&self, job: &ForegroundJob) {
+        if job.status().is_terminal_clean() {
+            self.state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .foreground
+                .remove(job.id());
+        }
     }
 
     pub fn poll(&self, id: &str) -> Result<PollResult, BgJobError> {

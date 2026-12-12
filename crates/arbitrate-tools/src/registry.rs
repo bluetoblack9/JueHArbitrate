@@ -280,6 +280,11 @@ impl Registry {
         self.entries.is_empty()
     }
 
+    /// Reports whether the wire schema has been frozen by a call to [`Self::wire`].
+    pub fn is_frozen(&self) -> bool {
+        self.frozen_wire.get().is_some()
+    }
+
     /// Returns registered tool names in lexicographically sorted order.
     pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.by_name.keys().cloned().collect();

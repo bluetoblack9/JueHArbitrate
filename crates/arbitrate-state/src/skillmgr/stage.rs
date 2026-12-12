@@ -19,6 +19,7 @@ use crate::skill::{
 use super::archive::{
     copy_tree, extract_archive, reject_reserved_metadata, safe_join_archive_path,
 };
+use super::binding::{PreparedInstallTarget, node_id_optional};
 use super::manage::resolve_parent;
 use super::{
     BODY_PREVIEW_CHARS, CommitOptions, GitFetchRequest, InstallResult, MAX_ARCHIVE_EXTRACTED_BYTES,
@@ -27,6 +28,11 @@ use super::{
 };
 
 const INTENT_SCHEMA_VERSION: u32 = 1;
+
+type BoundCommit<'a> = (
+    &'a PreparedInstallTarget,
+    &'a mut dyn FnMut() -> Result<(), SkillMgrError>,
+);
 
 #[derive(Default)]
 pub struct StageStore {
@@ -104,6 +110,16 @@ impl StageStore {
     }
 
     pub fn stage(&self, opts: &StageOptions) -> Result<StagePreview, SkillMgrError> {
+        self.stage_checked(opts, || Ok(()))
+    }
+
+    /// Checks the caller's permission before downloads and staging writes, and
+    /// drops the private staging directory if permission ends during fetching.
+    pub fn stage_checked(
+        &self,
+        opts: &StageOptions,
+        mut gate: impl FnMut() -> Result<(), SkillMgrError>,
+    ) -> Result<StagePreview, SkillMgrError> {
         if let Some(name) = &opts.name {
             require_skill_name(name)?;
         }
@@ -117,18 +133,20 @@ impl StageStore {
             SourceType::Auto => detect_source_type(source),
             source_type => source_type,
         };
+        gate()?;
         let archive = if source_type == SourceType::Https {
             Some(download_archive(source, opts)?)
         } else {
             None
         };
 
+        gate()?;
         let directory = StageDir::new()?;
         let package = directory.0.join("pkg");
         let (normalized_source, resolved_commit) = match source_type {
             SourceType::Local => (stage_local(source, &package)?, None),
             SourceType::Git => {
-                let commit = stage_git(source, opts, &directory.0, &package)?;
+                let commit = stage_git(source, opts, &directory.0, &package, &mut gate)?;
                 (source.to_owned(), (!commit.is_empty()).then_some(commit))
             }
             SourceType::Https => {
@@ -155,6 +173,7 @@ impl StageStore {
         require_skill_name(&name)?;
 
         let (files, content_digest) = package_digest(&package)?;
+        gate()?;
         let mut entries = self.entries.lock().unwrap();
         let stage_id = loop {
             let id = opaque_hex_token_32()?;
@@ -275,6 +294,50 @@ impl StageStore {
         self.commit_locked(stage_id, opts, &target)
     }
 
+    /// Commits to the same physical destination shown before approval.
+    /// The caller's gate is checked before directory creation, after acquiring the
+    /// installation lock, and just before the transaction publishes.
+    pub fn commit_prepared(
+        &self,
+        stage_id: &str,
+        opts: &CommitOptions,
+        target: PreparedInstallTarget,
+        gate: impl FnMut() -> Result<(), SkillMgrError>,
+    ) -> Result<InstallResult, SkillMgrError> {
+        self.commit_prepared_using(stage_id, opts, target, gate, |_| Ok(()))
+    }
+
+    fn commit_prepared_using(
+        &self,
+        stage_id: &str,
+        opts: &CommitOptions,
+        mut target: PreparedInstallTarget,
+        mut gate: impl FnMut() -> Result<(), SkillMgrError>,
+        before: impl FnMut(PublishStep) -> io::Result<()>,
+    ) -> Result<InstallResult, SkillMgrError> {
+        gate()?;
+        target.verify()?;
+        let reservation = self.reserve(stage_id)?;
+        let name = &reservation.record.preview.name;
+        if opts.project != target.project()
+            || target
+                .path()
+                .file_name()
+                .is_none_or(|part| part != name.as_str())
+        {
+            return Err(target.changed());
+        }
+        validate_expected(&reservation.record, opts)?;
+        self.validate_digest(&reservation, opts)?;
+        target.materialize(&mut gate)?;
+        gate()?;
+        target.verify()?;
+        let lock = TargetLock::lock_in(&target.working_parent()?, name, !opts.project)?;
+        gate()?;
+        target.verify()?;
+        self.commit_reserved(reservation, opts, &lock, Some((&target, &mut gate)), before)
+    }
+
     pub(super) fn commit_locked(
         &self,
         stage_id: &str,
@@ -303,7 +366,7 @@ impl StageStore {
         stage_id: &str,
         opts: &CommitOptions,
         target: &TargetLock,
-        mut before: impl FnMut(PublishStep) -> io::Result<()>,
+        before: impl FnMut(PublishStep) -> io::Result<()>,
     ) -> Result<InstallResult, SkillMgrError> {
         let reservation = self.reserve(stage_id)?;
         let record = &reservation.record;
@@ -314,13 +377,23 @@ impl StageStore {
             });
         }
         validate_expected(record, opts)?;
+        self.validate_digest(&reservation, opts)?;
+        self.commit_reserved(reservation, opts, target, None, before)
+    }
+
+    fn validate_digest(
+        &self,
+        reservation: &Reservation<'_>,
+        opts: &CommitOptions,
+    ) -> Result<(), SkillMgrError> {
+        let record = &reservation.record;
         if reject_reserved_metadata(&record.package).is_err()
             || !package_digest(&record.package)
                 .is_ok_and(|(_, digest)| digest == record.preview.content_digest)
         {
             reservation.consume();
             return Err(SkillMgrError::StageDigestMismatch {
-                stage_id: stage_id.to_owned(),
+                stage_id: reservation.id.to_owned(),
             });
         }
         if opts
@@ -332,8 +405,23 @@ impl StageStore {
                 "staged skill digest differs from the approved digest".into(),
             ));
         }
+        Ok(())
+    }
 
+    fn commit_reserved(
+        &self,
+        reservation: Reservation<'_>,
+        opts: &CommitOptions,
+        target: &TargetLock,
+        mut binding: Option<BoundCommit<'_>>,
+        mut before: impl FnMut(PublishStep) -> io::Result<()>,
+    ) -> Result<InstallResult, SkillMgrError> {
+        let record = &reservation.record;
         target.recover()?;
+        if let Some((binding, gate)) = &mut binding {
+            gate()?;
+            binding.verify_parents()?;
+        }
         let old = symlink_metadata_optional(&target.target)?;
         if old.as_ref().is_some_and(|meta| !install_target_type(meta)) {
             return Err(SkillMgrError::InvalidInput(format!(
@@ -344,19 +432,62 @@ impl StageStore {
         if old.is_some() && !opts.force {
             return Err(SkillMgrError::AlreadyExists(target.target.clone()));
         }
+        let bound_target = binding.as_ref().map(|(binding, _)| *binding);
+        let working_parent = || {
+            bound_target.map_or_else(
+                || Ok(target.parent.clone()),
+                PreparedInstallTarget::working_parent,
+            )
+        };
+        // Recovery is allowed to restore the old package. Bind that post-recovery target
+        // before the copy so later publication still applies to the same entry.
+        let observed = if bound_target.is_some() {
+            node_id_optional(&target.target)?
+        } else {
+            None
+        };
         let transaction = target.begin()?;
-        let outcome = prepare_install(&transaction, record, opts, target.private, &mut before)
-            .and_then(|()| {
+        let outcome = (|| {
+            prepare_install(&transaction, record, opts, target.private, |step, path| {
+                before(step).map_err(|err| io_at(path, err))?;
+                if let Some((binding, gate)) = &mut binding {
+                    gate()?;
+                    binding.verify_parents()?;
+                }
+                Ok(())
+            })?;
+            if let Some((binding, gate)) = &mut binding {
+                before(PublishStep::Publish).map_err(|err| io_at(binding.path(), err))?;
+                gate()?;
+                binding.verify_parents()?;
+                if node_id_optional(binding.path())? != observed {
+                    return Err(binding.changed());
+                }
+                let parent = working_parent()?;
+                let current = transaction.in_parent(&parent);
+                let publish_target = parent.join(&target.name);
+                publish_install(&current, &publish_target, old.is_some(), &mut |step| {
+                    if step == PublishStep::Publish {
+                        Ok(())
+                    } else {
+                        before(step)
+                    }
+                })
+            } else {
                 publish_install(&transaction, &target.target, old.is_some(), &mut before)
-            });
+            }
+        })();
         if let Err(err) = outcome {
             if matches!(err, SkillMgrError::StageDigestMismatch { .. }) {
                 reservation.consume();
             }
             if !matches!(err, SkillMgrError::PublishRollback { .. }) {
                 // A leftover intent lets the next operation retry cleanup if either removal fails.
-                if remove_entry_force(&transaction.new).is_ok() {
-                    let _ = fs::remove_file(&transaction.intent);
+                if let Ok(parent) = working_parent() {
+                    let current = transaction.in_parent(&parent);
+                    if remove_entry_force(&current.new).is_ok() {
+                        let _ = fs::remove_file(&current.intent);
+                    }
                 }
             }
             return Err(err);
@@ -371,9 +502,12 @@ impl StageStore {
                 staged.directory.0.display()
             ));
         }
-        let cleanup = before(PublishStep::CleanBackup)
-            .and_then(|()| remove_entry_force(&transaction.backup))
-            .and_then(|()| fs::remove_file(&transaction.intent));
+        let cleanup = (|| {
+            before(PublishStep::CleanBackup).map_err(|err| io_at(&target.parent, err))?;
+            let current = transaction.in_parent(&working_parent()?);
+            remove_entry_force(&current.backup).map_err(|err| io_at(&current.backup, err))?;
+            fs::remove_file(&current.intent).map_err(|err| io_at(&current.intent, err))
+        })();
         if let Err(err) = cleanup {
             warnings.push(format!(
                 "could not clean up published skill {}: {err}",
@@ -382,7 +516,9 @@ impl StageStore {
         }
         Ok(InstallResult {
             name: record.preview.name.clone(),
-            dir: target.target.clone(),
+            dir: bound_target
+                .map_or(target.target.as_path(), PreparedInstallTarget::path)
+                .to_owned(),
             source_type: record.preview.source_type,
             warnings,
         })
@@ -449,6 +585,7 @@ fn stage_git(
     opts: &StageOptions,
     directory: &Path,
     package: &Path,
+    mut gate: impl FnMut() -> Result<(), SkillMgrError>,
 ) -> Result<String, SkillMgrError> {
     let fetcher = opts
         .git_fetcher
@@ -471,7 +608,9 @@ fn stage_git(
         subpath: None,
         dest_dir: checkout.clone(),
     };
+    gate()?;
     let result = fetcher.fetch_repo(&request)?;
+    gate()?;
     require_directory(&checkout)?;
     require_directory(&result.checkout_dir)?;
     let requested_root = canonical_project_root(&checkout).map_err(|err| io_at(&checkout, err))?;
@@ -632,6 +771,17 @@ struct TransactionPaths {
     backup: PathBuf,
 }
 
+impl TransactionPaths {
+    fn in_parent(&self, parent: &Path) -> Self {
+        let rebase = |path: &Path| parent.join(path.file_name().expect("transaction filename"));
+        Self {
+            intent: rebase(&self.intent),
+            new: rebase(&self.new),
+            backup: rebase(&self.backup),
+        }
+    }
+}
+
 impl TargetLock {
     pub(super) fn open(
         parent: &Path,
@@ -666,6 +816,10 @@ impl TargetLock {
             ensure_private_dir(&parent).map_err(|err| io_at(&parent, err))?;
         }
 
+        Self::lock_in(&parent, name, private)
+    }
+
+    fn lock_in(parent: &Path, name: &str, private: bool) -> Result<Self, SkillMgrError> {
         let lock_path = parent.join(format!(".{name}.install.lock"));
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -697,7 +851,7 @@ impl TargetLock {
         file.lock().map_err(|err| io_at(&lock_path, err))?;
         Ok(Self {
             target: parent.join(name),
-            parent,
+            parent: parent.to_owned(),
             name: name.to_owned(),
             private,
             _file: file,
@@ -821,9 +975,9 @@ fn prepare_install(
     record: &StagedRecord,
     opts: &CommitOptions,
     private: bool,
-    before: &mut impl FnMut(PublishStep) -> io::Result<()>,
+    mut before: impl FnMut(PublishStep, &Path) -> Result<(), SkillMgrError>,
 ) -> Result<(), SkillMgrError> {
-    before(PublishStep::Copy).map_err(|err| io_at(&paths.new, err))?;
+    before(PublishStep::Copy, &paths.new)?;
     copy_tree(&record.package, &paths.new, private)?;
     if package_digest(&paths.new)?.1 != record.preview.content_digest {
         return Err(SkillMgrError::StageDigestMismatch {
@@ -846,7 +1000,7 @@ fn prepare_install(
         };
         let bytes =
             serde_json::to_vec(&sidecar).map_err(|err| io_at(&path, io::Error::other(err)))?;
-        before(PublishStep::WriteRecord).map_err(|err| io_at(&path, err))?;
+        before(PublishStep::WriteRecord, &path)?;
         atomic_write_bytes(&path, &bytes, true).map_err(|err| io_at(&path, err))?;
     }
     Ok(())
@@ -947,6 +1101,157 @@ mod tests {
             .record
             .package
             .clone()
+    }
+
+    #[test]
+    fn revoked_while_waiting_for_install_lock_does_not_recover_or_prepare() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        package(&source, "new");
+        let parent = fixture.0.join("skills");
+        fs::create_dir(&parent).unwrap();
+        let lock = TargetLock::open(&parent, "alpha", true, true).unwrap();
+        let intent = lock.intent_path();
+        // An authorization failure must leave even a recoverable, valid intent alone.
+        let transaction = lock.begin().unwrap();
+        fs::create_dir(&transaction.new).unwrap();
+        let intent_bytes = fs::read(&intent).unwrap();
+
+        let store = StageStore::new();
+        let stage = stage_local_package(&store, &source);
+        let prepared = super::super::prepare_install_target("alpha", false, &parent).unwrap();
+        let live = AtomicBool::new(true);
+        let (ready, waiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut checks = 0;
+                store.commit_prepared(&stage.stage_id, &CommitOptions::default(), prepared, || {
+                    checks += 1;
+                    if checks == 2 {
+                        ready.send(()).unwrap();
+                        return Ok(());
+                    }
+                    if live.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err(SkillMgrError::EffectInterrupted)
+                    }
+                })
+            });
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            live.store(false, Ordering::SeqCst);
+            drop(lock);
+            assert!(matches!(
+                worker.join().unwrap(),
+                Err(SkillMgrError::EffectInterrupted)
+            ));
+        });
+        assert_eq!(fs::read(intent).unwrap(), intent_bytes);
+        assert!(transaction.new.is_dir());
+        assert!(!parent.join("alpha").exists());
+        assert!(store.peek(&stage.stage_id).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_replaced_before_publication_preserves_old_install_and_stage() {
+        for step in [
+            PublishStep::Copy,
+            PublishStep::WriteRecord,
+            PublishStep::Publish,
+        ] {
+            assert_parent_replacement_preserves_install(step);
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_parent_replacement_preserves_install(replace_at: PublishStep) {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        package(&source, "new");
+        let parent = fixture.0.join("skills");
+        let moved = fixture.0.join("skills-moved");
+        package(&parent.join("alpha"), "old");
+        let old = fs::read(parent.join("alpha/SKILL.md")).unwrap();
+        let store = StageStore::new();
+        let stage = stage_local_package(&store, &source);
+        let prepared = super::super::prepare_install_target("alpha", false, &parent).unwrap();
+        let opts = CommitOptions {
+            force: true,
+            ..CommitOptions::default()
+        };
+        let result = store.commit_prepared_using(
+            &stage.stage_id,
+            &opts,
+            prepared,
+            || Ok(()),
+            |step| {
+                if step == replace_at {
+                    fs::rename(&parent, &moved)?;
+                    fs::create_dir(&parent)?;
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(SkillMgrError::TargetChanged(_))));
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+        assert_eq!(fs::read(moved.join("alpha/SKILL.md")).unwrap(), old);
+        assert!(!moved.join(".alpha.install-pending.json").exists());
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), 2);
+        assert!(store.peek(&stage.stage_id).is_ok());
+    }
+
+    #[test]
+    fn cancellation_after_publish_reports_commit_and_cleanup_failure() {
+        use std::cell::Cell;
+
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        package(&source, "new");
+        let parent = fixture.0.join("skills");
+        let store = StageStore::new();
+        let stage = stage_local_package(&store, &source);
+        let target = super::super::prepare_install_target("alpha", false, &parent).unwrap();
+        let cancelled = Cell::new(false);
+        let outcome = store
+            .commit_prepared_using(
+                &stage.stage_id,
+                &CommitOptions::default(),
+                target,
+                || {
+                    if cancelled.get() {
+                        Err(SkillMgrError::EffectInterrupted)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |step| {
+                    if step == PublishStep::CleanBackup {
+                        cancelled.set(true);
+                        return Err(io::Error::other("injected cleanup failure"));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(cancelled.get());
+        assert_eq!(outcome.dir, parent.join("alpha"));
+        assert!(outcome.dir.join("SKILL.md").is_file());
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("clean up published skill"))
+        );
+        assert!(matches!(
+            store.peek(&stage.stage_id),
+            Err(SkillMgrError::UnknownStageId(_))
+        ));
     }
 
     #[test]

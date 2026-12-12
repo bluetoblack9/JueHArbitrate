@@ -148,6 +148,13 @@ impl std::fmt::Debug for ProcessTree {
 
 impl ProcessTree {
     pub fn spawn(spec: &SpawnSpec) -> Result<Self, SpawnError> {
+        Self::spawn_guarded(spec, || Ok(()))
+    }
+
+    pub(crate) fn spawn_guarded(
+        spec: &SpawnSpec,
+        authorize: impl FnOnce() -> Result<(), SpawnError>,
+    ) -> Result<Self, SpawnError> {
         let (out_r, out_w) = make_cloexec_pipe().map_err(|e| SpawnError {
             message: format!("create stdout pipe: {e}"),
             uncleaned: None,
@@ -183,6 +190,7 @@ impl ProcessTree {
             });
         }
 
+        authorize()?;
         let child = cmd.spawn().map_err(|e| SpawnError {
             message: format!("spawn {:?}: {e}", spec.program),
             uncleaned: None,
@@ -449,14 +457,18 @@ mod tests {
 
     #[tokio::test]
     async fn leader_reaped_observing_retry_sends_zero_second_sigkill() {
-        // Spawn a short-lived process group with a live child, immediately move
-        // into LeaderReapedObserving while child is still alive briefly, verify
-        // timeout fails with 0 SIGKILLs and subsequent retry observes ESRCH -> Clean
-        // with still 0 SIGKILLs.
+        // Keep the process group alive until the first observation completes,
+        // even if this test is descheduled before the observation starts.
+        let fixture =
+            std::env::temp_dir().join(format!("arbitrate-observation-{}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
         let spec = SpawnSpec {
             program: "/bin/sh".into(),
-            args: vec!["-c".into(), "sleep 0.25".into()],
-            cwd: None,
+            args: vec![
+                "-c".into(),
+                "while [ ! -f release ]; do /bin/sleep 0.01; done".into(),
+            ],
+            cwd: Some(fixture.clone()),
             env: None,
         };
         let mut tree = ProcessTree::spawn(&spec).unwrap();
@@ -471,18 +483,19 @@ mod tests {
         let sigkill_counter = Arc::clone(&tree.sigkill_count);
 
         let first = tree.terminate_and_verify_reap().await;
+        std::fs::write(fixture.join("release"), []).unwrap();
+        tokio::task::spawn_blocking(move || reap_pid(pgid))
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(fixture).unwrap();
         assert!(first.is_err(), "pgid should still be alive after 20ms");
         assert_eq!(sigkill_counter.load(Ordering::SeqCst), 0);
         assert_eq!(tree.phase, UnixTreePhase::LeaderReapedObserving { pgid });
 
-        // Now restore observation timeout; once sleep 0.25 finishes (and we reap it
-        // cleanly via waitpid on the shell pid), read-only observation reaches Clean
-        // with ZERO SIGKILL ever sent in LeaderReapedObserving!
+        // After the group exits, read-only observation reaches Clean without
+        // issuing SIGKILL.
         tree.descendant_timeout = Duration::from_secs(2);
-        let reap_handle = tokio::task::spawn_blocking(move || {
-            let _ = reap_pid(pgid);
-        });
-        reap_handle.await.unwrap();
         let second = tree.terminate_and_verify_reap().await;
         assert!(
             second.is_ok(),

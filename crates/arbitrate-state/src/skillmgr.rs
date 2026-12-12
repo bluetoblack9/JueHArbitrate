@@ -64,11 +64,13 @@ use serde::{Deserialize, Serialize};
 use crate::skill::{SkillSet, is_valid_skill_name};
 
 mod archive;
+mod binding;
 mod create;
 mod draft;
 mod manage;
 mod stage;
 
+pub use binding::{PreparedInstallTarget, prepare_install_target};
 pub use create::{create, write_project_skill};
 pub use draft::DraftStore;
 pub use manage::{install, resolve_install_target, uninstall, update, update_all};
@@ -123,6 +125,8 @@ pub enum SkillMgrError {
     UnsupportedArchive(String),
     UnknownStageId(String),
     StageBusy(String),
+    TargetChanged(PathBuf),
+    EffectInterrupted,
     ReservedMetadata(PathBuf),
     RecoveryRequired(PathBuf),
     PublishRollback {
@@ -322,7 +326,7 @@ pub struct DraftDetail {
 }
 
 impl SourceType {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Local => "local",
@@ -360,6 +364,12 @@ impl fmt::Display for SkillMgrError {
             Self::UnsupportedArchive(source) => write!(f, "unsupported skill archive {source:?}"),
             Self::UnknownStageId(id) => write!(f, "unknown staged skill {id:?}"),
             Self::StageBusy(id) => write!(f, "staged skill {id:?} is being committed"),
+            Self::TargetChanged(path) => {
+                write!(f, "skill installation target changed: {}", path.display())
+            }
+            Self::EffectInterrupted => {
+                f.write_str("skill installation was interrupted before publication")
+            }
             Self::ReservedMetadata(path) => write!(
                 f,
                 "source package contains reserved metadata {}",
