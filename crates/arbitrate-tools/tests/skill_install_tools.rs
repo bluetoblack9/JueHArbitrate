@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arbitrate_core::paths::{ROOT_DIR_NAME, canonical_project_root};
 use arbitrate_state::skillmgr::{FetchError, GitFetchRequest, GitFetchResult, GitFetcher};
 use arbitrate_tools::callbacks::{
     ApprovalCallback, ApprovalDecision, ApprovalFuture, ApprovalRequest,
@@ -31,7 +32,7 @@ impl Fixture {
             NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(root.join("project")).unwrap();
-        let root = arbitrate_core::paths::canonical_project_root(&root).unwrap();
+        let root = canonical_project_root(&root).unwrap();
         Self {
             cwd: root.join("project"),
             user_dir: root.join("home").join("skills"),
@@ -221,9 +222,9 @@ async fn stages_then_commits_approved_exact_preview() {
         let parent = if scope == "user" {
             fixture.user_dir.clone()
         } else {
-            fixture.cwd.join(".arbitrate/skills")
+            fixture.cwd.join(ROOT_DIR_NAME).join("skills")
         };
-        let target = parent.join("example");
+        let target = canonical_project_root(&parent.join("example")).unwrap();
         assert!(target.join("SKILL.md").is_file());
         assert_eq!(target.join(".install.json").is_file(), scope == "user");
         assert!(
@@ -241,7 +242,11 @@ async fn stages_then_commits_approved_exact_preview() {
                 .summary
                 .contains("https://fixture.invalid/repo.git")
         );
-        assert!(requests[1].summary.contains(target.to_str().unwrap()));
+        assert!(
+            requests[1].summary.contains(&target.display().to_string()),
+            "approval summary {:?} omitted the installed path {target:?}",
+            requests[1].summary
+        );
     }
 }
 
