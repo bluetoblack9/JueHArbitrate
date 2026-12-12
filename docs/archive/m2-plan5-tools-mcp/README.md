@@ -2,7 +2,7 @@
 
 本批交付 24 个内置工具、会话工具集组装和冻结、MCP 双来源配置与授权、stdio JSON-RPC 客户端与动态工具桥。上游按本机覆盖文件 `UPSTREAM-REFERENCE.local.txt` 指向的 Seek 源码静态核对，锁定提交为 `cb27b90d2979f5f840526100b28ade586d034df9`。
 
-- 实施基线为 `efbdf41765053f5a2f142359ffc46e2fb010e621`，评审修复后的实现提交为 `0f578f9291fbf36c9d996f87f59bd0d949335986`。
+- 实施基线为 `efbdf41765053f5a2f142359ffc46e2fb010e621`，评审修复后的实现提交为 `ffb61789c0a86e75f89f95bea70da0cb6e14b132`。
 - [代码评审记录](../../reviews/m2-plan5-tools-mcp-code-review.md)包含本轮修复、回归用例和剩余风险。
 - [Plan 5 执行计划](../../superpowers/plans/2026-12-10-m2-plan5-tools-mcp.md) · [实际行为覆盖](../../superpowers/plans/2026-12-10-m2-plan5-tools-mcp.md#plan-5-实施覆盖) · [M2 测试矩阵](../../m2-test-matrix.md)
 
@@ -23,13 +23,13 @@
 
 ## 三平台原生 CI
 
-实现提交 `0f578f9291fbf36c9d996f87f59bd0d949335986` 的 Push CI `48987193186` 和 PR #16 CI `48987197838` 均通过。下表列出 Push CI 的原生任务。
+实现提交 `ffb61789c0a86e75f89f95bea70da0cb6e14b132` 的 Push CI `48989047028` 和 PR #16 CI `48989052198` 均通过。下表列出 Push CI 的原生任务。
 
 | Runner | 原生 Job | 结果 |
 | --- | --- | --- |
-| `ubuntu-latest` | `150673297789` | 通过格式、严格 Clippy、工作区锁定测试、`cargo-deny` 和 musl 检查 |
-| `macos-latest` | `150673297954` | 通过格式、严格 Clippy 和工作区锁定测试 |
-| `windows-latest` | `150673297948` | 通过 Windows 原生构建、格式、严格 Clippy 和工作区锁定测试 |
+| `ubuntu-latest` | `150679089150` | 通过格式、严格 Clippy、工作区锁定测试、`cargo-deny` 和 musl 检查 |
+| `macos-latest` | `150679089139` | 通过格式、严格 Clippy 和工作区锁定测试 |
+| `windows-latest` | `150679088862` | 通过 Windows 原生构建、格式、严格 Clippy 和工作区锁定测试 |
 
 ## 接入边界
 
