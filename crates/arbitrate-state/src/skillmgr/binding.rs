@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use arbitrate_core::paths::{ROOT_DIR_NAME, canonical_project_root};
 
+#[cfg(unix)]
+use super::held_dir::HeldDir;
 use super::{SkillMgrError, io_at, is_link, require_skill_name};
 
 /// The actual destination approved by the caller, with handles to existing parents.
@@ -22,12 +24,12 @@ pub struct PreparedInstallTarget {
 
 struct Directory {
     path: PathBuf,
-    file: File,
+    _held: File,
     identity: NodeId,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct NodeId(u64, u64);
+pub(super) struct NodeId(pub(super) u64, pub(super) u64);
 
 /// Resolves an installation destination without creating directories, locks or intent files.
 /// `base` is the explicit canonical project CWD or the configured user skills directory.
@@ -97,10 +99,28 @@ impl PreparedInstallTarget {
 
     pub(super) fn verify(&self) -> Result<(), SkillMgrError> {
         self.verify_parents()?;
-        if node_id_optional(&self.path)? != self.initial_target {
+        if self.current_target_id()? != self.initial_target {
             return Err(self.changed());
         }
         Ok(())
+    }
+
+    fn current_target_id(&self) -> Result<Option<NodeId>, SkillMgrError> {
+        #[cfg(unix)]
+        if self.missing.is_empty() {
+            let name = self.path.file_name().expect("validated skill name");
+            return match HeldDir::new(self.parent_file()).stat(name) {
+                Ok(node) => Ok(Some(NodeId(node.dev, node.ino))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(io_at(&self.path, error)),
+            };
+        }
+        node_id_optional(&self.path)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn parent_file(&self) -> &File {
+        &self.directories.last().expect("physical directory")._held
     }
 
     pub(super) fn verify_parents(&self) -> Result<(), SkillMgrError> {
@@ -156,27 +176,42 @@ impl PreparedInstallTarget {
                 .expect("physical directory")
                 .path
                 .join(part);
-            let working = self.working_parent()?.join(part);
-            let mut options = fs::DirBuilder::new();
-            #[cfg(unix)]
-            if !self.project {
-                use std::os::unix::fs::DirBuilderExt;
-                options.mode(0o700);
-            }
-            options.create(&working).map_err(|err| io_at(&path, err))?;
-            let mut opened = Directory::open(&working, true)?;
-            opened.path = path;
+            let opened = self.materialize_child(part, path)?;
             self.directories.push(opened);
             self.missing.remove(0);
         }
         self.verify()
     }
 
-    pub(super) fn working_parent(&self) -> Result<PathBuf, SkillMgrError> {
-        let directory = self.directories.last().expect("physical directory");
-        directory
-            .current_path()
-            .map_err(|err| io_at(&directory.path, err))
+    #[cfg(unix)]
+    fn materialize_child(
+        &self,
+        part: &std::ffi::OsStr,
+        path: PathBuf,
+    ) -> Result<Directory, SkillMgrError> {
+        let parent = HeldDir::new(self.parent_file());
+        parent
+            .mkdir(part, if self.project { 0o777 } else { 0o700 })
+            .map_err(|error| io_at(&path, error))?;
+        let file = parent.child(part).map_err(|error| io_at(&path, error))?;
+        let metadata = file.metadata().map_err(|error| io_at(&path, error))?;
+        let identity = identity(&file, &metadata).map_err(|error| io_at(&path, error))?;
+        Ok(Directory {
+            path,
+            _held: file,
+            identity,
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn materialize_child(
+        &self,
+        part: &std::ffi::OsStr,
+        path: PathBuf,
+    ) -> Result<Directory, SkillMgrError> {
+        debug_assert_eq!(path.file_name(), Some(part));
+        fs::create_dir(&path).map_err(|err| io_at(&path, err))?;
+        Directory::open(&path, true)
     }
 
     pub(super) fn changed(&self) -> SkillMgrError {
@@ -215,39 +250,11 @@ impl Directory {
             let identity = identity(&file, &metadata)?;
             Ok(Self {
                 path: path.to_owned(),
-                file,
+                _held: file,
                 identity,
             })
         };
         open().map_err(|err| io_at(path, err))
-    }
-
-    fn current_path(&self) -> io::Result<PathBuf> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            Ok(PathBuf::from("/proc/self/fd").join(self.file.as_raw_fd().to_string()))
-        }
-        #[cfg(target_os = "macos")]
-        {
-            use std::ffi::{CStr, OsStr};
-            use std::os::fd::AsRawFd;
-            use std::os::unix::ffi::OsStrExt;
-            let mut path = [0; libc::PATH_MAX as usize];
-            // SAFETY: F_GETPATH writes a NUL-terminated path into PATH_MAX writable bytes.
-            if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) } < 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: successful F_GETPATH returns a NUL-terminated string.
-            let path = unsafe { CStr::from_ptr(path.as_ptr()) };
-            Ok(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            let _ = &self.file;
-            Ok(self.path.clone())
-        }
     }
 }
 
@@ -285,19 +292,6 @@ fn identity(_: &File, metadata: &fs::Metadata) -> io::Result<NodeId> {
 
 #[cfg(windows)]
 fn identity(file: &File, _: &fs::Metadata) -> io::Result<NodeId> {
-    use std::os::windows::io::{AsRawHandle, RawHandle};
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(handle: RawHandle, info: *mut u32) -> i32;
-    }
-    // BY_HANDLE_FILE_INFORMATION consists of thirteen DWORDs.
-    let mut info = [0_u32; 13];
-    // SAFETY: the file handle is live and the output buffer fits the Win32 structure.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(NodeId(
-        u64::from(info[7]),
-        u64::from(info[11]) << 32 | u64::from(info[12]),
-    ))
+    let (volume, index) = crate::fs_atomic::windows_file_identity(file)?;
+    Ok(NodeId(volume, index))
 }

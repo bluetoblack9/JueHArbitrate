@@ -67,6 +67,8 @@ mod archive;
 mod binding;
 mod create;
 mod draft;
+#[cfg(unix)]
+mod held_dir;
 mod manage;
 mod stage;
 

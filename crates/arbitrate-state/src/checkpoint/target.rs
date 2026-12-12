@@ -445,40 +445,8 @@ fn file_identity(_file: &File, meta: &Metadata) -> io::Result<FileIdentity> {
 
 #[cfg(windows)]
 fn file_identity(file: &File, _meta: &Metadata) -> io::Result<FileIdentity> {
-    use std::mem::MaybeUninit;
-    use std::os::windows::io::{AsRawHandle, RawHandle};
-
-    // BY_HANDLE_FILE_INFORMATION contains thirteen DWORDs, including three FILETIME pairs.
-    #[repr(C)]
-    struct FileInformation {
-        attributes: u32,
-        created: [u32; 2],
-        accessed: [u32; 2],
-        written: [u32; 2],
-        volume: u32,
-        size_high: u32,
-        size_low: u32,
-        num_links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(handle: RawHandle, out: *mut FileInformation) -> i32;
-    }
-
-    let mut out = MaybeUninit::<FileInformation>::uninit();
-    // SAFETY: the handle is live and the output matches the documented Windows layout.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), out.as_mut_ptr()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a successful call initialized the entire structure.
-    let out = unsafe { out.assume_init() };
-    Ok(FileIdentity {
-        volume: u64::from(out.volume),
-        index: u64::from(out.index_high) << 32 | u64::from(out.index_low),
-    })
+    let (volume, index) = crate::fs_atomic::windows_file_identity(file)?;
+    Ok(FileIdentity { volume, index })
 }
 
 #[cfg(unix)]

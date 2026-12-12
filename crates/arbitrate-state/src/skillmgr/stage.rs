@@ -19,7 +19,9 @@ use crate::skill::{
 use super::archive::{
     copy_tree, extract_archive, reject_reserved_metadata, safe_join_archive_path,
 };
-use super::binding::{PreparedInstallTarget, node_id_optional};
+use super::binding::{NodeId, PreparedInstallTarget, node_id_optional};
+#[cfg(unix)]
+use super::held_dir::{HeldDir, NodeKind};
 use super::manage::resolve_parent;
 use super::{
     BODY_PREVIEW_CHARS, CommitOptions, GitFetchRequest, InstallResult, MAX_ARCHIVE_EXTRACTED_BYTES,
@@ -28,6 +30,9 @@ use super::{
 };
 
 const INTENT_SCHEMA_VERSION: u32 = 1;
+
+#[cfg(unix)]
+mod unix_copy;
 
 type BoundCommit<'a> = (
     &'a PreparedInstallTarget,
@@ -332,7 +337,7 @@ impl StageStore {
         target.materialize(&mut gate)?;
         gate()?;
         target.verify()?;
-        let lock = TargetLock::lock_in(&target.working_parent()?, name, !opts.project)?;
+        let lock = TargetLock::lock_prepared(&target, name, !opts.project)?;
         gate()?;
         target.verify()?;
         self.commit_reserved(reservation, opts, &lock, Some((&target, &mut gate)), before)
@@ -422,8 +427,8 @@ impl StageStore {
             gate()?;
             binding.verify_parents()?;
         }
-        let old = symlink_metadata_optional(&target.target)?;
-        if old.as_ref().is_some_and(|meta| !install_target_type(meta)) {
+        let old = target.install_entry(&target.target)?;
+        if old == Some(InstallEntry::Other) {
             return Err(SkillMgrError::InvalidInput(format!(
                 "invalid skill target {}",
                 target.target.display()
@@ -433,48 +438,62 @@ impl StageStore {
             return Err(SkillMgrError::AlreadyExists(target.target.clone()));
         }
         let bound_target = binding.as_ref().map(|(binding, _)| *binding);
-        let working_parent = || {
-            bound_target.map_or_else(
-                || Ok(target.parent.clone()),
-                PreparedInstallTarget::working_parent,
-            )
-        };
         // Recovery is allowed to restore the old package. Bind that post-recovery target
         // before the copy so later publication still applies to the same entry.
         let observed = if bound_target.is_some() {
-            node_id_optional(&target.target)?
+            target.target_identity()?
         } else {
             None
         };
         let transaction = target.begin()?;
+        let mut prepared = None;
         let outcome = (|| {
-            prepare_install(&transaction, record, opts, target.private, |step, path| {
-                before(step).map_err(|err| io_at(path, err))?;
-                if let Some((binding, gate)) = &mut binding {
-                    gate()?;
-                    binding.verify_parents()?;
-                }
-                Ok(())
-            })?;
+            prepare_install(
+                target,
+                &transaction,
+                record,
+                opts,
+                &mut prepared,
+                |step, path| {
+                    before(step).map_err(|err| io_at(path, err))?;
+                    target.verify_lock()?;
+                    if let Some((binding, gate)) = &mut binding {
+                        gate()?;
+                        binding.verify_parents()?;
+                    }
+                    Ok(())
+                },
+            )?;
             if let Some((binding, gate)) = &mut binding {
                 before(PublishStep::Publish).map_err(|err| io_at(binding.path(), err))?;
                 gate()?;
                 binding.verify_parents()?;
-                if node_id_optional(binding.path())? != observed {
+                if target.target_identity()? != observed {
                     return Err(binding.changed());
                 }
-                let parent = working_parent()?;
-                let current = transaction.in_parent(&parent);
-                let publish_target = parent.join(&target.name);
-                publish_install(&current, &publish_target, old.is_some(), &mut |step| {
-                    if step == PublishStep::Publish {
-                        Ok(())
-                    } else {
-                        before(step)
-                    }
-                })
+                publish_install(
+                    target,
+                    &transaction,
+                    &target.target,
+                    old.is_some(),
+                    prepared.as_ref(),
+                    &mut |step| {
+                        if step == PublishStep::Publish {
+                            Ok(())
+                        } else {
+                            before(step)
+                        }
+                    },
+                )
             } else {
-                publish_install(&transaction, &target.target, old.is_some(), &mut before)
+                publish_install(
+                    target,
+                    &transaction,
+                    &target.target,
+                    old.is_some(),
+                    prepared.as_ref(),
+                    &mut before,
+                )
             }
         })();
         if let Err(err) = outcome {
@@ -483,11 +502,13 @@ impl StageStore {
             }
             if !matches!(err, SkillMgrError::PublishRollback { .. }) {
                 // A leftover intent lets the next operation retry cleanup if either removal fails.
-                if let Ok(parent) = working_parent() {
-                    let current = transaction.in_parent(&parent);
-                    if remove_entry_force(&current.new).is_ok() {
-                        let _ = fs::remove_file(&current.intent);
-                    }
+                if target.verify_lock().is_ok()
+                    && target
+                        .verify_copy(&transaction.new, prepared.as_ref())
+                        .is_ok()
+                    && target.remove_entry(&transaction.new).is_ok()
+                {
+                    let _ = target.remove_intent(&transaction.intent);
                 }
             }
             return Err(err);
@@ -504,9 +525,13 @@ impl StageStore {
         }
         let cleanup = (|| {
             before(PublishStep::CleanBackup).map_err(|err| io_at(&target.parent, err))?;
-            let current = transaction.in_parent(&working_parent()?);
-            remove_entry_force(&current.backup).map_err(|err| io_at(&current.backup, err))?;
-            fs::remove_file(&current.intent).map_err(|err| io_at(&current.intent, err))
+            target.verify_lock()?;
+            target
+                .remove_entry(&transaction.backup)
+                .map_err(|err| io_at(&transaction.backup, err))?;
+            target
+                .remove_intent(&transaction.intent)
+                .map_err(|err| io_at(&transaction.intent, err))
         })();
         if let Err(err) = cleanup {
             warnings.push(format!(
@@ -677,6 +702,10 @@ fn read_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SkillMgrErr
             path.to_string_lossy().into_owned(),
         ));
     }
+    read_bounded(file, path, max_bytes)
+}
+
+fn read_bounded(file: File, path: &Path, max_bytes: u64) -> Result<Vec<u8>, SkillMgrError> {
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -755,6 +784,16 @@ pub(super) struct TargetLock {
     name: String,
     private: bool,
     _file: File,
+    #[cfg(unix)]
+    held_parent: Option<File>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallEntry {
+    File,
+    Directory,
+    Link,
+    Other,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -771,18 +810,36 @@ struct TransactionPaths {
     backup: PathBuf,
 }
 
-impl TransactionPaths {
-    fn in_parent(&self, parent: &Path) -> Self {
-        let rebase = |path: &Path| parent.join(path.file_name().expect("transaction filename"));
-        Self {
-            intent: rebase(&self.intent),
-            new: rebase(&self.new),
-            backup: rebase(&self.backup),
-        }
-    }
-}
-
 impl TargetLock {
+    fn lock_prepared(
+        target: &PreparedInstallTarget,
+        name: &str,
+        private: bool,
+    ) -> Result<Self, SkillMgrError> {
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            let parent = target.path().parent().expect("prepared parent");
+            let handle = target
+                .parent_file()
+                .try_clone()
+                .map_err(|error| io_at(parent, error))?;
+            let lock_name = format!(".{name}.install.lock");
+            let file = HeldDir::new(&handle)
+                .open_lock(OsStr::new(&lock_name), if private { 0o600 } else { 0o644 })
+                .map_err(|error| io_at(&parent.join(&lock_name), error))?;
+            let mut lock = Self::with_lock_file(parent, name, private, file)?;
+            lock.held_parent = Some(handle);
+            Ok(lock)
+        }
+        #[cfg(not(unix))]
+        Self::lock_in(
+            target.path().parent().expect("prepared parent"),
+            name,
+            private,
+        )
+    }
+
     pub(super) fn open(
         parent: &Path,
         name: &str,
@@ -838,6 +895,16 @@ impl TargetLock {
         let file = options
             .open(&lock_path)
             .map_err(|err| io_at(&lock_path, err))?;
+        Self::with_lock_file(parent, name, private, file)
+    }
+
+    fn with_lock_file(
+        parent: &Path,
+        name: &str,
+        private: bool,
+        file: File,
+    ) -> Result<Self, SkillMgrError> {
+        let lock_path = parent.join(format!(".{name}.install.lock"));
         let meta = file.metadata().map_err(|err| io_at(&lock_path, err))?;
         if !meta.is_file() || is_link(&meta) {
             return Err(io_at(
@@ -855,7 +922,153 @@ impl TargetLock {
             name: name.to_owned(),
             private,
             _file: file,
+            #[cfg(unix)]
+            held_parent: None,
         })
+    }
+
+    #[cfg(unix)]
+    fn held(&self) -> Option<HeldDir<'_>> {
+        self.held_parent.as_ref().map(HeldDir::new)
+    }
+
+    fn install_entry(&self, path: &Path) -> Result<Option<InstallEntry>, SkillMgrError> {
+        #[cfg(unix)]
+        if let Some(dir) = self.held() {
+            return match dir.stat(path.file_name().expect("install entry")) {
+                Ok(node) => Ok(Some(match node.kind {
+                    NodeKind::File => InstallEntry::File,
+                    NodeKind::Directory => InstallEntry::Directory,
+                    NodeKind::Symlink => InstallEntry::Link,
+                    NodeKind::Other => InstallEntry::Other,
+                })),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(io_at(path, error)),
+            };
+        }
+        Ok(symlink_metadata_optional(path)?.map(|meta| {
+            if is_link(&meta) {
+                InstallEntry::Link
+            } else if meta.is_file() {
+                InstallEntry::File
+            } else if meta.is_dir() {
+                InstallEntry::Directory
+            } else {
+                InstallEntry::Other
+            }
+        }))
+    }
+
+    fn target_identity(&self) -> Result<Option<NodeId>, SkillMgrError> {
+        #[cfg(unix)]
+        if let Some(dir) = self.held() {
+            return match dir.stat(std::ffi::OsStr::new(&self.name)) {
+                Ok(node) => Ok(Some(NodeId(node.dev, node.ino))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(io_at(&self.target, error)),
+            };
+        }
+        node_id_optional(&self.target)
+    }
+
+    fn verify_lock(&self) -> Result<(), SkillMgrError> {
+        #[cfg(unix)]
+        if let Some(dir) = self.held() {
+            use std::os::unix::fs::MetadataExt;
+            let name = format!(".{}.install.lock", self.name);
+            let path = self.parent.join(&name);
+            let meta = self._file.metadata().map_err(|error| io_at(&path, error))?;
+            let entry = dir
+                .stat(std::ffi::OsStr::new(&name))
+                .map_err(|error| io_at(&path, error))?;
+            if entry.kind != NodeKind::File || (entry.dev, entry.ino) != (meta.dev(), meta.ino()) {
+                return Err(SkillMgrError::TargetChanged(path));
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_entry(&self, path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(dir) = self.held() {
+            return dir.remove(path.file_name().expect("install entry"));
+        }
+        remove_entry_force(path)
+    }
+
+    fn remove_intent(&self, path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(dir) = self.held() {
+            return dir.remove_file(path.file_name().expect("intent filename"));
+        }
+        fs::remove_file(path)
+    }
+
+    fn move_entry(&self, source: &Path, destination: &Path, exclusive: bool) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(dir) = self.held() {
+            return dir.rename_exclusive(
+                source.file_name().expect("install source"),
+                destination.file_name().expect("install destination"),
+            );
+        }
+        if exclusive {
+            rename_into_vacancy(source, destination)
+        } else {
+            rename_with_retry(source, destination)
+        }
+    }
+
+    fn copy_package(
+        &self,
+        source: &Path,
+        path: &Path,
+        opened: &mut Option<File>,
+    ) -> Result<String, SkillMgrError> {
+        #[cfg(unix)]
+        if let Some(dir) = self.held() {
+            return unix_copy::copy_verified(source, dir, path, self.private, opened);
+        }
+        #[cfg(not(unix))]
+        let _ = opened;
+        copy_tree(source, path, self.private)?;
+        Ok(package_digest(path)?.1)
+    }
+
+    fn verify_copy(&self, path: &Path, opened: Option<&File>) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(dir) = self.held() {
+            use std::os::unix::fs::MetadataExt;
+            let actual = dir.stat(path.file_name().expect("prepared package filename"));
+            match (opened, actual) {
+                (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                (Some(file), Ok(node)) => {
+                    let meta = file.metadata()?;
+                    if node.kind == NodeKind::Directory
+                        && (node.dev, node.ino) == (meta.dev(), meta.ino())
+                    {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+            return Err(io::Error::other("prepared skill directory changed"));
+        }
+        #[cfg(not(unix))]
+        let _ = (path, opened);
+        Ok(())
+    }
+
+    fn write_sidecar(&self, path: &Path, bytes: &[u8], opened: Option<&File>) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(dir) = opened {
+            self.verify_copy(path.parent().expect("sidecar parent"), opened)?;
+            return HeldDir::new(dir)
+                .write_atomic(path.file_name().expect("sidecar filename"), bytes);
+        }
+        #[cfg(not(unix))]
+        let _ = (self, opened);
+        atomic_write_bytes(path, bytes, true)
     }
 
     fn intent_path(&self) -> PathBuf {
@@ -875,11 +1088,12 @@ impl TargetLock {
     }
 
     fn begin(&self) -> Result<TransactionPaths, SkillMgrError> {
+        self.verify_lock()?;
         let (token, paths) = loop {
             let token = opaque_hex_token_32()?;
             let paths = self.siblings(&token);
-            if symlink_metadata_optional(&paths.new)?.is_none()
-                && symlink_metadata_optional(&paths.backup)?.is_none()
+            if self.install_entry(&paths.new)?.is_none()
+                && self.install_entry(&paths.backup)?.is_none()
             {
                 break (token, paths);
             }
@@ -891,21 +1105,43 @@ impl TargetLock {
         };
         let bytes = serde_json::to_vec(&intent)
             .map_err(|err| io_at(&paths.intent, io::Error::other(err)))?;
-        atomic_write_bytes(&paths.intent, &bytes, self.private)
-            .map_err(|err| io_at(&paths.intent, err))?;
+        self.write_intent(&paths.intent, &bytes)?;
         Ok(paths)
     }
 
+    fn write_intent(&self, path: &Path, bytes: &[u8]) -> Result<(), SkillMgrError> {
+        #[cfg(unix)]
+        if let Some(dir) = self.held() {
+            let mode = if self.private { 0o600 } else { 0o644 };
+            return dir
+                .write_atomic_exclusive(path.file_name().expect("intent filename"), bytes, mode)
+                .map_err(|error| io_at(path, error));
+        }
+        atomic_write_bytes(path, bytes, self.private).map_err(|error| io_at(path, error))
+    }
+
+    fn read_intent(&self, path: &Path) -> Result<Vec<u8>, SkillMgrError> {
+        #[cfg(unix)]
+        if let Some(dir) = self.held() {
+            let file = dir
+                .open(path.file_name().expect("intent filename"))
+                .map_err(|error| io_at(path, error))?;
+            return read_bounded(file, path, 4096);
+        }
+        read_regular_file(path, 4096)
+    }
+
     pub(super) fn recover(&self) -> Result<(), SkillMgrError> {
+        self.verify_lock()?;
         let path = self.intent_path();
         let conflict = || SkillMgrError::RecoveryRequired(path.clone());
-        let Some(meta) = symlink_metadata_optional(&path).map_err(|_| conflict())? else {
+        let Some(meta) = self.install_entry(&path).map_err(|_| conflict())? else {
             return Ok(());
         };
-        if !meta.is_file() || is_link(&meta) {
+        if meta != InstallEntry::File {
             return Err(conflict());
         }
-        let body = read_regular_file(&path, 4096).map_err(|_| conflict())?;
+        let body = self.read_intent(&path).map_err(|_| conflict())?;
         if body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
             return Err(conflict());
         }
@@ -919,35 +1155,32 @@ impl TargetLock {
         }
 
         let paths = self.siblings(&intent.token);
-        let workspace = symlink_metadata_optional(&self.target).map_err(|_| conflict())?;
-        let backup = symlink_metadata_optional(&paths.backup).map_err(|_| conflict())?;
-        let unpublished = symlink_metadata_optional(&paths.new).map_err(|_| conflict())?;
-        if unpublished
-            .as_ref()
-            .is_some_and(|meta| !meta.is_dir() || is_link(meta))
+        let workspace = self.install_entry(&self.target).map_err(|_| conflict())?;
+        let backup = self.install_entry(&paths.backup).map_err(|_| conflict())?;
+        let unpublished = self.install_entry(&paths.new).map_err(|_| conflict())?;
+        if unpublished.is_some_and(|entry| entry != InstallEntry::Directory)
             || (backup.is_some() && workspace.is_some() && unpublished.is_some())
-            || workspace.as_ref().is_some_and(|meta| {
+            || workspace.is_some_and(|entry| {
                 if backup.is_some() {
-                    !meta.is_dir() || is_link(meta)
+                    entry != InstallEntry::Directory
                 } else {
-                    !install_target_type(meta)
+                    entry == InstallEntry::Other
                 }
             })
-            || backup
-                .as_ref()
-                .is_some_and(|meta| !install_target_type(meta))
+            || backup == Some(InstallEntry::Other)
         {
             return Err(conflict());
         }
         if backup.is_some() {
             if workspace.is_some() {
-                remove_entry_force(&paths.backup).map_err(|_| conflict())?;
+                self.remove_entry(&paths.backup).map_err(|_| conflict())?;
             } else {
-                rename_with_retry(&paths.backup, &self.target).map_err(|_| conflict())?;
+                self.move_entry(&paths.backup, &self.target, false)
+                    .map_err(|_| conflict())?;
             }
         }
-        remove_entry_force(&paths.new).map_err(|_| conflict())?;
-        fs::remove_file(&path).map_err(|_| conflict())
+        self.remove_entry(&paths.new).map_err(|_| conflict())?;
+        self.remove_intent(&path).map_err(|_| conflict())
     }
 }
 
@@ -956,10 +1189,6 @@ fn valid_token(token: &str) -> bool {
         && token
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn install_target_type(meta: &Metadata) -> bool {
-    meta.is_file() || meta.is_dir() || is_link(meta)
 }
 
 fn symlink_metadata_optional(path: &Path) -> Result<Option<Metadata>, SkillMgrError> {
@@ -971,20 +1200,20 @@ fn symlink_metadata_optional(path: &Path) -> Result<Option<Metadata>, SkillMgrEr
 }
 
 fn prepare_install(
+    lock: &TargetLock,
     paths: &TransactionPaths,
     record: &StagedRecord,
     opts: &CommitOptions,
-    private: bool,
+    opened: &mut Option<File>,
     mut before: impl FnMut(PublishStep, &Path) -> Result<(), SkillMgrError>,
 ) -> Result<(), SkillMgrError> {
     before(PublishStep::Copy, &paths.new)?;
-    copy_tree(&record.package, &paths.new, private)?;
-    if package_digest(&paths.new)?.1 != record.preview.content_digest {
+    if lock.copy_package(&record.package, &paths.new, opened)? != record.preview.content_digest {
         return Err(SkillMgrError::StageDigestMismatch {
             stage_id: record.preview.stage_id.clone(),
         });
     }
-    if private {
+    if lock.private {
         let path = paths.new.join(INSTALL_SIDECAR_NAME);
         let now = opts.now.unwrap_or_else(unix_now_secs);
         let sidecar = InstallRecord {
@@ -1001,28 +1230,38 @@ fn prepare_install(
         let bytes =
             serde_json::to_vec(&sidecar).map_err(|err| io_at(&path, io::Error::other(err)))?;
         before(PublishStep::WriteRecord, &path)?;
-        atomic_write_bytes(&path, &bytes, true).map_err(|err| io_at(&path, err))?;
+        lock.write_sidecar(&path, &bytes, opened.as_ref())
+            .map_err(|err| io_at(&path, err))?;
     }
     Ok(())
 }
 
 fn publish_install(
+    lock: &TargetLock,
     paths: &TransactionPaths,
     target: &Path,
     had_target: bool,
+    prepared: Option<&File>,
     before: &mut impl FnMut(PublishStep) -> io::Result<()>,
 ) -> Result<(), SkillMgrError> {
+    lock.verify_lock()?;
+    lock.verify_copy(&paths.new, prepared)
+        .map_err(|err| io_at(&paths.new, err))?;
     if had_target {
-        rename_with_retry(target, &paths.backup).map_err(|err| io_at(target, err))?;
+        lock.move_entry(target, &paths.backup, false)
+            .map_err(|err| io_at(target, err))?;
     }
-    let publish =
-        before(PublishStep::Publish).and_then(|()| rename_into_vacancy(&paths.new, target));
+    let publish = before(PublishStep::Publish)
+        .and_then(|()| lock.verify_lock().map_err(io::Error::other))
+        .and_then(|()| lock.verify_copy(&paths.new, prepared))
+        .and_then(|()| lock.move_entry(&paths.new, target, true));
     let Err(publish) = publish else {
         return Ok(());
     };
     if had_target
-        && let Err(rollback) =
-            before(PublishStep::Rollback).and_then(|()| rename_into_vacancy(&paths.backup, target))
+        && let Err(rollback) = before(PublishStep::Rollback)
+            .and_then(|()| lock.verify_lock().map_err(io::Error::other))
+            .and_then(|()| lock.move_entry(&paths.backup, target, true))
     {
         return Err(SkillMgrError::PublishRollback {
             publish,
@@ -1048,6 +1287,9 @@ fn rename_into_vacancy(source: &Path, target: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::skillmgr::SourceType;
+
+    #[cfg(unix)]
+    mod held_parent_tests;
 
     struct Fixture(PathBuf);
 
