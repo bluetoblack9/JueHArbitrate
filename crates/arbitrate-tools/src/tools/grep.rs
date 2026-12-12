@@ -115,7 +115,12 @@ async fn run(ctx: &ExecContext, raw: &str) -> Result<String, ToolError> {
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
         ReadNode::Directory(_) => String::new(),
     };
-    search.walk(node, &name)?;
+    let display = if root == Path::new(".") {
+        Path::new("")
+    } else {
+        &root
+    };
+    search.walk(node, &name, display)?;
     permit.verify()?;
     if search.output.is_empty() {
         search.output.push_str("grep: no matches\n");
@@ -141,7 +146,7 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    fn walk(&mut self, node: ReadNode, path: &str) -> Result<(), ToolError> {
+    fn walk(&mut self, node: ReadNode, path: &str, display: &Path) -> Result<(), ToolError> {
         check_cancelled(self.ctx)?;
         self.permit.verify()?;
         node.verify_scope(self.boundary)?;
@@ -150,7 +155,7 @@ impl Search<'_> {
                 if identity.size <= MAX_FILE
                     && self.glob.as_ref().is_none_or(|glob| glob.is_match(path))
                 {
-                    self.search_file(file, path)?;
+                    self.search_file(file, display)?;
                 }
             }
             ReadNode::Directory(dir) => {
@@ -186,7 +191,7 @@ impl Search<'_> {
                         continue;
                     }
                     match dir.open_child(&entry.name, self.boundary) {
-                        Ok(child) => self.walk(child, &relative)?,
+                        Ok(child) => self.walk(child, &relative, &display.join(&entry.name))?,
                         Err(_) => dir.verify_scope(self.boundary)?,
                     }
                 }
@@ -196,7 +201,7 @@ impl Search<'_> {
         Ok(())
     }
 
-    fn search_file(&mut self, file: File, path: &str) -> Result<(), ToolError> {
+    fn search_file(&mut self, file: File, path: &Path) -> Result<(), ToolError> {
         let mut bounded = (&file).take(MAX_FILE + 1);
         let mut bytes = Vec::new();
         let mut block = [0; 8192];
@@ -240,7 +245,8 @@ impl Search<'_> {
                 let max = line.char_indices().nth(240).map_or(line.len(), |(i, _)| i);
                 let suffix = if max == line.len() { "" } else { "…" };
                 let row = format!(
-                    "{path}{marker}{}{marker}{}{suffix}\n",
+                    "{}{marker}{}{marker}{}{suffix}\n",
+                    path.display(),
                     index + 1,
                     &line[..max]
                 );

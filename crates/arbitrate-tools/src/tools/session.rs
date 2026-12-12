@@ -19,6 +19,7 @@ use crate::mcptool;
 use crate::registry::{Registry, RegistryError, Tool};
 use crate::repeatguard::{RepeatGuard, with_repeat_guard};
 
+use super::session_tasks::SessionTasks;
 use super::{
     ask_user::AskUser, bash, edit::EditFile, fimcomplete::FimComplete, git::Git, grep::Grep,
     listdir::ListDir, memorytool, monitor::Monitor, plan, propose, read::ReadFile,
@@ -137,6 +138,7 @@ pub struct SessionTools {
     jobs: Arc<bgjob::Manager>,
     lsp: Arc<lspclient::Manager>,
     plan: Arc<plan::Plan>,
+    tasks: Arc<SessionTasks>,
 }
 
 impl SessionTools {
@@ -157,9 +159,13 @@ impl SessionTools {
     }
 
     pub async fn shutdown(&self) -> Vec<String> {
-        let (mcp, jobs, lsp) =
-            tokio::join!(self.mcp.close(), self.jobs.shutdown(), self.lsp.shutdown());
-        let mut warnings = Vec::new();
+        let ((), mcp, jobs, lsp) = tokio::join!(
+            self.tasks.shutdown(),
+            self.mcp.close(),
+            self.jobs.shutdown(),
+            self.lsp.shutdown(),
+        );
+        let mut warnings = self.tasks.take_reports();
         if let Err(error) = mcp {
             warnings.push(format!("MCP shutdown: {error}"));
         }
@@ -200,7 +206,9 @@ pub async fn assemble_session(
         deps.proposal.artifact_reporter = None;
         deps.skill_stats = None;
     }
-    register_builtins(&mut registry, deps, &options).map_err(SessionToolError::Registration)?;
+    let tasks = Arc::new(SessionTasks::default());
+    register_builtins(&mut registry, deps, &options, &tasks)
+        .map_err(SessionToolError::Registration)?;
     let (discovery, mcp_section) = if let Some(mcp) = mcp {
         let discovery = mcptool::load_servers(
             &mut registry,
@@ -239,6 +247,7 @@ pub async fn assemble_session(
         jobs,
         lsp,
         plan,
+        tasks,
     })
 }
 
@@ -280,6 +289,7 @@ fn register_builtins(
     registry: &mut Registry,
     deps: BuiltinDependencies,
     options: &SessionOptions<'_>,
+    tasks: &Arc<SessionTasks>,
 ) -> Result<(), RegistryError> {
     let guard = Arc::new(RepeatGuard::new());
     let store = Arc::new(Store::new());
@@ -296,9 +306,11 @@ fn register_builtins(
         )),
         Arc::new(Grep),
         Arc::new(ListDir),
-        Arc::new(WriteFile::new(store.clone(), checkpoint.clone())),
-        Arc::new(EditFile::new(store, checkpoint)),
-        Arc::new(bash::Bash::new(deps.jobs.clone(), deps.bash)),
+        Arc::new(
+            WriteFile::new(store.clone(), checkpoint.clone()).with_session_tasks(tasks.clone()),
+        ),
+        Arc::new(EditFile::new(store, checkpoint).with_session_tasks(tasks.clone())),
+        Arc::new(bash::Bash::new(deps.jobs.clone(), deps.bash).with_session_tasks(tasks.clone())),
         Arc::new(Monitor::new(deps.jobs)),
         Arc::new(Git::new()),
         Arc::new(AskUser::new(deps.ask_user.clone())),
@@ -311,10 +323,11 @@ fn register_builtins(
         Arc::new(References::new(deps.lsp)),
         Arc::new(skill),
     ];
-    for tool in base
-        .into_iter()
-        .chain(skillinstall::SkillInstallTools::new(deps.skill_install).into_tools())
-    {
+    for tool in base.into_iter().chain(
+        skillinstall::SkillInstallTools::new(deps.skill_install)
+            .with_session_tasks(tasks.clone())
+            .into_tools(),
+    ) {
         let tool = if matches!(tool.name(), "read" | "grep" | "list_dir" | "bash" | "git") {
             with_repeat_guard(tool, Some(guard.clone()))
         } else {

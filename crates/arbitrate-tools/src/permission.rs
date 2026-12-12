@@ -332,7 +332,7 @@ pub(crate) struct PreparedCreate {
 #[derive(Debug)]
 pub(crate) enum CreateFileError {
     AlreadyExists(PermissionError),
-    Validation(PermissionError),
+    NotCreated(PermissionError),
     Other(PermissionError),
 }
 
@@ -353,7 +353,7 @@ impl PreparedCreate {
             let actual = platform_anchor_current_path(&self.anchor)?;
             verify_same_path(&self.physical_parent, &actual)
         };
-        verify().map_err(CreateFileError::Validation)?;
+        verify().map_err(CreateFileError::NotCreated)?;
         platform_fs::create_leaf(&self.anchor)
     }
 }
@@ -2293,7 +2293,7 @@ mod unix_fs {
         let parent = prepare_create_parent(anchor, |_, _| Ok(()))?;
         create_leaf(&parent).map_err(|error| match error {
             CreateFileError::AlreadyExists(error)
-            | CreateFileError::Validation(error)
+            | CreateFileError::NotCreated(error)
             | CreateFileError::Other(error) => error,
         })
     }
@@ -2344,10 +2344,13 @@ mod unix_fs {
         if fd < 0 {
             let error = io::Error::last_os_error();
             let denied = PermissionError::denied(format!("create {:?}: {error}", leaf));
-            return Err(if error.kind() == io::ErrorKind::AlreadyExists {
-                CreateFileError::AlreadyExists(denied)
-            } else {
-                denied.into()
+            return Err(match error.kind() {
+                io::ErrorKind::AlreadyExists => CreateFileError::AlreadyExists(denied),
+                io::ErrorKind::PermissionDenied => CreateFileError::NotCreated(denied),
+                _ if error.raw_os_error() == Some(libc::EROFS) => {
+                    CreateFileError::NotCreated(denied)
+                }
+                _ => denied.into(),
             });
         }
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -2481,7 +2484,9 @@ mod windows_fs {
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
+    const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022_u32 as i32;
     const STATUS_OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034_u32 as i32;
+    const STATUS_MEDIA_WRITE_PROTECTED: NtStatus = 0xC000_00A2_u32 as i32;
     const STATUS_OBJECT_PATH_NOT_FOUND: NtStatus = 0xC000_003A_u32 as i32;
     const STATUS_OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035_u32 as i32;
     const STATUS_NOT_A_DIRECTORY: NtStatus = 0xC000_0103_u32 as i32;
@@ -3300,7 +3305,7 @@ mod windows_fs {
         let parent = prepare_create_parent(anchor, |_, _| Ok(()))?;
         create_leaf(&parent).map_err(|error| match error {
             CreateFileError::AlreadyExists(error)
-            | CreateFileError::Validation(error)
+            | CreateFileError::NotCreated(error)
             | CreateFileError::Other(error) => error,
         })
     }
@@ -3383,10 +3388,12 @@ mod windows_fs {
         .map_err(|st| {
             let denied =
                 PermissionError::denied(format!("create {:?}: NTSTATUS 0x{:08x}", leaf, st as u32));
-            if st == STATUS_OBJECT_NAME_COLLISION {
-                CreateFileError::AlreadyExists(denied)
-            } else {
-                denied.into()
+            match st {
+                STATUS_OBJECT_NAME_COLLISION => CreateFileError::AlreadyExists(denied),
+                STATUS_ACCESS_DENIED | STATUS_MEDIA_WRITE_PROTECTED => {
+                    CreateFileError::NotCreated(denied)
+                }
+                _ => denied.into(),
             }
         })?;
         Ok(File::from(handle))

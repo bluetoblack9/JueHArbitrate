@@ -58,6 +58,92 @@ fn dependencies(cwd: &Path, deepseek: bool, observe: bool) -> BuiltinDependencie
 }
 
 #[tokio::test]
+async fn abandoned_write_waiting_for_checkpoint_is_drained_by_session() {
+    use arbitrate_state::checkpoint::{CheckpointConfig, CheckpointManager};
+    use std::time::Duration;
+
+    let fixture = TestDirectory::new();
+    let cwd = &fixture.0;
+    let (_source, cancel) = CancelSource::new();
+    let ctx = ExecContext::new(Arc::new(Policy::new(cwd, Preference::Yolo).unwrap()));
+    let manager = Arc::new(CheckpointManager::new(CheckpointConfig {
+        root: cwd.join("state"),
+        session_id: "20261212-120000-0123456789abcdef".into(),
+        project_abs: cwd.clone(),
+        cwd: cwd.clone(),
+        keep_on_exit: true,
+        sink: None,
+        git: None,
+        clock: None,
+    }));
+    let mut deps = dependencies(cwd, false, false);
+    deps.bash.checkpoint = Some(manager.clone());
+    let tools = assemble_session(
+        Registry::new(),
+        deps,
+        SessionOptions::default(),
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let holder = cwd.join("holder");
+    std::fs::write(&holder, "unchanged").unwrap();
+    let held = manager
+        .snapshot_file(&holder, "write", "lock-holder")
+        .unwrap()
+        .unwrap();
+    let mut dispatch = Box::pin(tools.registry().dispatch(
+        &ctx,
+        "write",
+        r#"{"path":"abandoned.txt","content":"unexpected"}"#,
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(75), &mut dispatch)
+            .await
+            .is_err()
+    );
+    drop(dispatch);
+    manager.cancel_snapshot(held).unwrap();
+    let warnings = tokio::time::timeout(Duration::from_secs(5), tools.shutdown())
+        .await
+        .unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("cancelled"), "{warnings:?}");
+    assert!(!cwd.join("abandoned.txt").exists());
+    assert_eq!(manager.file_events().unwrap().len(), 1);
+    assert!(tools.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_rejects_new_file_changes() {
+    let fixture = TestDirectory::new();
+    let (_source, cancel) = CancelSource::new();
+    let policy = Arc::new(Policy::new(&fixture.0, Preference::Yolo).unwrap());
+    let ctx = ExecContext::new(policy);
+    let tools = assemble_session(
+        Registry::new(),
+        dependencies(&fixture.0, false, false),
+        SessionOptions::default(),
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(tools.shutdown().await.is_empty());
+    let result = tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "write",
+            r#"{"path":"after-close.txt","content":"unexpected"}"#,
+        )
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    assert!(!fixture.0.join("after-close.txt").exists());
+}
+
+#[tokio::test]
 async fn all_builtin_schemas_and_meta() {
     let fixture = TestDirectory::new();
     let (_source, cancel) = CancelSource::new();

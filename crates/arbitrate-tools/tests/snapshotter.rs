@@ -383,3 +383,46 @@ async fn cas_finalisation_failure_reports_file_written_and_preserves_pending_rec
         Some(CheckpointError::MissingAfterSha { .. })
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_exclusive_create_cancels_capture_and_allows_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Root can create files regardless of the directory's write mode.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fx = Fixture::new();
+    let parent = fx.project.join("parent");
+    fs::create_dir(&parent).unwrap();
+    let permissions = fs::metadata(&parent).unwrap().permissions();
+    let mut config = fx.config();
+    let clock_parent = parent.clone();
+    let clock_calls = AtomicUsize::new(0);
+    config.clock = Some(Arc::new(move || {
+        if clock_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            fs::set_permissions(&clock_parent, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        1
+    }));
+    let manager = Arc::new(CheckpointManager::new(config));
+    let registry = registry(Some(Arc::clone(&manager)));
+    let ctx = ExecContext::new(fx.policy());
+    let args = r#"{"path":"parent/file","content":"created"}"#;
+
+    let result = registry.dispatch(&ctx, "write", args).await;
+    fs::set_permissions(&parent, permissions).unwrap();
+    assert!(result.unwrap_err().is_denied());
+    assert!(!parent.join("file").exists());
+    let events = manager.file_events().unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].cancelled, "refused create left a pending capture");
+
+    registry.dispatch(&ctx, "write", args).await.unwrap();
+    assert_eq!(fs::read(parent.join("file")).unwrap(), b"created");
+    assert_eq!(
+        manager.file_events().unwrap()[1].after_sha,
+        digest(b"created")
+    );
+}

@@ -16,6 +16,7 @@ pub mod propose;
 pub mod read;
 pub mod references;
 mod session;
+mod session_tasks;
 pub mod skill;
 pub mod skillinstall;
 mod snapshotter;

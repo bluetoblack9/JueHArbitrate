@@ -9,6 +9,7 @@ use serde::Deserialize;
 use unicode_normalization::UnicodeNormalization;
 
 use super::file_query::check_cancelled;
+use super::session_tasks::SessionTasks;
 use super::snapshotter::{ExistingFile, FileChange, approve_change};
 use crate::cancel::ExecContext;
 use crate::fsobserve::Store;
@@ -35,11 +36,21 @@ struct Args {
 pub struct EditFile {
     store: Arc<Store>,
     checkpoint: Option<Arc<CheckpointManager>>,
+    tasks: Arc<SessionTasks>,
 }
 
 impl EditFile {
     pub fn new(store: Arc<Store>, checkpoint: Option<Arc<CheckpointManager>>) -> Self {
-        Self { store, checkpoint }
+        Self {
+            store,
+            checkpoint,
+            tasks: Arc::default(),
+        }
+    }
+
+    pub(super) fn with_session_tasks(mut self, tasks: Arc<SessionTasks>) -> Self {
+        self.tasks = tasks;
+        self
     }
 
     async fn run(&self, ctx: &ExecContext, raw: &str) -> Result<String, ToolError> {
@@ -122,7 +133,12 @@ impl EditFile {
             after: updated.into_bytes(),
         };
         if let Some(warning) = edit
-            .perform(ctx.clone(), self.store.clone(), self.checkpoint.clone())
+            .perform(
+                ctx,
+                self.store.clone(),
+                self.checkpoint.clone(),
+                &self.tasks,
+            )
             .await?
         {
             output.push('\n');

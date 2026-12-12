@@ -16,6 +16,8 @@ use crate::registry::{
     Tool, ToolError, ToolFuture, missing_field, truncate_args, unmarshal_strict,
 };
 
+use super::session_tasks::SessionTasks;
+
 const FETCH: &str = "skill_fetch";
 const COMMIT: &str = "skill_commit";
 
@@ -54,6 +56,7 @@ pub struct SkillInstallOptions {
 pub struct SkillInstallTools {
     options: SkillInstallOptions,
     stages: Arc<StageStore>,
+    tasks: Arc<SessionTasks>,
 }
 
 impl SkillInstallTools {
@@ -61,7 +64,13 @@ impl SkillInstallTools {
         Self {
             options,
             stages: Arc::new(StageStore::new()),
+            tasks: Arc::default(),
         }
+    }
+
+    pub(super) fn with_session_tasks(mut self, tasks: Arc<SessionTasks>) -> Self {
+        self.tasks = tasks;
+        self
     }
 
     /// Both operations share the same private stage store.
@@ -143,31 +152,34 @@ impl SkillInstallTools {
             git_fetcher: self.options.git_fetcher.clone(),
         };
         let stages = Arc::clone(&self.stages);
-        let work_ctx = ctx.clone();
-        let mut work = tokio::task::spawn_blocking(move || {
-            let preview = run_checked(&work_ctx, FETCH, &permit, |gate| {
-                stages.stage_checked(&opts, gate)
-            })?;
-            // The result owns cleanup until the tool delivers the handle. This even
-            // covers dropping the dispatch future while the fetcher is still running.
-            let staged = UndeliveredStage {
-                stages,
-                preview,
-                delivered: false,
-            };
-            check_permit(&work_ctx, FETCH, &permit)?;
-            Ok::<_, ToolError>((staged, permit))
-        });
-        let joined = if let Some(signal) = ctx.cancel() {
+        let work = self.tasks.run(
+            FETCH,
+            ctx,
+            move |ctx| {
+                let preview = run_checked(ctx, FETCH, &permit, |gate| {
+                    stages.stage_checked(&opts, gate)
+                })?;
+                // Keep staging private until the result is delivered. Dropping the
+                // dispatch causes the staging handle to clean up the preview.
+                let staged = UndeliveredStage {
+                    stages,
+                    preview,
+                    delivered: false,
+                };
+                check_permit(ctx, FETCH, &permit)?;
+                Ok((staged, permit))
+            },
+            |_| "staging finished".into(),
+        );
+        let (mut stage, permit) = if let Some(signal) = ctx.cancel() {
             tokio::select! {
                 biased;
                 () = signal.cancelled() => return Err(ToolError::Cancelled(FETCH.into())),
-                result = &mut work => result,
+                result = work => result,
             }
         } else {
             work.await
-        };
-        let (mut stage, permit) = joined.map_err(|_| worker_error(FETCH))??;
+        }?;
         let preview = &stage.preview;
         let result = serde_json::to_string_pretty(&FetchResult {
             name: &preview.name,
@@ -272,14 +284,26 @@ impl SkillInstallTools {
             ..CommitOptions::default()
         };
         let stages = Arc::clone(&self.stages);
-        let worker_ctx = ctx.clone();
-        let installed = tokio::task::spawn_blocking(move || {
-            run_checked(&worker_ctx, COMMIT, &permit, |gate| {
-                stages.commit_prepared(&args.stage_id, &opts, target, gate)
-            })
-        })
-        .await
-        .map_err(|_| worker_error(COMMIT))??;
+        let report_path = physical.clone();
+        let installed = self
+            .tasks
+            .run(
+                COMMIT,
+                ctx,
+                move |ctx| {
+                    run_checked(ctx, COMMIT, &permit, |gate| {
+                        stages.commit_prepared(&args.stage_id, &opts, target, gate)
+                    })
+                },
+                move |installed| {
+                    format!(
+                        "installed {:?} at {}",
+                        installed.name,
+                        report_path.display()
+                    )
+                },
+            )
+            .await?;
         let scope = if project { "project" } else { "user" };
         let mut output = format!(
             "Installed {:?} at {} ({scope} scope). Run /new or restart to use the skill.",

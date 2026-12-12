@@ -105,6 +105,35 @@ async fn directory_tools_use_the_policy_cwd_and_skip_hidden_entries() {
 }
 
 #[tokio::test]
+async fn scoped_grep_returns_paths_read_can_open() {
+    let fixture = Fixture::new();
+    let ctx = fixture.context();
+    let file = fixture.0.join("sub/item.txt");
+    fs::create_dir(fixture.0.join("sub")).unwrap();
+    fs::write(&file, "needle\n").unwrap();
+    let mut registry = Registry::new();
+    registry.register(Arc::new(Grep)).unwrap();
+    registry
+        .register(Arc::new(ReadFile::new(Arc::new(Store::new()), 2, 32_768)))
+        .unwrap();
+
+    for scope in ["sub", "sub/*.txt", "sub/item.txt"] {
+        let args = serde_json::json!({"pattern":"needle", "path":scope});
+        let matches = registry
+            .dispatch(&ctx, "grep", &args.to_string())
+            .await
+            .unwrap();
+        let (path, _) = matches.split_once(":1:").unwrap();
+        let args = serde_json::json!({"path":path});
+        let output = registry
+            .dispatch(&ctx, "read", &args.to_string())
+            .await
+            .unwrap();
+        assert!(output.contains("needle"), "{output}");
+    }
+}
+
+#[tokio::test]
 async fn list_dir_reports_only_actual_truncation() {
     let fixture = Fixture::new();
     let ctx = fixture.context();

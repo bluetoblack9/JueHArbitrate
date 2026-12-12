@@ -76,6 +76,90 @@ fn configured_project(root: &support::TempRoot) -> PathBuf {
     cwd
 }
 
+fn configure_recording_stdio_server(cwd: &Path) {
+    fs::write(cwd.join("fixture.json"), script(false, false).to_string()).unwrap();
+    let config = project_mcp_json(cwd);
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        config,
+        json!({"mcpServers": {"fixture": {
+            "command": mock_path(),
+            "args": ["fixture.json", "--record-pid"]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn session_dependencies(cwd: &Path, paths: &Paths) -> BuiltinDependencies {
+    BuiltinDependencies {
+        ask_user: Arc::new(askuser::Policy::new(askuser::Mode::Disabled)),
+        proposal_sink: Arc::new(ProposalSink),
+        proposal: Default::default(),
+        plan: Arc::new(plan::Plan::new(None)),
+        jobs: Arc::new(bgjob::Manager::new()),
+        lsp: Arc::new(lspclient::Manager::new(cwd)),
+        bash: Default::default(),
+        skills: Default::default(),
+        skill_stats: None,
+        skill_install: skillinstall::SkillInstallOptions {
+            cwd: cwd.to_path_buf(),
+            user_skills_dir: paths.root().join("skills"),
+            tarball_fetcher: None,
+            git_fetcher: None,
+        },
+        memory: MemoryDependencies {
+            project: None,
+            clock: Arc::new(|| 0),
+            enqueue: None,
+        },
+        deepseek: None,
+    }
+}
+
+async fn assemble_recording_session(
+    root: &support::TempRoot,
+    cwd: &Path,
+    whitelist: &str,
+) -> Result<arbitrate_tools::tools::SessionTools, arbitrate_tools::tools::SessionToolError> {
+    let paths = Paths::from_root(root.user_root());
+    let config = mcpconfig::assemble(
+        mcpconfig::load_user(&paths),
+        mcpconfig::load_project(cwd, |candidate, _, _| {
+            assert_eq!(candidate, cwd);
+            Authorization::Approved
+        }),
+    );
+    let (_source, cancel) = CancelSource::new();
+    assemble_session(
+        Registry::new(),
+        session_dependencies(cwd, &paths),
+        SessionOptions {
+            whitelist,
+            save: false,
+            webfetch: None,
+            ..SessionOptions::default()
+        },
+        Some(McpOptions {
+            config: &config,
+            cwd,
+            path_dirs: &[],
+            process_limits: Limits::default(),
+            discovery: DiscoveryOptions::default(),
+        }),
+        &cancel,
+    )
+    .await
+}
+
+fn recorded_pids(path: &Path) -> Vec<u32> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|pid| pid.parse().unwrap())
+        .collect()
+}
+
 #[tokio::test]
 async fn scripted_discovery_and_dispatch_use_real_stdio() {
     let root = support::TempRoot::new("mcp-stdio-dispatch");
@@ -171,32 +255,9 @@ async fn session_preserves_discovery_prompt_and_freezes_whitelisted_registry() {
             .unwrap()
             .insert(1, json!({"name":"hidden","inputSchema":{"type":"object"}}));
         fs::write(cwd.join("fixture with spaces.json"), script.to_string()).unwrap();
-        let deps = BuiltinDependencies {
-            ask_user: Arc::new(askuser::Policy::new(askuser::Mode::Disabled)),
-            proposal_sink: Arc::new(ProposalSink),
-            proposal: Default::default(),
-            plan: Arc::new(plan::Plan::new(None)),
-            jobs: Arc::new(bgjob::Manager::new()),
-            lsp: Arc::new(lspclient::Manager::new(&cwd)),
-            bash: Default::default(),
-            skills: Default::default(),
-            skill_stats: None,
-            skill_install: skillinstall::SkillInstallOptions {
-                cwd: cwd.clone(),
-                user_skills_dir: paths.root().join("skills"),
-                tarball_fetcher: None,
-                git_fetcher: None,
-            },
-            memory: MemoryDependencies {
-                project: None,
-                clock: Arc::new(|| 0),
-                enqueue: None,
-            },
-            deepseek: None,
-        };
         let session = assemble_session(
             Registry::new(),
-            deps,
+            session_dependencies(&cwd, &paths),
             SessionOptions {
                 whitelist: "read, fixture__raw,fixture__other, fixture__raw",
                 save: false,
@@ -313,14 +374,97 @@ async fn stalled_server_is_killed_and_reaped() {
     assert!(!process_exists(pid), "server PID {pid} must be reaped");
 }
 
+#[tokio::test]
+async fn invalid_session_whitelist_closes_and_reaps_discovered_stdio_server() {
+    let root = support::TempRoot::new("mcp-stdio-whitelist-reap");
+    let cwd = root.project_canonical("project");
+    let pid_file = cwd.join("server-pids.txt");
+    configure_recording_stdio_server(&cwd);
+
+    let error = match assemble_recording_session(&root, &cwd, "read, missing_tool").await {
+        Err(error) => error,
+        Ok(session) => {
+            let _ = session.shutdown().await;
+            panic!("unknown whitelist entry unexpectedly assembled a session");
+        }
+    };
+    assert!(matches!(
+        error,
+        arbitrate_tools::tools::SessionToolError::UnknownTools { .. }
+    ));
+    let pids = recorded_pids(&pid_file);
+    assert_eq!(pids.len(), 1);
+    assert!(!process_exists(pids[0]));
+}
+
+#[tokio::test]
+async fn concurrent_sessions_own_independent_stdio_connections_and_shutdown() {
+    let root = support::TempRoot::new("mcp-stdio-concurrent-sessions");
+    let cwd = root.project_canonical("project");
+    let pid_file = cwd.join("server-pids.txt");
+    configure_recording_stdio_server(&cwd);
+
+    let first = assemble_recording_session(&root, &cwd, "fixture__raw,read")
+        .await
+        .unwrap();
+    let second = assemble_recording_session(&root, &cwd, "fixture__raw,read")
+        .await
+        .unwrap();
+    let pids = recorded_pids(&pid_file);
+    assert_eq!(pids.len(), 2);
+    let first_pid = pids[0];
+    let second_pid = pids[1];
+    assert_ne!(first_pid, second_pid);
+    assert!(process_exists(first_pid));
+    assert!(process_exists(second_pid));
+
+    let ctx = ExecContext::new(Arc::new(Policy::new(&cwd, Preference::Deny).unwrap()));
+    for session in [&first, &second] {
+        assert_eq!(
+            session
+                .registry()
+                .dispatch(&ctx, "fixture__raw", r#"{"one":"arg"}"#)
+                .await
+                .unwrap(),
+            "first\nsecond"
+        );
+    }
+
+    assert!(second.shutdown().await.is_empty());
+    assert!(!process_exists(second_pid));
+    assert!(
+        process_exists(first_pid),
+        "shutting down one session closed the other"
+    );
+    assert!(matches!(
+        second
+            .registry()
+            .dispatch(&ctx, "fixture__raw", r#"{"one":"closed"}"#)
+            .await,
+        Err(ToolError::Execution(_))
+    ));
+    assert_eq!(
+        first
+            .registry()
+            .dispatch(&ctx, "fixture__raw", r#"{"one":"still-open"}"#)
+            .await
+            .unwrap(),
+        "first\nsecond"
+    );
+
+    assert!(first.shutdown().await.is_empty());
+    assert!(!process_exists(first_pid));
+}
+
 #[cfg(unix)]
 fn process_exists(pid: u32) -> bool {
-    Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "pid="])
-        .stdout(std::process::Stdio::null())
-        .status()
-        .unwrap()
-        .success()
+    // Signal zero checks process existence without sending a signal and avoids
+    // starting a second process merely to inspect the fixture server.
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, signal: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let result = unsafe { kill(pid as std::ffi::c_int, 0) };
+    result == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
 }
 
 #[cfg(windows)]

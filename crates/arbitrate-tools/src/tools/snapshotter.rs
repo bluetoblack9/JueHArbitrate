@@ -7,6 +7,7 @@ use arbitrate_state::checkpoint::{
 };
 
 use super::file_query::check_cancelled;
+use super::session_tasks::SessionTasks;
 use crate::cancel::ExecContext;
 use crate::fsobserve::{Decision, Store, Token};
 use crate::permission::{
@@ -64,13 +65,28 @@ pub(super) async fn approve_change(
 impl FileChange {
     pub(super) async fn perform(
         self,
-        ctx: ExecContext,
+        ctx: &ExecContext,
         store: Arc<Store>,
         manager: Option<Arc<CheckpointManager>>,
+        tasks: &SessionTasks,
     ) -> Result<Option<String>, ToolError> {
-        tokio::task::spawn_blocking(move || self.run(&ctx, &store, manager.as_deref()))
+        let tool = match self.kind {
+            ChangeKind::Edit => "edit",
+            ChangeKind::Write => "write",
+            ChangeKind::MutatingBash => unreachable!("file change kind"),
+        };
+        let path = self.target.physical().to_owned();
+        tasks
+            .run(
+                tool,
+                ctx,
+                move |ctx| self.run(ctx, &store, manager.as_deref()),
+                move |warning| match warning {
+                    Some(warning) => format!("{} written. {warning}", path.display()),
+                    None => format!("{} written", path.display()),
+                },
+            )
             .await
-            .map_err(|error| ToolError::Execution(format!("file change task: {error}")))?
     }
 
     fn gate(&self, ctx: &ExecContext) -> Result<(), ToolError> {
@@ -214,7 +230,7 @@ impl FileChange {
                         ));
                     }
                     Err(CreateFileError::Other(error)) => return Err(error.into()),
-                    Err(CreateFileError::Validation(error)) => {
+                    Err(CreateFileError::NotCreated(error)) => {
                         started = false;
                         return Err(error.into());
                     }

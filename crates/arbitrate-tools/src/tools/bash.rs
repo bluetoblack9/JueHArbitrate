@@ -12,13 +12,14 @@ use crate::bgjob::{
     BgJobError, ForegroundJob, ForegroundOutput, Job, Manager, SpawnError, SpawnSpec, Status,
     WaitReason,
 };
-use crate::cancel::{CancelSignal, CancelSource, ExecContext};
+use crate::cancel::ExecContext;
 use crate::permission::{Action, Display, EffectPermit, Kind};
 use crate::registry::{
     PlanAnalyzeDecision, Tool, ToolError, ToolFuture, missing_field, unmarshal_strict,
 };
 use crate::sandbox;
 
+use super::session_tasks::SessionTasks;
 use super::snapshotter;
 
 #[cfg(unix)]
@@ -97,11 +98,21 @@ struct ShellArgv {
 pub struct Bash {
     manager: Arc<Manager>,
     options: BashOptions,
+    tasks: Arc<SessionTasks>,
 }
 
 impl Bash {
     pub fn new(manager: Arc<Manager>, options: BashOptions) -> Self {
-        Self { manager, options }
+        Self {
+            manager,
+            options,
+            tasks: Arc::default(),
+        }
+    }
+
+    pub(super) fn with_session_tasks(mut self, tasks: Arc<SessionTasks>) -> Self {
+        self.tasks = tasks;
+        self
     }
 
     async fn run(
@@ -120,7 +131,7 @@ impl Bash {
             ));
         }
 
-        check_cancelled(ctx, None)?;
+        check_cancelled(ctx)?;
         if let Some(reason) = self
             .options
             .command_guard
@@ -138,7 +149,7 @@ impl Bash {
             display: Display::default(),
         };
         let permit = ctx.policy().authorize_effect(&action).await?;
-        check_cancelled(ctx, None)?;
+        check_cancelled(ctx)?;
         permit.verify()?;
         if let Some(name) = lookup {
             return self.lookup(name);
@@ -151,26 +162,28 @@ impl Bash {
         };
         let manager = Arc::clone(&self.manager);
         let options = self.options.clone();
-        let process_ctx = ctx.clone();
         let command = args.command.clone();
-        let abandon = Abandon::new();
-        let abandoned = abandon.0.signal();
-        let launch = tokio::task::spawn_blocking(move || {
-            let launch = Launch {
-                options: &options,
-                ctx: &process_ctx,
-                permit,
-                abandoned: &abandoned,
-                command,
-                background: args.run_in_background,
-            };
-            start_process(manager, launch, before_spawn)
-        })
-        .await
-        .map_err(|error| ToolError::Execution(format!("bash: startup task failed: {error}")))??;
+        let launch = self
+            .tasks
+            .run(
+                "bash",
+                ctx,
+                move |ctx| {
+                    let launch = Launch {
+                        options: &options,
+                        ctx,
+                        permit,
+                        command,
+                        background: args.run_in_background,
+                    };
+                    start_process(manager, launch, before_spawn)
+                },
+                |_| "undelivered process handed to manager for cleanup".into(),
+            )
+            .await?;
         match &launch.job {
             StartedJob::Background(job) => {
-                check_cancelled(ctx, None)?;
+                check_cancelled(ctx)?;
                 let result = format!(
                     "[bg: started {}] $ {}\nTrack with the monitor tool: monitor(job={:?}, action=poll|wait|kill).",
                     job.id(),
@@ -260,39 +273,24 @@ fn lookup_name(args: &Args) -> Option<&str> {
     Some(name)
 }
 
-fn check_cancelled(ctx: &ExecContext, abandoned: Option<&CancelSignal>) -> Result<(), ToolError> {
-    if ctx.is_cancelled() || abandoned.is_some_and(CancelSignal::is_cancelled) {
+fn check_cancelled(ctx: &ExecContext) -> Result<(), ToolError> {
+    if ctx.is_cancelled() {
         return Err(ToolError::Cancelled("bash".into()));
     }
     Ok(())
-}
-
-struct Abandon(CancelSource);
-
-impl Abandon {
-    fn new() -> Self {
-        Self(CancelSource::new().0)
-    }
-}
-
-impl Drop for Abandon {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
 }
 
 struct Launch<'a> {
     options: &'a BashOptions,
     ctx: &'a ExecContext,
     permit: EffectPermit,
-    abandoned: &'a CancelSignal,
     command: String,
     background: bool,
 }
 
 impl Launch<'_> {
     fn check(&self) -> Result<(), ToolError> {
-        check_cancelled(self.ctx, Some(self.abandoned))?;
+        check_cancelled(self.ctx)?;
         self.permit.verify()?;
         Ok(())
     }
