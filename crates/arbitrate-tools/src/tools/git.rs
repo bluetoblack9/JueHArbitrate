@@ -791,7 +791,8 @@ struct Repository {
 // reopens configuration and metadata by path in the child, so an external
 // writer replacing them during the query is outside this audit's guarantee.
 fn inspect_repo(cwd: &Path) -> Result<Option<Repository>, ToolError> {
-    let absolute = fs::canonicalize(cwd).map_err(|err| run_error("inspect", err))?;
+    let absolute = arbitrate_core::paths::canonical_project_root(cwd)
+        .map_err(|err| run_error("inspect", err))?;
     for root in absolute.ancestors() {
         let git_dir = root.join(".git");
         let metadata = match fs::symlink_metadata(&git_dir) {

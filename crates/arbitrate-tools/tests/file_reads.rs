@@ -5,6 +5,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+use arbitrate_core::paths::canonical_project_root;
 use arbitrate_tools::cancel::ExecContext;
 use arbitrate_tools::fsobserve::{Status, Store};
 use arbitrate_tools::permission::{Policy, Preference, Workflow};
@@ -22,7 +23,7 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&dir).expect("fixture directory");
-        Self(dir.canonicalize().unwrap())
+        Self(canonical_project_root(&dir).unwrap())
     }
 
     fn context(&self) -> ExecContext {

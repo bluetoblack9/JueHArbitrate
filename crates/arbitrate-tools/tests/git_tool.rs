@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use arbitrate_core::paths::canonical_project_root;
 use arbitrate_tools::cancel::{CancelSource, ExecContext};
 use arbitrate_tools::permission::{Policy, Preference, Workflow};
 use arbitrate_tools::registry::{Registry, ToolError};
@@ -24,7 +25,7 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        Self(path.canonicalize().unwrap())
+        Self(canonical_project_root(&path).unwrap())
     }
     fn ctx(&self) -> ExecContext {
         ExecContext::new(Arc::new(Policy::new(&self.0, Preference::Deny).unwrap()))

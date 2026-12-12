@@ -29,7 +29,7 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&path).unwrap();
-        Self(path.canonicalize().unwrap())
+        Self(arbitrate_core::paths::canonical_project_root(&path).unwrap())
     }
 
     fn policy(&self, pref: Preference) -> Arc<Policy> {

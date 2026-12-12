@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use arbitrate_core::paths::canonical_project_root;
 use arbitrate_tools::cancel::{CancelSource, ExecContext};
 use arbitrate_tools::lspclient::{
     Client, LauncherFn, LspError, Manager, path_to_uri, read_message, write_message,
@@ -29,7 +30,7 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        Self(path.canonicalize().unwrap())
+        Self(canonical_project_root(&path).unwrap())
     }
     fn write(&self, name: &str, contents: &[u8]) -> PathBuf {
         let path = self.0.join(name);
