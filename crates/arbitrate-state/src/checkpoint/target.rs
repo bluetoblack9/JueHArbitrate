@@ -139,6 +139,13 @@ impl CheckpointManager {
 
 impl VerifiedTarget {
     pub(super) fn read(&self) -> Result<ObservedFile, CheckpointError> {
+        self.read_with_limit(None)
+    }
+
+    pub(super) fn read_with_limit(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<ObservedFile, CheckpointError> {
         self.revalidate_parents()?;
         let mut current = open_file(&self.path)?;
         self.require_file(current.as_ref())?;
@@ -146,13 +153,60 @@ impl VerifiedTarget {
             Some(file) => {
                 let mode = file_mode(&file.handle.metadata()?);
                 let mut bytes = Vec::new();
-                file.handle.read_to_end(&mut bytes)?;
+                if let Some(limit) = limit {
+                    (&mut file.handle)
+                        .take(limit.saturating_add(1) as u64)
+                        .read_to_end(&mut bytes)?;
+                    if bytes.len() > limit {
+                        return Err(CheckpointError::ExternalModification {
+                            path: self.path.clone(),
+                            op: "snapshot size verification",
+                        });
+                    }
+                } else {
+                    file.handle.read_to_end(&mut bytes)?;
+                }
                 (Some(bytes), mode)
             }
             None => (None, None),
         };
         self.revalidate()?;
         Ok(ObservedFile { bytes, mode })
+    }
+
+    pub(super) fn verify_binding(
+        &self,
+        parent: &File,
+        existing: Option<&File>,
+    ) -> Result<(), CheckpointError> {
+        let meta = parent.metadata()?;
+        if !meta.is_dir()
+            || self.parents.last().map(|(_, id)| *id) != Some(file_identity(parent, &meta)?)
+        {
+            return Err(CheckpointError::InvalidTarget(self.path.clone()));
+        }
+        let expected = existing
+            .map(|file| file_identity(file, &file.metadata()?))
+            .transpose()?;
+        if self.file.as_ref().map(|file| file.id) != expected {
+            return Err(CheckpointError::InvalidTarget(self.path.clone()));
+        }
+        self.revalidate()
+    }
+
+    pub(super) fn bind_created(&mut self, file: &File) -> Result<(), CheckpointError> {
+        self.revalidate_parents()?;
+        let meta = file.metadata()?;
+        if self.file.is_some() || !meta.is_file() {
+            return Err(CheckpointError::InvalidSnapshot);
+        }
+        let identity = file_identity(file, &meta)?;
+        let actual = open_file(&self.path)?;
+        if actual.as_ref().map(|current| current.id) != Some(identity) {
+            return Err(CheckpointError::InvalidTarget(self.path.clone()));
+        }
+        self.file = actual;
+        self.revalidate()
     }
 
     pub(super) fn revalidate(&self) -> Result<(), CheckpointError> {
@@ -164,7 +218,7 @@ impl VerifiedTarget {
         self.file = None;
     }
 
-    fn revalidate_parents(&self) -> Result<(), CheckpointError> {
+    pub(super) fn revalidate_parents(&self) -> Result<(), CheckpointError> {
         for (path, id) in &self.parents {
             if identify_directory(path, &self.path)? != *id {
                 return Err(CheckpointError::InvalidTarget(self.path.clone()));
@@ -391,40 +445,8 @@ fn file_identity(_file: &File, meta: &Metadata) -> io::Result<FileIdentity> {
 
 #[cfg(windows)]
 fn file_identity(file: &File, _meta: &Metadata) -> io::Result<FileIdentity> {
-    use std::mem::MaybeUninit;
-    use std::os::windows::io::{AsRawHandle, RawHandle};
-
-    // BY_HANDLE_FILE_INFORMATION contains thirteen DWORDs, including three FILETIME pairs.
-    #[repr(C)]
-    struct FileInformation {
-        attributes: u32,
-        created: [u32; 2],
-        accessed: [u32; 2],
-        written: [u32; 2],
-        volume: u32,
-        size_high: u32,
-        size_low: u32,
-        num_links: u32,
-        index_high: u32,
-        index_low: u32,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileInformationByHandle(handle: RawHandle, out: *mut FileInformation) -> i32;
-    }
-
-    let mut out = MaybeUninit::<FileInformation>::uninit();
-    // SAFETY: the handle is live and the output matches the documented Windows layout.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), out.as_mut_ptr()) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: a successful call initialized the entire structure.
-    let out = unsafe { out.assume_init() };
-    Ok(FileIdentity {
-        volume: u64::from(out.volume),
-        index: u64::from(out.index_high) << 32 | u64::from(out.index_low),
-    })
+    let (volume, index) = crate::fs_atomic::windows_file_identity(file)?;
+    Ok(FileIdentity { volume, index })
 }
 
 #[cfg(unix)]

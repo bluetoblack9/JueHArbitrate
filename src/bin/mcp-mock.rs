@@ -2,11 +2,20 @@
 use std::io::{BufRead, Write};
 
 fn main() {
-    let path = std::env::args()
-        .nth(1)
-        .expect("usage: mcp-mock <script.json>");
+    let mut args = std::env::args_os().skip(1);
+    let path = args
+        .next()
+        .expect("usage: mcp-mock <script.json> [--record-pid]");
     let script: Vec<serde_json::Value> =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    if args.next().is_some_and(|arg| arg == "--record-pid") {
+        let mut pids = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("server-pids.txt")
+            .unwrap();
+        writeln!(pids, "{}", std::process::id()).unwrap();
+    }
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {

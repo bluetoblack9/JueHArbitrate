@@ -1,3 +1,10 @@
+# 上游 Go 源码清理
+
+现有 `reference/upstream/` 归档包含以下三个文件，保留现状。后续开发涉及相应功能时，从锁定的本地 Seek 只读核对行为，用 Rust 自有夹具或生成器覆盖所需功能，并核对归档引用后处理存量文件。禁止将这些文件接入构建、测试、安装或发布流程。[总纲](seek-rust-rewrite-plan.md#重写与评审边界)
+
+- 文档搜索索引生成器 `scripts/gendocssearch/main.go`
+- 评测样例 `eval/cases/read-tail-fact/testdata/app.go` 和 `eval/cases/read-whole-file/testdata/server.go`
+
 # 延后登记（计划 1 末）
 
 - core 15 包实现与测试：计划 2（批A）/ 计划 3（批C）/ 计划 4（批B+D）
@@ -32,7 +39,7 @@
 - keymap CLI 和 TUI 集成归 M2/M3。M0 解析范围限于单层段与字符串键值，仅加载 `[bindings]`。完整 TOML 语法和非 ASCII 警告引号细节暂不纳入。
 - i18n 格式化器忽略多余实参，`%q` 的 Unicode 可打印判定采用 Rust 近似。后续调整语言解析时补 `config_lang` 与 `LC_ALL` 均有效且冲突的用例。
 - projectmd 调用方在 M2 接线时传入已解析的工作目录，并明确非常规文件、输入读取上限与截断原字节计数。后续调整查找时补第五个候选可见、第六个不可见的边界用例。
-- diff 的 LCS 矩阵占用与两端行数的乘积成正比。在编辑工具接线前确定输入上限。pathop 若引入异步工作或变更写入顺序，再给替身增加完整的操作顺序断言。
+- M2 Plan 5 已为 `edit` 接上 diff 输入限制。原文和候选各限 1 MiB，LCS 矩阵限 1,000,000 单元。pathop 若引入异步工作或变更写入顺序，再给替身增加完整的操作顺序断言。
 - 本地验收代码 `b9a7009` 在 Rust 1.90.0 的 macOS 工作区通过 290 项测试，1 项原有生成器测试保持忽略。格式、严格 clippy、Windows GNU 目标含测试的 check 与严格 clippy、Linux musl 目标 check 均通过。此处为本地验收阶段记录，后续原生 CI 结果见交付归档。
 - 复评追加的回归使 macOS 工作区测试增至 294 项通过、0 失败、1 项原有忽略。Windows `-install` 接线应处理 `ProcessPathUpdate` 的部分成功状态：注册表若已写入便保留，按请求发出通知，重试可补齐当前进程 PATH。Windows 原生构建和测试已作为 M0.4 签收的一部分通过。
 

@@ -16,6 +16,53 @@ mod git_cases;
 #[path = "checkpoint/target_cases.rs"]
 mod target_cases;
 
+#[cfg(unix)]
+#[test]
+fn completed_exclusive_create_survives_reopen_undo_and_redo() {
+    use arbitrate_state::checkpoint::{SnapshotBinding, SnapshotCapture};
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+
+    let fixture = FileFixture::new();
+    let path = fixture.project.join("nested/new.txt");
+    let parent = path.parent().unwrap();
+    let manager = fixture.manager();
+    let capture = manager
+        .capture_for_write(
+            &path,
+            "write",
+            "",
+            || true,
+            || {
+                fs::create_dir(parent)?;
+                Ok(SnapshotBinding {
+                    parent: File::open(parent)?,
+                    existing: None,
+                    preview: None,
+                })
+            },
+        )
+        .unwrap();
+    let SnapshotCapture::Recorded(pending) = capture else {
+        panic!("new file must be recorded")
+    };
+    let mut created = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    created.write_all(b"created").unwrap();
+    manager
+        .finalise_created_snapshot(pending, &created, b"created")
+        .unwrap();
+    drop(created);
+    let manager = fixture.manager();
+    manager.undo(UndoOptions::default());
+    assert!(!path.exists());
+    manager.redo(RedoOptions::default());
+    assert_eq!(fs::read(&path).unwrap(), b"created");
+}
+
 struct FileFixture {
     base: PathBuf,
     project: PathBuf,

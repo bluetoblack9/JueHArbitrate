@@ -133,8 +133,13 @@ impl CheckpointManager {
 
     /// Captures tracked working-tree changes before the first destructive action in a turn.
     pub fn maybe_create_git(&self, summary: &ActionSummary) {
+        self.maybe_create_git_gated(summary, || true);
+    }
+
+    /// Checks the caller's authorization under the project lock, before Git or recovery runs.
+    pub fn maybe_create_git_gated(&self, summary: &ActionSummary, allow: impl FnOnce() -> bool) {
         let mut events = Vec::new();
-        let result = self.create_git(summary, &mut events);
+        let result = self.create_git(summary, &mut events, allow);
         if let Err(err) = result {
             self.warn(&format!("git checkpoint: {err}"));
         }
@@ -184,9 +189,13 @@ impl CheckpointManager {
         &self,
         summary: &ActionSummary,
         events: &mut Vec<CheckpointEvent>,
+        allow: impl FnOnce() -> bool,
     ) -> Result<(), CheckpointError> {
         let paths = self.git_paths()?;
         let _lock = self.project_lock()?;
+        if !allow() {
+            return Ok(());
+        }
         let available = {
             let state = self.git_state.lock().unwrap();
             if !state.armed {

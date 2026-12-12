@@ -1,26 +1,25 @@
-# seek → arbitrate（Rust）重写总体计划（总纲 v2.8）
+# seek → arbitrate（Rust）重写总体计划（总纲 v2.9）
 
 > **文档结构（总-分）**：本文是总纲，只维护总体架构、全局契约（Global Constraints）与各主阶段范围概要；各阶段详细拆分见 `plans/` 目录，**实时阶段进度、子计划状态与当前开工入口统一在 [MIGRATION.md](MIGRATION.md) 集中维护**（本文进度表仅在大里程碑收口时同步更新）。
 >
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task.
 
-**Goal:** 用 Rust 重写 [whyiyhw/seek](https://github.com/whyiyhw/seek)（本地 coding-agent 平台），产品名 **arbitrate**：命令 `arbitrate`、数据根目录 `~/.arbitrate`。功能与 CLI 表面（flag/子命令/退出码）按文档契约对齐；实现与测试均使用 Rust，静态资产按约束 10 保留。上游仓库与源码路径仍以 seek 标识，仅作行为与设计参考。
+**目标**　用 Rust 完整重写本地锁定版本 Seek 的产品设计、功能和交互流程。新产品命令为 `arbitrate`，用户数据根为 `~/.arbitrate`，项目目录为 `.arbitrate`。
 
-> **用户决策（2026-11-20，覆盖此前兼容与验证方案）**：**不需要兼容之前 Go 版本创建的项目文件与记录**，不提供其导入、迁移或续写能力；不回退读取用户级 `~/.seek` 或项目级 `.seek`。**测试、验证、mock、fixture 构造与性能验收均使用 Rust**，直接重写相关测试用例；不编译或运行 Go 程序，不执行 Go 测试，不采集 Go 输出，也不进行 Go/Rust 双二进制比较。Go 源码及测试文本可以只读参考，不能作为运行时测试依赖或验收基线。
+大纲、阶段计划、实现和验收统一遵循下文的[重写与评审边界](#重写与评审边界)。
 
 **Architecture:** 单二进制多表面平台：CLI/TUI/浏览器(serve)/IDE(ACP)/JSON-RPC 五入口驱动同一 agent 循环；循环调用工具、经 DeepSeek-first 多 provider 层流式访问模型；session/memory/skill/checkpoint 持久化；plan/goal/autopilot/subagent/worktree/cron 编排大任务。Rust 用 cargo workspace（8 个 library crate + 1 个根 binary package，共 9 个 package）承接 Go 包边界，tokio 替代 goroutine，ratatui 替代 bubbletea。
 
 **Tech Stack:** Rust (stable 发行版，edition 2024；M0 开工时选定具体 `x.y.z` 写入 `rust-toolchain.toml`，禁浮动 channel) · tokio · reqwest(rustls) · serde/serde_json · ratatui+crossterm · pulldown-cmark+syntect · landlock(Linux) · include_str!/include_dir!；提交 Cargo.lock，CI/发布构建均使用 `--locked`。
 
-**源码参照:**
-- 本地: `../workspaceB/openC/seek`（相对路径均基于此；上游源码为 `main` 分支，`cb27b90d2979f5f840526100b28ade586d034df9` 提交版本）
-- 原始仓库: https://github.com/whyiyhw/seek/tree/main（`main` 分支，锁定提交 `cb27b90d2979f5f840526100b28ade586d034df9`）
-- 架构图: https://gitdiagram.com/whyiyhw/seek （外部参考；本目录未收录 `seek.md` 孪生文件，不把该文件作为执行前置）
-- 设计文档: `docs/guide-architecture.md`（9 节核心设计）· `docs/prd/`（功能 PRD，行为规格来源）
+**本地源码参照**
+
+- 所有设备统一使用 [UPSTREAM-REFERENCE.txt](../UPSTREAM-REFERENCE.txt) 的 `upstream_commit`。各设备可在 `UPSTREAM-REFERENCE.local.txt` 中仅覆盖仓库路径 `local_reference`，未配置时使用项目记录的相对路径。本机配置不提交。
+- 以下上游路径均相对本地 Seek 根目录。只读查阅锁定提交中的 `docs/guide-architecture.md`、`docs/prd/`、相关源码和同包测试。即使本地 `HEAD` 不同或工作区有改动，也直接读取锁定提交的内容，无需切换分支或修改工作区。
 
 ---
 
-## 设计基线（gitdiagram 核对版，概要）
+## 设计基线（概要）
 
 | 子系统组 | 成员 | 关键连线（已对源码核实） |
 |---|---|---|
@@ -30,7 +29,7 @@
 | 知识与状态 | session · 三层 memory · skills · distill · checkpoint | 沿用能力划分；Rust 存储格式独立定义，不承接上游历史数据 |
 | Provider 与集成 | pkg/deepseek（一等公民）· pkg/llm（通用）· MCP | deepseek 禁依赖 llm（Go CI 强制）；llm→外部 Model APIs |
 
-完整 Mermaid 图见 gitdiagram 链接；gitdiagram 自述部分分支仅到目录粒度，已用本地实测补齐（60 包 LOC 盘点）。
+职责和调用关系以锁定版本的本地源码及设计文档为依据。
 
 ## 源码规模（实测）
 
@@ -40,17 +39,29 @@
 
 ## Global Constraints（全局契约，所有阶段子文档隐含包含）
 
+### 重写与评审边界
+
+以下要求适用于后续规划、开发和验收。已实现的部分保留现状，后续开发触及时核查变更及其直接影响。评审规范更新本身不触发历史阶段重新签收。
+
+- **重写开工前检查**。每台设备在编写或评审重写大纲与计划、实施重写或评审代码前，须确认本地 Seek 仓库可访问、锁定提交存在且所需文件可读。任一条件不满足时，立即停止相关工作，说明阻塞原因并请开发者补齐仓库、修正本机路径或补齐锁定提交，核实后再继续。不得用其他版本、网页、历史归档或项目文档代替源码核对。此检查仅适用于 Seek 重写，不适用于重写完成后的独立新功能。Rust 构建、测试和 CI 始终独立于本地 Seek。
+- **设计与功能等价**。按阶段完整还原上游设计意图、职责关系、功能点和可观察行为，覆盖默认值、操作顺序、状态转换、副作用、错误、取消、重试、降级和恢复。Rust 可采用自身的类型、并发原语和模块组织。功能删减或语义变化须有明确的用户决策或已确认的契约依据。
+- **零 Go 依赖**。原 Go 逻辑、生成器和测试用 Rust 重写。禁止引入 Go 源码、模块、工具链、运行环境和编译产物。依赖、构建脚本、代码生成、CI、测试、打包、安装、发布和产品运行均须在无 Go 环境下完成，禁止直接或间接调用 Go。上游源码与测试仅从本地 Seek 静态查阅。历史归档中的 Go 文件列为[存量清理项](deferred.md#上游-go-源码清理)，禁止复用或分发。
+- **资产与产品身份**。既有 HTML、CSS、JavaScript、Shell、PowerShell 等非 Go 资产和脚本可以保留，须满足约束 8、10、11。命令入口、帮助、诊断、安装指令、调用示例和脚本中的产品命令统一为 `arbitrate`。参数和分发按约束 1 核对，冻结资产、环境变量、协议标识与上游路径按约束 10、13 保留。
+- **逐项核对**。大纲将上游能力分配到负责阶段。[计划评审](workflows/plan-review.md)将本阶段设计、源码和测试场景映射到任务与验收标准。[代码评审](workflows/code-review.md)核对实际 Rust 实现、用例和结果。复用计划或测试矩阵记录证据、已批准的偏差和明确延后项的负责阶段。发现计划漏列的阶段内功能时，按计划缺陷处理。
+
+### 全局契约明细
+
 1. **CLI 行为契约**（二进制名 `arbitrate`，品牌名/路径按约束 4、10、13、14 适配）：完整入口分类、参数语义与退出码契约以 [CLI 源码审计](cli-source-audit.md#1-top-level-surface--cmdseekmaingo) 为权威（32 个单横线顶层 flag + **12 个预分发动词** `skill`/`memory`/`agents`/`session`/`checkpoint`/`undo`/`redo`/`hooks`/`worktree`/`cron`/`keys`/`serve` + **3 个位置入口车道** `acp`/`goal`/`autopilot`）。手写解析器严格区分三类分发顺序：**12 个预分发动词**先于顶层 flag 注册分发；普通入口在顶层 flag 解析成功（遇首个位置参数终止，故 `acp`/`goal`/`autopilot` 位于解析后的位置车道分发）并通过 `-yolo`/`-plan` 互斥校验后，依次检查 `version → upgrade/upgrade-dry-run/upgrade-force → upgrade-check → install`，命中即返回，不进入 provider/session 初始化（`cmd/seek/main.go:1009-1031`）。`-install` 是布尔 flag，不是子命令，不要求 API key。用 Rust 表驱动测试覆盖单双横线、布尔/赋值形式、位置参数终止、帮助输出流、组合参数优先级与错误退出码。退出码契约保留（`keyscli` 校验错误 exit 2；`serve` 0/1/2）；`resume`/`continue` 等只操作 Rust 创建的记录，不要求历史 Go 数据可用。
 2. **前缀缓存纪律（架构 §4）**：静态工具 schema 使用字节常量；动态 agent 类型 schema 在启动时按注册表确定性生成一次，MCP schema 从服务发现结果取得，均在首次请求前按 Go 规则排序、冻结，禁会话中重建或重排；同配置跨启动字节一致。system prompt 会话内不可变；发送准备仅操作历史的副本，工具输出截断在工具内。镜像 `deepseek.StripReasoningContent` 的**条件规则**：始终清除 `predicted_next`；**保留带 tool_calls 的 assistant 消息的 reasoning_content**，其余消息清除 reasoning_content（锁定 commit 的 `pkg/deepseek/stream.go:308-323`，以函数行为及测试为准，勿沿用旧注释中的无条件 strip）。其他 provider 的翻译仍遵循各自 wire 契约。
 3. **成本核算锁定**：每 turn 成本在 Record 时以当时 (model, tier) 锁定，渲染只累加不重算；中途切模型、峰谷跨界不得追溯改价（`internal/cache` 语义）。
-4. **Rust 原生持久化，历史 Go 数据不在兼容范围**：数据根 `~/.arbitrate`、项目级 `<project>/.arbitrate`；不自动发现、读取、导入、迁移或续写此前 Go 版本的项目文件与记录，也不提供 Go 格式导出。持久化目录布局与内部数据格式均按 Rust 自有规则定义，不要求沿用 Go 的 JSONL v3、字段序、路径哈希或布局；其中**由 Rust 管理且明确版本化的数据格式**从 Rust 初始版本独立编号（`schema_version = 1`）——包括 M2+ 持久化格式（session、memory、soul frontmatter、checkpoint、skill 元数据、信任库、审计日志、cron、plan 快照，详见 [m2-state-schema.md](m2-state-schema.md) §1.5）以及 M0 自有 `config.json`（[crates/arbitrate-core/src/config.rs](../crates/arbitrate-core/src/config.rs)：缺省版本按 `1` 处理，显式填写不支持的版本报错，保存时写出 `schema_version`）；**公开外部格式配置**（如兼容 `"mcpServers"` 契约的 `mcp.json`、`hooks.toml`）与显式例外格式（纯文本 `.arbitrate/project-id`、M1 既有 `opencode-catalog.json`）按各自契约校验，不套用 `schema_version`（详见 [DECISIONS.md](DECISIONS.md) D01）。保留必要功能：session 首行元数据与流式记录、图片/文档按资产引用、resume 重物化、原子写与损坏恢复；仅验证 Rust 创建→持久化→重启读取/续作的完整性。未来 Rust 版本间的 schema 演进另按版本规则管理；未知/不支持格式清晰报错，不静默当成空记录。
+4. **Rust 原生持久化，旧配置与数据隔离**：数据根 `~/.arbitrate`、项目级 `<project>/.arbitrate`；禁止为旧 Go 配置、项目文件及记录提供兼容解析、转换、导入、迁移、续写或导出。禁止自动发现或回退读取 `~/.seek` 与项目级 `.seek`。持久化目录布局与内部数据格式均按 Rust 自有规则定义，不要求沿用 Go 的 JSONL v3、字段序、路径哈希或布局；其中**由 Rust 管理且明确版本化的数据格式**从 Rust 初始版本独立编号（`schema_version = 1`）——包括 M2+ 持久化格式（session、memory、soul frontmatter、checkpoint、skill 元数据、信任库、审计日志、cron、plan 快照，详见 [m2-state-schema.md](m2-state-schema.md) §1.5）以及 M0 自有 `config.json`（[crates/arbitrate-core/src/config.rs](../crates/arbitrate-core/src/config.rs)：缺省版本按 `1` 处理，显式填写不支持的版本报错，保存时写出 `schema_version`）；**公开外部格式配置**（如兼容 `"mcpServers"` 契约的 `mcp.json`、`hooks.toml`）与显式例外格式（纯文本 `.arbitrate/project-id`、M1 既有 `opencode-catalog.json`）按各自契约校验，不套用 `schema_version`（详见 [DECISIONS.md](DECISIONS.md) D01）。保留必要功能：session 首行元数据与流式记录、图片/文档按资产引用、resume 重物化、原子写与损坏恢复；仅验证 Rust 创建→持久化→重启读取/续作的完整性。未来 Rust 版本间的 schema 演进另按版本规则管理；未知/不支持格式清晰报错，不静默当成空记录。
 5. **分层禁令**：`arbitrate-deepseek` 不得直接或间接依赖 `arbitrate-llm`（CI cargo deny + cargo metadata 依赖图检查）。共享消息/usage 领域类型放 `arbitrate-core::types`；provider API 的 wire 编解码归 provider crate；core 自有 config 的 DTO/schema 归 core，session/memory/checkpoint 等 state 数据的 DTO/schema 归 state。领域类型可复用，不把上游 Go 序列化形状当作 Rust 磁盘格式契约。
 6. **权限双轴（架构 §2/§8）**：Preference(Deny/Ask/Yolo) × Workflow(None/PlanAnalyze/PlanExecute)，冲突时 Workflow 优先；拒绝是工具结果不是错误；子代理权限单调收紧、spawn 深度=1。策略实现及 Action/Restriction 类型归属 `arbitrate-tools::permission`，供工具与 agent 共用；该模块不得反向依赖 agent，UI 审批与 checkpoint 接线通过回调注入。
 7. **安全边界不简化**：资产名守卫（拒路径分隔符/`..`）；serve 仅 loopback+CGNAT 100.64.0.0/10（0.0.0.0 拒绝）+ token auth；ACP unattended push/PR 阻断；hooks trust；关键路径原子写（tmp+rename）。
 8. **单静态二进制**：无 daemon/遥测/Python/Node 运行时；Linux musl；TLS 一律 rustls；git 等外部程序 no-shell 直接 Command。
 9. **三平台**：macOS/Linux/Windows。sandbox：seatbelt(sandbox-exec trampoline)/landlock/no-op。
-10. **静态资产、品牌与参考资料处置**：webfrontend.html 字节原样嵌入，暂保留页面内 seek 品牌；其 HTTP/SSE/JSON/RPC 客户端期望是 M5 的服务接口契约，由 Rust 接口 DTO 适配，不约束磁盘 schema。LICENSE/NOTICE 原样保留。运行时 sysprompt、i18n 消息值、4 个 builtin skills 及活动 docs/examples/README 中，产品身份、可执行命令名和默认数据路径适配为 arbitrate / ~/.arbitrate / .arbitrate；builtin skills 仅允许这些最小适配及自指语言事实修正（技能自述本仓库语言/CI 的句子按产品事实改写，触发范围措辞随之对齐；如 go-test-runner 的 "This codebase is Go…" 改为 Rust 与 cargo CI），不改变技能流程。i18n key 集合与格式占位符语义不变。禁止全局字符串替换：DeepSeek 名称、源码溯源、SEEK_* 环境变量及协议标识（如 X-Seek-Conversation）保留。M0 记录上游原件与活动资产的摘要及变更清单，后续改动可审查。上游 eval 用例文本、测试脚本及 Go 构建/发布配置仅作参考归档，不作为 Rust CI/验收入口；相关测试逻辑、评分器和 harness 用 Rust 重写。部署脚本新增 arbitrate 版，产品构建、CI、测试及发布均不调用 Go。
-11. **Rust 原生测试与验证**：可静态阅读上游源码、88.6k 行测试与 docs/prd 提取行为场景，按 Rust 边界重写单元/集成/端到端测试；历史数据兼容用例不移植，登记其排除原因。mock HTTP/SSE/MCP、时钟、进程替身、fixture 构造、快照、eval 评分器及 benchmark 均由 Rust 测试基础设施提供；不要求 Go 工具链、Go 二进制、Go 测试运行或 Go 生成的黄金输出。测试期望由显式行为/API/schema 规格定义，不能只录制实现当前输出来证明自身正确；所有自动化验收通过 Cargo/Rust 入口执行，teatest 场景重写为 TestBackend+insta/状态转换断言。
+10. **静态资产、品牌与参考资料处置**：webfrontend.html 字节原样嵌入，暂保留页面内 seek 品牌；其 HTTP/SSE/JSON/RPC 客户端期望是 M5 的服务接口契约，由 Rust 接口 DTO 适配，不约束磁盘 schema。LICENSE/NOTICE 原样保留。运行时 sysprompt、i18n 消息值、4 个 builtin skills 及活动 docs/examples/README 中，产品身份、可执行命令名和默认数据路径适配为 arbitrate / ~/.arbitrate / .arbitrate；builtin skills 仅允许这些最小适配及自指语言事实修正（技能自述本仓库语言/CI 的句子按产品事实改写，触发范围措辞随之对齐；如 go-test-runner 的 "This codebase is Go…" 改为 Rust 与 cargo CI），不改变技能流程。i18n key 集合与格式占位符语义不变。禁止全局字符串替换：DeepSeek 名称、源码溯源、SEEK_* 环境变量及协议标识（如 X-Seek-Conversation）保留。M0 记录上游原件与活动资产的摘要及变更清单，后续改动可审查。上游 eval 场景、测试脚本与构建配置仅供静态分析。相关测试逻辑、评分器和测试框架用 Rust 重写。部署脚本使用 `arbitrate`。
+11. **Rust 原生测试与验证**：可静态阅读上游源码、88.6k 行测试与 docs/prd 提取行为场景，按 Rust 边界重写单元/集成/端到端测试；历史数据兼容用例不移植，登记其排除原因。mock HTTP/SSE/MCP、时钟、进程替身、fixture 构造、快照、eval 评分器及 benchmark 均由 Rust 测试基础设施提供；禁止编译或运行 Go 程序、执行 Go 测试、采集 Go 输出、使用 Go 生成的黄金输出或进行双二进制对照。测试期望由显式行为/API/schema 规格定义，不能只录制实现当前输出来证明自身正确；所有自动化验收通过 Cargo/Rust 入口执行，teatest 场景重写为 TestBackend+insta/状态转换断言。
 12. **阶段 stub 策略**：后续阶段才实现的子命令/面板显式报 "not yet implemented" 并非零退出，禁止静默 no-op；TUI 面板留 trait 接口。
 13. **命名与源码参照**：二进制 `arbitrate`；Rust 仓库 `arbitrate-rs/`（本目录下新建）；crate `arbitrate-*`；数据根 `~/.arbitrate`；**环境变量沿用 `SEEK_*` 名称**（含 SEEK_HOME 显式根目录覆盖、SEEK_ACP_YOLO/SEEK_NO_UPGRADE_CHECK），不代表兼容或默认读取旧数据。M0 记录 UPSTREAM-REFERENCE.txt 的上游完整 commit、tag 与参考差异，仅作只读源码溯源，不是测试运行或数据兼容基线；本次源码评审参照 `cb27b90d2979f5f840526100b28ade586d034df9`。测试/性能基线由 Rust 自有版本生成并版本化，Rust 发布使用自身版本，见约束 14。
 14. **独立发布与升级身份**：M0 在 workspace.package.version 固定 Rust 初始版本为 `0.1.0`，根 binary package 与 8 个 library crate 均继承；存储 schema 版本独立编号。升级只查询 arbitrate-rs 自身的发布源，**禁止以 whyiyhw/seek 作为升级源或回退源**。M3 以构建期 `RELEASE-CHANNEL.json` 固定 owner/repo、平台映射、产物及校验文件命名，详见 M3；版本号本身不表示发布渠道已就绪，发布仓库未配置的 dev 构建不自动检查，显式升级操作清晰报错且非零退出，`-upgrade-force` 也不能绕过发布源校验。配置仓库身份与上游源码参照分别记录；M6 正式发布前必须填入并验证实际 Rust 发布仓库，不能带占位身份发布。
@@ -124,6 +135,8 @@ Rust 模块按依赖边界拆分，不整包复制上游耦合：checkpoint 的 
 - **v2.7**（命名与阶段范围复审）：区分工具目录名与对外注册名，M2 延后工具及白名单测试使用 agent/enter_worktree/exit_worktree/schedule_wakeup；明确 -install 为解析后、provider/session 初始化前短路的布尔 flag，保留互斥校验及 version/upgrade 优先级；M2 范围与验收概要显式包含 distill 记忆提炼基础能力。M1–M6 仍保持概要，不展开任务级实现。
 - **v2.8**（2026-11-20，用户决策）：约束 10 扩展允许 builtin skills 自指语言事实最小修正。go-test-runner.md:8 自述句按产品事实改写（Rust + `cargo test --workspace --locked`，触发措辞对齐 frontmatter 的 Go tests），技能流程不变。M0 与 M0 计划 1 Task 6 同步：该技能 2 处替换，活动摘要重算。
 - **M1 签收同步**（2026-12-02）：M1（M1.0–M1.4）经 PR #9（合并提交 `a9cb9060bb3a873d669cb788add748f963fbeb79`，冻结实现 `d9b5066560a5da520653d103affd765f7315ca6a`，三平台原生 CI [Run 46890265298](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46890265298) 全绿）签收；Global Constraints 1–14 保持一致，已回写 M0 §3（`arbitrate-core::types` 新增 `Message`/`ChatResponse`，`pricing::embedded_rate` / `budget::embedded_limit`）与 M1 验收状态（8 项手工在线门控显式登记为未验证），后续进入 M2（`plans/m2-headless-agent.md`）详细拆分。
+
+- **v2.9**（2026-12-12）：统一设计与功能等价、零 Go 依赖、旧配置与数据隔离、非 Go 资产保留和 CLI 命令适配的评审要求。
 
 ## 执行约定
 

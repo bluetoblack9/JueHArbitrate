@@ -84,6 +84,7 @@ impl CancelSignal {
 pub struct ExecContext {
     policy: Arc<Policy>,
     cancel: Option<CancelSignal>,
+    call_cancel: Option<CancelSignal>,
 }
 
 impl ExecContext {
@@ -92,6 +93,7 @@ impl ExecContext {
         Self {
             policy,
             cancel: None,
+            call_cancel: None,
         }
     }
 
@@ -100,7 +102,13 @@ impl ExecContext {
         Self {
             policy,
             cancel: Some(cancel),
+            call_cancel: None,
         }
+    }
+
+    pub(crate) fn with_call_cancel(mut self, signal: CancelSignal) -> Self {
+        self.call_cancel = Some(signal);
+        self
     }
 
     /// Returns the shared session [`Policy`].
@@ -121,6 +129,10 @@ impl ExecContext {
     /// Reports whether cancellation has been requested on this context.
     pub fn is_cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(CancelSignal::is_cancelled)
+            || self
+                .call_cancel
+                .as_ref()
+                .is_some_and(CancelSignal::is_cancelled)
     }
 }
 

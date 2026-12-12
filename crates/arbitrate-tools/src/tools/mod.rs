@@ -1,0 +1,31 @@
+//! Built-in tools and session assembly.
+
+pub mod ask_user;
+pub mod bash;
+mod deepseek_request;
+pub mod edit;
+mod file_query;
+pub mod fimcomplete;
+pub mod git;
+pub mod grep;
+pub mod listdir;
+pub mod memorytool;
+pub mod monitor;
+pub mod plan;
+pub mod propose;
+pub mod read;
+pub mod references;
+mod session;
+mod session_tasks;
+pub mod skill;
+pub mod skillinstall;
+mod snapshotter;
+pub mod think;
+pub mod webfetch;
+pub mod websearch;
+pub mod write;
+
+pub use session::{
+    BuiltinDependencies, DeepSeekTools, McpOptions, MemoryDependencies, SessionOptions,
+    SessionToolError, SessionTools, apply_tools_whitelist, assemble_session,
+};

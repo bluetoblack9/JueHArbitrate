@@ -152,6 +152,28 @@ impl Policy {
 
     /// Asks a batch of questions using `batch_cb`, falling back to looping `single_cb`.
     pub async fn ask_batch(&self, batch: &Batch) -> Result<Vec<AskAnswer>, AskUserError> {
+        let mut answers = self.ask_batch_unaligned(batch).await?;
+        answers.resize_with(batch.questions.len(), cancelled_answer);
+        Ok(answers)
+    }
+
+    /// Asks for an explicit decision, retaining the distinction between an
+    /// empty callback result and a real picker cancellation.
+    pub async fn ask_decision(&self, question: &AskQuestion) -> Result<AskAnswer, AskUserError> {
+        let batch = Batch {
+            questions: vec![question.clone()],
+        };
+        let mut answers = self.ask_batch_unaligned(&batch).await?;
+        if answers.len() != 1 {
+            return Err(AskUserError::InvalidAnswer(format!(
+                "expected one explicit answer, got {}",
+                answers.len()
+            )));
+        }
+        Ok(answers.remove(0))
+    }
+
+    async fn ask_batch_unaligned(&self, batch: &Batch) -> Result<Vec<AskAnswer>, AskUserError> {
         if batch.questions.is_empty() {
             return Err(AskUserError::InvalidBatch(
                 "ask_batch called with empty questions".into(),
@@ -168,28 +190,19 @@ impl Policy {
         }
 
         if let Some(cb) = batch_cb {
-            let mut ans = cb
+            return cb
                 .ask(&batch.questions)
                 .await
-                .map_err(AskUserError::CallbackFailed)?;
-            let target = batch.questions.len();
-            if ans.len() < target {
-                ans.resize_with(target, cancelled_answer);
-            } else if ans.len() > target {
-                ans.truncate(target);
-            }
-            return Ok(ans);
+                .map_err(AskUserError::CallbackFailed);
         }
 
         if let Some(cb) = single_cb {
             let mut answers = Vec::with_capacity(batch.questions.len());
-            for (idx, q) in batch.questions.iter().enumerate() {
+            for q in &batch.questions {
                 let a = cb.ask_one(q).await.map_err(AskUserError::CallbackFailed)?;
                 let cancelled = a.cancelled;
                 answers.push(a);
                 if cancelled {
-                    let remaining = batch.questions.len().saturating_sub(idx + 1);
-                    answers.extend((0..remaining).map(|_| cancelled_answer()));
                     break;
                 }
             }
