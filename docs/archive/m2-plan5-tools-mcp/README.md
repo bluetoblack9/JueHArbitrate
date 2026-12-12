@@ -2,7 +2,8 @@
 
 本批交付 24 个内置工具、会话工具集组装和冻结、MCP 双来源配置与授权、stdio JSON-RPC 客户端与动态工具桥。上游按本机覆盖文件 `UPSTREAM-REFERENCE.local.txt` 指向的 Seek 源码静态核对，锁定提交为 `cb27b90d2979f5f840526100b28ade586d034df9`。
 
-- 实施基线为 `efbdf41765053f5a2f142359ffc46e2fb010e621`，实现提交为 `c3982298cc6bfb734ed8041282987059788015f5`。
+- 实施基线为 `efbdf41765053f5a2f142359ffc46e2fb010e621`，评审修复后的实现提交为 `0f578f9291fbf36c9d996f87f59bd0d949335986`。
+- [代码评审记录](../../reviews/m2-plan5-tools-mcp-code-review.md)包含本轮修复、回归用例和剩余风险。
 - [Plan 5 执行计划](../../superpowers/plans/2026-12-10-m2-plan5-tools-mcp.md) · [实际行为覆盖](../../superpowers/plans/2026-12-10-m2-plan5-tools-mcp.md#plan-5-实施覆盖) · [M2 测试矩阵](../../m2-test-matrix.md)
 
 ## 本机验证
@@ -13,7 +14,7 @@
 | --- | --- |
 | `cargo fmt --check --all` 与 `git diff --check` | 通过 |
 | 工作区严格 Clippy 与 `arbitrate-tools --all-targets` 严格 Clippy | 通过 |
-| `cargo test --workspace --locked -- -q` | 1065 项 libtest 结果通过（含 6 项子进程验证），5 项按配置忽略，另 `sandbox_trampoline` 通过 |
+| `cargo test --workspace --locked -- -q` | 1072 项 libtest 结果通过（含子进程验证），5 项按配置忽略，另 `sandbox_trampoline` 通过 |
 | 全特性依赖图与 M2.0 契约测试 | 分别通过 8 项与 1 项 |
 | 冻结资产、M2.0 契约源码与 Schema §6/§8 | 与基线逐字节一致 |
 | Windows 交叉检查 | 本机仅安装 macOS arm64 目标。Windows 构建和测试由下表的原生 runner 验证。 |
@@ -22,16 +23,16 @@
 
 ## 三平台原生 CI
 
-Push CI `48943961169` 绑定实现提交 `c3982298cc6bfb734ed8041282987059788015f5`。
+实现提交 `0f578f9291fbf36c9d996f87f59bd0d949335986` 的 Push CI `48987193186` 和 PR #16 CI `48987197838` 均通过。下表列出 Push CI 的原生任务。
 
 | Runner | 原生 Job | 结果 |
 | --- | --- | --- |
-| `ubuntu-latest` | `150535275545` | 通过格式、严格 Clippy、工作区锁定测试、`cargo-deny` 和 musl 检查 |
-| `macos-latest` | `150535275772` | 通过格式、严格 Clippy 和工作区锁定测试 |
-| `windows-latest` | `150535275746` | 通过 Windows 原生构建、格式、严格 Clippy 和工作区锁定测试，覆盖技能审批与新建文件检查点 |
+| `ubuntu-latest` | `150673297789` | 通过格式、严格 Clippy、工作区锁定测试、`cargo-deny` 和 musl 检查 |
+| `macos-latest` | `150673297954` | 通过格式、严格 Clippy 和工作区锁定测试 |
+| `windows-latest` | `150673297948` | 通过 Windows 原生构建、格式、严格 Clippy 和工作区锁定测试 |
 
 ## 接入边界
 
 Plan 6 接入 Agent 回调、取消收尾、持久信任库与系统提示。Plan 7 接入真实 CLI 的信任交互、工具白名单和会话恢复。[M2 阶段契约](../../plans/m2-headless-agent.md)
 
-组装验证分别覆盖发现中断回收、未知白名单的原子校验及真实 stdio 关停。白名单拒绝后的真实进程回收、两个并存会话的连接隔离，仍缺少组装级端到端断言。
+组装验证覆盖发现中断回收、未知白名单的原子校验及真实 stdio 关停。`tests/mcp_client_stdio.rs` 通过 Rust `mcp-mock` 记录的 PID 核对了白名单拒绝后进程已回收，并验证关闭一个会话后另一个会话仍能派发请求。

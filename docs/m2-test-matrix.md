@@ -30,6 +30,15 @@
 
 ---
 
+### 表 1 补充 · Plan 5 工具层实测
+
+| 场景 | 已执行用例 | 断言与平台范围 |
+| --- | --- | --- |
+| `#4` | `snapshotter.rs` 的 `nested_write_and_existing_edit_record_complete_cas_and_survive_reopen`、`cas_finalisation_failure_reports_file_written_and_preserves_pending_record`、`refused_exclusive_create_cancels_capture_and_allows_retry` | 重开后可撤销和重做。写入后终结失败保留待定记录，确认创建被拒后撤销捕获并可重试。最后一项仅适用于 Unix 非特权用户。 |
+| `#9` | `permission.rs` 的 `workflow_matrix_plan_analyze_and_plan_execute_pre_approved`、`git_tool.rs` 的 `remote_query_requires_execution_workflow_and_cancel_prevents_spawn`、`shell_jobs.rs` 的 `analyze_uses_only_direct_lookup_and_deny_or_cancel_launches_nothing` | 核对工作流限制、Git 受控派发及 Bash 拒绝或取消时零启动。最后一项仅在 Unix 运行。 |
+
+以上用例在本机 macOS arm64 通过。[代码评审记录](reviews/m2-plan5-tools-mcp-code-review.md)列出实现基线和验证命令，[交付归档](archive/m2-plan5-tools-mcp/README.md)记录三平台原生结果。
+
 ## 表 2：15 类内部事件（`tests/event_fixtures.rs`）全量覆盖映射表
 
 `tests/event_fixtures.rs` 冻结了全部 15 类内部事件 `KINDS`。既有 4 份 M0 fixture（`tests/fixtures/events/{plain-text,tool-call,permission-denied,plan}.jsonl`）共覆盖 **11 类**事件；缺失的 **4 类**事件（`ToolDelta`、`ErrorEvent`、`PlanProposalAdjustRequested`、`PlanProposalCancelled`）必须在 **M2.3（批 C，`arbitrate-agent`）** 显式补充测试，并在测试中**断言 M0 fixture 与批 C 新增测试的合并覆盖集合严格等于 `tests/event_fixtures.rs` 的全部 15 类 `KINDS`**。
