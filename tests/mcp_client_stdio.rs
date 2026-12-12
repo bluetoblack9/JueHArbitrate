@@ -28,6 +28,16 @@ fn mock_path() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_mcp-mock"))
 }
 
+fn install_mock(directory: &Path) {
+    let target = directory.join(mock_path().file_name().unwrap());
+    // A concurrent fork can inherit a copy's writable descriptor until exec,
+    // causing ETXTBSY on Linux. Link the already-built executable instead.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(mock_path(), target).unwrap();
+    #[cfg(not(unix))]
+    fs::copy(mock_path(), target).unwrap();
+}
+
 fn test_deadline() -> Instant {
     Instant::now() + Duration::from_secs(8)
 }
@@ -60,9 +70,8 @@ fn configured_project(root: &support::TempRoot) -> PathBuf {
     let cwd = root.project_canonical("canonical-project");
     let programs = cwd.join("programs");
     fs::create_dir(&programs).unwrap();
-    let mock = mock_path().file_name().unwrap();
-    fs::copy(mock_path(), programs.join(mock)).unwrap();
-    let relative = Path::new("programs").join(mock);
+    install_mock(&programs);
+    let relative = Path::new("programs").join(mock_path().file_name().unwrap());
     let config = project_mcp_json(&cwd);
     fs::create_dir(config.parent().unwrap()).unwrap();
     fs::write(
@@ -487,8 +496,8 @@ async fn bare_program_search_uses_only_absolute_host_path_directories() {
     let cwd = root.project_canonical("project");
     let bin = root.project_canonical("bin");
     let mock = mock_path().file_name().unwrap();
-    fs::copy(mock_path(), cwd.join(mock)).unwrap();
-    fs::copy(mock_path(), bin.join(mock)).unwrap();
+    install_mock(&cwd);
+    install_mock(&bin);
     fs::write(cwd.join("fixture.json"), script(false, false).to_string()).unwrap();
     let relative_search = [PathBuf::new(), PathBuf::from(".")];
     let entry = ServerEntry {
