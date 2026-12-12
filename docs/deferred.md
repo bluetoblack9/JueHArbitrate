@@ -1,3 +1,10 @@
+# 上游 Go 源码清理
+
+现有 `reference/upstream/` 归档包含以下三个文件，保留现状。后续开发涉及相应功能时，从锁定的本地 Seek 只读核对行为，用 Rust 自有夹具或生成器覆盖所需功能，并核对归档引用后处理存量文件。禁止将这些文件接入构建、测试、安装或发布流程。[总纲](seek-rust-rewrite-plan.md#重写与评审边界)
+
+- 文档搜索索引生成器 `scripts/gendocssearch/main.go`
+- 评测样例 `eval/cases/read-tail-fact/testdata/app.go` 和 `eval/cases/read-whole-file/testdata/server.go`
+
 # 延后登记（计划 1 末）
 
 - core 15 包实现与测试：计划 2（批A）/ 计划 3（批C）/ 计划 4（批B+D）
