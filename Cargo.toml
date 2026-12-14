@@ -39,6 +39,9 @@ default-run = "arbitrate"
 serde_json = { workspace = true }
 
 [dev-dependencies]
+arbitrate-agent = { workspace = true }
+arbitrate-llm = { workspace = true }
+arbitrate-state = { workspace = true }
 arbitrate-tools = { workspace = true }
 tokio = { workspace = true }
 arbitrate-core = { workspace = true }

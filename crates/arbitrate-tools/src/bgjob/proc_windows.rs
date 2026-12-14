@@ -1,7 +1,7 @@
 //! Windows Job Object + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + `CREATE_SUSPENDED`
 //! process tree primitive with rollback ownership preservation and `CancelIoEx` pipe drain.
 
-use std::ffi::{OsStr, c_void};
+use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
@@ -206,6 +206,14 @@ unsafe extern "system" {
         lp_number_of_bytes_read: *mut u32,
         lp_overlapped: *mut c_void,
     ) -> i32;
+    fn PeekNamedPipe(
+        h_named_pipe: Handle,
+        lp_buffer: *mut c_void,
+        n_buffer_size: u32,
+        lp_bytes_read: *mut u32,
+        lp_total_bytes_avail: *mut u32,
+        lp_bytes_left_this_message: *mut u32,
+    ) -> i32;
     fn CancelIoEx(h_file: Handle, lp_overlapped: *mut c_void) -> i32;
 }
 
@@ -215,6 +223,60 @@ pub struct PipeReader {
 }
 
 impl PipeReader {
+    /// With a single reader, ReadFile never waits after PeekNamedPipe reports
+    /// enough available bytes. Dropping this future closes the read handle.
+    pub(super) async fn consume(self, mut capture: impl FnMut(&[u8])) -> io::Result<()> {
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut available = 0;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.handle.as_raw_handle() as Handle,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut available,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                return if err.kind() == io::ErrorKind::BrokenPipe {
+                    Ok(())
+                } else {
+                    Err(err)
+                };
+            }
+            if available == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                continue;
+            }
+            let mut read = 0;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle.as_raw_handle() as Handle,
+                    buf.as_mut_ptr().cast(),
+                    available.min(buf.len() as u32),
+                    &mut read,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                return if err.kind() == io::ErrorKind::BrokenPipe {
+                    Ok(())
+                } else {
+                    Err(err)
+                };
+            }
+            if read == 0 {
+                return Ok(());
+            }
+            capture(&buf[..read as usize]);
+            tokio::task::consume_budget().await;
+        }
+    }
+
     pub(super) async fn pump_to_job(self, job: Arc<Job>, mut stop_rx: watch::Receiver<bool>) {
         let handle = Arc::clone(&self.handle);
         let cancel_handle = Arc::clone(&self.handle);
@@ -259,7 +321,7 @@ impl PipeReader {
 #[derive(Debug)]
 pub struct ProcessTree {
     process: Option<Arc<OwnedHandle>>,
-    job: Option<OwnedHandle>,
+    job: Option<Arc<OwnedHandle>>,
     stdout: Option<PipeReader>,
     stderr: Option<PipeReader>,
     clean: bool,
@@ -278,7 +340,14 @@ impl ProcessTree {
         raw_tail: Option<&str>,
         authorize: impl FnOnce() -> Result<(), SpawnError>,
     ) -> Result<Self, SpawnError> {
-        spawn_inner_guarded(spec, SpawnFault::None, raw_tail, authorize)
+        spawn_inner_guarded(spec, SpawnFault::None, raw_tail, &[], authorize)
+    }
+
+    pub(super) fn spawn_with_overrides(
+        spec: &SpawnSpec,
+        env_overrides: &[(String, String)],
+    ) -> Result<Self, SpawnError> {
+        spawn_inner_guarded(spec, SpawnFault::None, None, env_overrides, || Ok(()))
     }
 
     pub fn take_stdout(&mut self) -> Option<PipeReader> {
@@ -318,11 +387,11 @@ impl ProcessTree {
         if self.clean {
             return Ok(());
         }
-        let job_raw = self.job.as_ref().map(|h| h.as_raw_handle() as usize);
+        let job = self.job.clone();
         let proc_h = self.process.as_ref().map(Arc::clone);
         let res = tokio::task::spawn_blocking(move || {
             verify_terminate_windows(
-                job_raw.map(|u| u as Handle),
+                job.as_ref().map(|h| h.as_raw_handle() as Handle),
                 proc_h.as_deref(),
                 DESCENDANT_EXIT_TIMEOUT,
             )
@@ -433,13 +502,14 @@ fn verify_terminate_windows(
 }
 
 fn spawn_inner(spec: &SpawnSpec, fault: SpawnFault) -> Result<ProcessTree, SpawnError> {
-    spawn_inner_guarded(spec, fault, None, || Ok(()))
+    spawn_inner_guarded(spec, fault, None, &[], || Ok(()))
 }
 
 fn spawn_inner_guarded(
     spec: &SpawnSpec,
     fault: SpawnFault,
     raw_tail: Option<&str>,
+    env_overrides: &[(String, String)],
     authorize: impl FnOnce() -> Result<(), SpawnError>,
 ) -> Result<ProcessTree, SpawnError> {
     let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -540,7 +610,35 @@ fn spawn_inner_guarded(
         to_wide_null(spec.program.as_os_str())
     });
     let cwd_wide = spec.cwd.as_ref().map(|p| to_wide_null(p.as_os_str()));
-    let mut env_block = spec.env.as_ref().map(|vars| build_env_block(vars));
+    let mut env_block = if env_overrides.is_empty() {
+        spec.env.as_ref().map(|vars| {
+            build_env_block(
+                vars.iter()
+                    .map(|(key, value)| (OsStr::new(key), OsStr::new(value))),
+            )
+        })
+    } else {
+        let mut vars: Vec<(OsString, OsString)> = match &spec.env {
+            None => std::env::vars_os().collect(),
+            Some(vars) => vars
+                .iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
+        };
+        for (key, value) in env_overrides {
+            vars.retain(|(old, _)| !old.eq_ignore_ascii_case(OsStr::new(key)));
+            vars.push((key.into(), value.into()));
+        }
+        vars.sort_by_cached_key(|(key, _)| {
+            let mut key = key.clone();
+            key.make_ascii_uppercase();
+            key
+        });
+        Some(build_env_block(
+            vars.iter()
+                .map(|(key, value)| (key.as_os_str(), value.as_os_str())),
+        ))
+    };
 
     let mut pi = ProcessInformation::default();
     let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_NO_WINDOW;
@@ -646,7 +744,7 @@ fn spawn_inner_guarded(
                 message: format!("{msg}; rollback incomplete: {rb_err}"),
                 uncleaned: Some(ProcessTree {
                     process: Some(h_proc),
-                    job: Some(h_job),
+                    job: Some(Arc::new(h_job)),
                     stdout: None,
                     stderr: None,
                     clean: false,
@@ -657,7 +755,7 @@ fn spawn_inner_guarded(
 
     Ok(ProcessTree {
         process: Some(h_proc),
-        job: Some(h_job),
+        job: Some(Arc::new(h_job)),
         stdout: Some(PipeReader {
             handle: Arc::new(out_r),
         }),
@@ -727,12 +825,12 @@ fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn build_env_block(vars: &[(String, String)]) -> Vec<u16> {
+fn build_env_block<'a>(vars: impl IntoIterator<Item = (&'a OsStr, &'a OsStr)>) -> Vec<u16> {
     let mut out = Vec::new();
     for (k, v) in vars {
-        out.extend(OsStr::new(k).encode_wide());
+        out.extend(k.encode_wide());
         out.push(u16::from(b'='));
-        out.extend(OsStr::new(v).encode_wide());
+        out.extend(v.encode_wide());
         out.push(0);
     }
     if out.is_empty() {

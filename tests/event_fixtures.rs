@@ -1,40 +1,13 @@
-mod support;
+#[path = "support/event_contract.rs"]
+mod event_contract;
 use std::collections::BTreeSet;
 
-const KINDS: [&str; 15] = [
-    "AgentStart",
-    "AgentEnd",
-    "TurnStart",
-    "TurnEnd",
-    "MessageStart",
-    "MessageDelta",
-    "MessageEnd",
-    "ToolExecStart",
-    "ToolDelta",
-    "ToolExecEnd",
-    "ErrorEvent",
-    "PlanProposalApproved",
-    "PlanProposalAdjustRequested",
-    "PlanProposalCancelled",
-    "PlanStepUpdated",
-];
-
-fn required_fields(kind: &str) -> &'static [&'static str] {
-    match kind {
-        "TurnStart" | "TurnEnd" => &["index"],
-        "MessageDelta" => &["delta", "reasoning"],
-        "ToolExecStart" | "ToolExecEnd" => &["call_id", "name"],
-        "PlanProposalApproved" => &["steps"],
-        "PlanStepUpdated" => &["steps", "current_idx"],
-        _ => &[],
-    }
-}
+use event_contract::{KINDS, SCENARIOS, required_fields};
 
 #[test]
 fn four_scenario_fixtures_valid_shape() {
     let known: BTreeSet<&str> = KINDS.into_iter().collect();
-    for name in ["plain-text", "tool-call", "permission-denied", "plan"] {
-        let text = support::load_fixture(&format!("events/{name}.jsonl"));
+    for (name, text) in SCENARIOS {
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         assert!(!lines.is_empty());
         assert_eq!(
@@ -58,7 +31,7 @@ fn four_scenario_fixtures_valid_shape() {
 
 #[test]
 fn permission_denial_is_result_not_error() {
-    let text = support::load_fixture("events/permission-denied.jsonl");
+    let text = include_str!("fixtures/events/permission-denied.jsonl");
     let end: serde_json::Value = text
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())

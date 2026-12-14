@@ -16,13 +16,14 @@ pub struct CancelSource {
 #[derive(Debug, Clone)]
 pub struct CancelSignal {
     rx: watch::Receiver<bool>,
+    parent: Option<Arc<CancelSignal>>,
 }
 
 impl CancelSource {
     /// Creates a linked `(CancelSource, CancelSignal)` pair starting uncancelled.
     pub fn new() -> (Self, CancelSignal) {
         let (tx, rx) = watch::channel(false);
-        (Self { tx }, CancelSignal { rx })
+        (Self { tx }, CancelSignal { rx, parent: None })
     }
 
     /// Triggers cancellation across all current and future signals created from this source.
@@ -39,14 +40,24 @@ impl CancelSource {
     pub fn signal(&self) -> CancelSignal {
         CancelSignal {
             rx: self.tx.subscribe(),
+            parent: None,
         }
     }
 }
 
 impl CancelSignal {
+    /// The returned signal observes both the local source and this parent.
+    /// A synchronous commit check must see parent cancellation even when the
+    /// current task has not yielded since the caller requested cancellation.
+    pub fn child(&self) -> (CancelSource, Self) {
+        let (source, mut signal) = CancelSource::new();
+        signal.parent = Some(Arc::new(self.clone()));
+        (source, signal)
+    }
+
     /// Reports whether cancellation has already been requested.
     pub fn is_cancelled(&self) -> bool {
-        *self.rx.borrow()
+        *self.rx.borrow() || self.parent.as_ref().is_some_and(|p| p.is_cancelled())
     }
 
     /// Resolves once [`CancelSource::cancel`] has been called.
@@ -54,6 +65,17 @@ impl CancelSignal {
     /// Dropping the [`CancelSource`] without cancelling never triggers a false
     /// cancellation; this future remains pending instead.
     pub async fn cancelled(&self) {
+        if let Some(parent) = &self.parent {
+            tokio::select! {
+                () = self.local_cancelled() => {}
+                () = Box::pin(parent.cancelled()) => {}
+            }
+        } else {
+            self.local_cancelled().await;
+        }
+    }
+
+    async fn local_cancelled(&self) {
         let mut rx = self.rx.clone();
         if *rx.borrow_and_update() {
             return;
@@ -134,11 +156,44 @@ impl ExecContext {
                 .as_ref()
                 .is_some_and(CancelSignal::is_cancelled)
     }
+
+    /// Waits for either the inherited or per-call cancellation signal.
+    pub async fn cancelled(&self) {
+        async fn wait(signal: Option<&CancelSignal>) {
+            match signal {
+                Some(signal) => signal.cancelled().await,
+                None => std::future::pending().await,
+            }
+        }
+        tokio::select! {
+            () = wait(self.cancel.as_ref()) => {}
+            () = wait(self.call_cancel.as_ref()) => {}
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_flows_down_only_and_wakes_waiters() {
+        let (root, parent) = CancelSource::new();
+        let (first, a) = parent.child();
+        let (_second, b) = parent.child();
+        let (_third, nested) = b.child();
+        first.cancel();
+        assert!(a.is_cancelled());
+        assert!(!parent.is_cancelled() && !b.is_cancelled());
+        let waiter = tokio::spawn(async move { nested.cancelled().await });
+        tokio::task::yield_now().await;
+        root.cancel();
+        assert!(b.is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn cancel_without_subscribers_persists_for_future_signals() {

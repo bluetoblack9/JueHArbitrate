@@ -30,6 +30,13 @@ const INTENT: &str = ".archive-txn.json";
 const ACTIVE_NEXT: &str = ".archive-active.next";
 const HISTORY_NEXT: &str = ".archive-history.next";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservationWrite {
+    Saved,
+    Confirmed,
+    Skipped,
+}
+
 #[derive(Debug)]
 pub struct ProjectMemory {
     id: String,
@@ -138,37 +145,96 @@ impl ProjectMemory {
         })
     }
 
-    pub fn add(&self, mut entry: Entry, now: i64) -> Result<Entry, MemoryError> {
+    pub fn add(&self, entry: Entry, now: i64) -> Result<Entry, MemoryError> {
+        self.add_if(entry, now, || true)
+            .map(|entry| entry.expect("unconditional entry write"))
+    }
+
+    /// Rechecks the commit predicate under the project write lock immediately
+    /// before replacing the active memory file.
+    pub fn add_if(
+        &self,
+        entry: Entry,
+        now: i64,
+        can_commit: impl FnOnce() -> bool,
+    ) -> Result<Option<Entry>, MemoryError> {
         if entry.name.is_empty() {
             return Err(MemoryError::EmptyName);
         }
         self.update(|state| {
-            let existing = state.entries.iter_mut().find(|old| old.name == entry.name);
-            entry.schema_version = SCHEMA_VERSION;
-            entry.updated_at = now;
-            if entry.created_at == 0 {
-                entry.created_at = existing.as_ref().map_or(now, |old| old.created_at);
-            }
-            if entry.last_recalled_at == 0 {
-                entry.last_recalled_at = entry.created_at;
-            }
-            if entry.auto_sourced {
-                if let Some(old) = existing.as_ref().filter(|old| old.auto_sourced) {
-                    entry.observe_count = old.observe_count.saturating_add(1);
-                }
-                if entry.observe_count >= AUTO_PROMOTE_OBSERVATIONS {
-                    entry.auto_sourced = false;
-                }
-            }
-
-            if let Some(old) = existing {
-                *old = entry.clone();
-            } else {
-                state.entries.push(entry.clone());
-            }
-            self.write_active(state)?;
-            Ok(entry)
+            let slot = state.entries.iter().position(|old| old.name == entry.name);
+            self.add_locked(state, slot, entry, now, can_commit)
         })
+    }
+
+    /// Writes an automatic observation only while the existing entry is unconfirmed.
+    pub fn add_observation(
+        &self,
+        mut entry: Entry,
+        now: i64,
+        can_commit: impl FnOnce() -> bool,
+    ) -> Result<ObservationWrite, MemoryError> {
+        if entry.name.is_empty() {
+            return Err(MemoryError::EmptyName);
+        }
+        entry.auto_sourced = true;
+        entry.observe_count = 1;
+        self.update(|state| {
+            let slot = state.entries.iter().position(|old| old.name == entry.name);
+            if slot.is_some_and(|slot| !state.entries[slot].auto_sourced) {
+                return Ok(ObservationWrite::Confirmed);
+            }
+            match self.add_locked(state, slot, entry, now, can_commit)? {
+                Some(_) => Ok(ObservationWrite::Saved),
+                None => Ok(ObservationWrite::Skipped),
+            }
+        })
+    }
+
+    fn add_locked(
+        &self,
+        state: &mut ProjectState,
+        slot: Option<usize>,
+        mut entry: Entry,
+        now: i64,
+        can_commit: impl FnOnce() -> bool,
+    ) -> Result<Option<Entry>, MemoryError> {
+        let existing = slot.map(|slot| &state.entries[slot]);
+        entry.schema_version = SCHEMA_VERSION;
+        entry.updated_at = now;
+        if entry.created_at == 0 {
+            entry.created_at = existing.map_or(now, |old| old.created_at);
+        }
+        if entry.last_recalled_at == 0 {
+            entry.last_recalled_at = entry.created_at;
+        }
+        if entry.auto_sourced {
+            if let Some(old) = existing.filter(|old| old.auto_sourced) {
+                entry.observe_count = old.observe_count.saturating_add(1);
+            }
+            if entry.observe_count >= AUTO_PROMOTE_OBSERVATIONS {
+                entry.auto_sourced = false;
+            }
+        }
+
+        let next_entries = state
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, old)| if slot == Some(index) { &entry } else { old })
+            .chain(slot.is_none().then_some(&entry));
+        let path = self.dir.join(ACTIVE);
+        let bytes = encode_entries(&path, next_entries, 0)?;
+        if !can_commit() {
+            return Ok(None);
+        }
+        write_bytes(&path, &bytes)?;
+        if let Some(slot) = slot {
+            state.entries[slot] = entry.clone();
+        } else {
+            state.entries.push(entry.clone());
+        }
+        Ok(Some(entry))
     }
 
     pub fn get(&self, name: &str) -> Option<Entry> {
@@ -270,6 +336,33 @@ impl ProjectMemory {
                 ..stats.clone()
             },
         )
+    }
+
+    /// Adds the final counts from one observed session under the project write lock.
+    pub fn record_observe_session(
+        &self,
+        seen: u64,
+        saved: u64,
+        now: i64,
+    ) -> Result<(), MemoryError> {
+        if seen == 0 {
+            return Ok(());
+        }
+        let _file_lock = lock_for_write(&self.dir)?;
+        recover_archive(&self.dir)?;
+        let path = self.dir.join(STATS);
+        let mut stats: ObserveStats = read_json(&path)?.unwrap_or(ObserveStats {
+            schema_version: SCHEMA_VERSION,
+            sessions_observed: 0,
+            candidates_seen: 0,
+            candidates_saved: 0,
+            updated_at: now,
+        });
+        stats.sessions_observed = stats.sessions_observed.saturating_add(1);
+        stats.candidates_seen = stats.candidates_seen.saturating_add(seen);
+        stats.candidates_saved = stats.candidates_saved.saturating_add(saved);
+        stats.updated_at = now;
+        write_json(&path, &stats)
     }
 
     pub fn run_gc(&self, now: i64) -> Result<GcReport, MemoryError> {
@@ -587,13 +680,13 @@ fn read_entries(path: &Path) -> Result<Vec<Entry>, MemoryError> {
         .collect()
 }
 
-fn encode_entries(
+fn encode_entries<'entry>(
     path: &Path,
-    entries: &[Entry],
+    entries: impl IntoIterator<Item = &'entry Entry>,
     preceding_lines: usize,
 ) -> Result<Vec<u8>, MemoryError> {
     let mut bytes = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
+    for (index, entry) in entries.into_iter().enumerate() {
         let line = preceding_lines + index + 1;
         let start = bytes.len();
         serde_json::to_writer(&mut bytes, entry)

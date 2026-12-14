@@ -52,4 +52,10 @@ macOS arm64，Rust 1.90.0。以下最终命令退出码均为 0。一次受限�
 | `cargo test -p arbitrate --locked --test mcp_client_stdio -- --test-threads=7 -q` | 夹具修复后 7 项通过 |
 | `cargo test -p arbitrate-tools --locked --test bgjob four_concurrent_process_jobs_have_independent_pipe_eof -- --exact` | 通过 1 项 |
 
-Windows 交叉检查未执行，本机只安装了 macOS arm64 目标。三平台原生结果见[交付归档](../archive/m2-plan5-tools-mcp/README.md)。PR #16 尚待合并与签收。
+Windows 交叉检查未执行，本机只安装了 macOS arm64 目标。三平台原生结果见[交付归档](../archive/m2-plan5-tools-mcp/README.md)。
+
+## 合并前增量复核
+
+增量第 2/2 轮通过。`ffb6178..5ba1752` 仅更新迁移索引、归档和本记录，冻结计划正文、实现和测试均未变化。复核 Unix 夹具后，本机按上述命令重跑 MCP stdio 七线程测试（7/7）和 P2-01 单例（1/1），均通过。沿用相同实现的全量门禁，P2-01 仍保留。分支 CI `48989717774` 和 PR CI `48989722001` 的三平台任务全部通过。
+
+PR #16 已合入 `main`，合并提交为 `d5add6f1cef87c41cb7599f0e6563ba8a238fab5`。合并树与 `5ba1752` 一致，历史包含验收实现 `ffb6178`。合并后 `main` 的 CI `48992165940` 在 Linux、macOS 和 Windows 均通过。

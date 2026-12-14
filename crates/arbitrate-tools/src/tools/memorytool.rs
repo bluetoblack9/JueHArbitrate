@@ -3,10 +3,10 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
-use arbitrate_state::memory::{Entry, MemoryError, ProjectMemory};
+use arbitrate_state::memory::{Entry, MemoryError, ObservationWrite, ProjectMemory};
 use serde::{Deserialize, Deserializer};
 
-use crate::cancel::ExecContext;
+use crate::cancel::{CancelSignal, ExecContext};
 use crate::permission::{Action, Display, Kind, Workflow};
 use crate::registry::{
     PlanAnalyzeDecision, Tool, ToolError, ToolFuture, missing_field, truncate_args,
@@ -24,6 +24,23 @@ const ERROR_BYTES: usize = 512;
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 /// A nonblocking session queue that accepts a validated observation candidate.
 pub type EnqueueFn = Arc<dyn Fn(&ExecContext, Entry) + Send + Sync>;
+
+/// Commits an accepted observation under the execution context's automatic-effects gate.
+pub fn commit_observation(
+    project: &ProjectMemory,
+    ctx: &ExecContext,
+    session: &CancelSignal,
+    entry: Entry,
+    now: i64,
+) -> Result<ObservationWrite, MemoryError> {
+    let can_commit = || !ctx.is_cancelled() && !session.is_cancelled();
+    if !can_commit() {
+        return Ok(ObservationWrite::Skipped);
+    }
+    ctx.policy()
+        .allow_automatic_effect(|| project.add_observation(entry, now, can_commit))
+        .unwrap_or(Ok(ObservationWrite::Skipped))
+}
 
 pub struct MemoryTools {
     project: Option<Arc<ProjectMemory>>,

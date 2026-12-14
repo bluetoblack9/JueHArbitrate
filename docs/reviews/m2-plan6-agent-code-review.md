@@ -1,0 +1,61 @@
+# Code Review Status
+
+- 状态：已通过（本地增量评审与三平台原生 CI 均已通过，待 PR 合并签收），2026-12-14。
+- 目标计划及冻结基线：[2026-12-12-m2-plan6-agent.md](../superpowers/plans/2026-12-12-m2-plan6-agent.md)（`r2`，2026-12-13 冻结；自「基线与范围」至 I2 命令块结束行且任务框归一化为 `[ ]` 的 SHA-256 为 `0ff90d978aabaa028a83a7ff077fded38d9e9976b42fb044b0424a3e3ee5e2ff`，未改动冻结正文或计划评审状态）。
+- 实施前基线及当前代码基线：
+  - 实施前 `main` 基线：`d5add6f1cef87c41cb7599f0e6563ba8a238fab5`（PR #16 合入 Plan 5）。
+  - 评审前工作区实现与测试摘要：`316b53d731fc0ccf19e8fc2f9906cead624e2707cee270dfd238fd3763ef97b4`。
+  - 完整评审验收基线（排除文档的 `Cargo.toml Cargo.lock crates tests` 摘要）：`3189b0d3687dbf724586ebccf6d65f5433a6a55bbced382ec2d1d26517af65df`（分支 `feat/m2-plan6-agent`，核查命令 `git ls-files --cached --others --exclude-standard -- Cargo.toml Cargo.lock crates tests | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256`）。
+  - 变更范围：`Cargo.toml`、`Cargo.lock`、`crates/arbitrate-agent/**`、`crates/arbitrate-state/src/{assets.rs,memory.rs,memory/project.rs,memory/project/tests.rs}`、`crates/arbitrate-tools/src/{bgjob.rs,bgjob/capture.rs,bgjob/proc_*.rs,cancel.rs,mcpconfig.rs,tools/memorytool.rs}`、`tests/{agent_session_mcp.rs,event_fixtures.rs,support/event_contract.rs}` 及 `docs/{MIGRATION.md,plans/m2-headless-agent.md,reviews/m2-plan5-tools-mcp-code-review.md,superpowers/plans/2026-12-12-m2-plan6-agent.md}`。
+  - 增量评审从干净的 `c2687135db0a4610c94dcb5c5b2afe834493fa9b` 开始。代码摘要与完整评审一致，原提交的 CI 运行 `49230119600` 三平台通过。修复后提交为 `3fbfacf898386b104a74f96641636a7d511234bd`，按同一命令复算摘要为 `e59b274eefba70c1cea34f7e0719c79f736863fd4bcd7622d63bbc62ad11abbf`，仅涉及下列 3 项修复及其测试，其 Push CI 运行 `49243430316` 三平台通过（`ubuntu-latest` `151495284694`、`macos-latest` `151495284582`、`windows-latest` `151495283992`）。
+- 本次阶段：首次增量评审。
+- 常规预算：完整评审 2/3，首次增量评审 2/2。
+- 后续阶段及本次实际轮次：增量第 1 轮复现并修复完整评审遗留的 3 项 P2。第 2 轮复核改动及关联路径，补测正文含反引号时的候选校验错误，并完成最终验证。
+- 完整评审覆盖及复核：已完成。全量核对 Plan 6 C0–C13 与 I1–I2、跨层改动（`arbitrate-state`、`arbitrate-tools`）、`Cargo.lock` 依赖链、上游静态参考及全部验收测试断言，并在修复 4 项 P1 后完成第 2 轮全维度回归复核。
+- 任务与验收覆盖：
+  - 上游静态参考：本地 Seek 只读锁定提交 `cb27b90d2979f5f840526100b28ade586d034df9`（`internal/{hooksconfig,hooks,sysprompt,suggester,fileroute,memory,friction}`、`pkg/agent`、`pkg/llm/provider/anthropic`、`cmd/seek`），仅静态核对，零运行/编译 Go。
+  - 覆盖落点：详见证据表 [Plan 6 实施覆盖](../superpowers/plans/2026-12-12-m2-plan6-agent.md#plan-6-实施覆盖) 与 [M2 测试矩阵](../m2-test-matrix.md)；本轮补齐未提交前沿续交、受信任前配置文件边界、取消竞态与语法检查取消 4 组回归用例。
+  - 确认偏差与延后归属：C12 因 Plan 5 `permission::pref_gate` 放行项目内普通写入，改以 `approval::callbacks_follow_workflow_and_file_change_scope` 组合真实 `write`（文件边界与分析态拒写）与 `memory_remember`（拒绝/单次/会话允许及工作流切换失效）验证全部契约；CLI 路由、退出码、TTY 交互门控、公开 NDJSON 与跨进程续作归 Plan 7；交互式 UI 与 `/distill` 审阅归 M3；子代理与编排归 M4；`-dream` 与其他表面归 M5；在线前缀缓存正对照按 D20 归 M6。
+- 重写边界：通过。
+  - 无 Go 依赖：`Cargo.lock` 仅新增纯 Rust TOML 解析链（`toml`、`toml_parser`、`toml_datetime`、`toml_writer`、`serde_spanned`、`winnow`），无 Go 源码、工具链、生成器或间接调用，未开启 `serde_json/preserve_order`。
+  - 旧数据隔离：所有运行时路径仅读写 `~/.arbitrate`（或 `SEEK_HOME`）与 `.arbitrate`，`session_runtime::legacy_only_configuration_is_ignored_without_creating_new_paths` 验证仅存在 `.seek` 时零探测、零创建且原文件字节不变；保留 `SEEK_*` 协议环境变量、`hooks.toml`/`mcp.json` 格式与 DeepSeek 协议标识。
+  - 冻结资产与 CLI：`git diff --exit-code d5add6f -- assets/webfrontend.html assets/LICENSE assets/NOTICE tests/fixtures/events` 退出 0；CLI 入口保持 `arbitrate`、`mcp-mock` 仅用于测试；`tests/dependency_graph.rs` 8/8 通过，保持 `core` 无网络/UI 与单向依赖边界。
+- 已解决 P0/P1：
+  - **CR6-01（P1）未提交前沿在取消或失败后被下一次 prompt 静默丢弃，导致内存历史与 `SessionWriter` 永久分叉**。
+    - 依据：Plan 6 I1 要求轮尾按序把尚未写入的 `prepend`、`user`、自动 `continue`、`assistant` 与配对 `tool` 交给同一 `SessionWriter`，且不得在未完成轮提前保存。原 `interact()` 以局部 `start = history.len()` 计算提交切片；若第 1 次 `prompt` 追加 `prepend`/`user`（并提交 `MemoryHook` 首轮快照）后流被取消或报错，或 `auto_continue` 追加 `continue` 后次轮被取消，下一次 `prompt` 会跳过这些未提交消息，使磁盘永久缺失已进入模型上下文的记忆快照与用户消息。
+    - 修复位置：[agent.rs](../../crates/arbitrate-agent/src/agent.rs)、[dispatch.rs](../../crates/arbitrate-agent/src/agent/dispatch.rs)（将 `messages` 与 `committed` 游标收拢至同一 `Mutex<Transcript>`，仅在 `sink.commit` 成功后推进 `committed`，`reset` 同步重置；保留 `frontier.start` 供校准视图使用）。
+    - 验证结果：`turn_commit::uncommitted_prefix_after_cancelled_turn_commits_on_next_prompt`（[turn_commit.rs](../../crates/arbitrate-agent/tests/turn_commit.rs)）覆盖首轮 `PrePromptHook` 取消续交与 `auto_continue` 次轮取消续交及重开一致性，通过。
+  - **CR6-02（P1）项目 `.arbitrate/hooks.toml` 在信任门控前采用无界 `fs::read`，缺少普通文件、`O_NONBLOCK` 与大小上限防护**。
+    - 依据：Plan 6 C1 信任边界与 Plan 5 `mcpconfig::read` 同属未受信任项目配置文件的预信任读取面；恶意仓库放置命名管道（FIFO）会永久阻塞启动，超大文件会在授权前耗尽内存。
+    - 修复位置：[mcpconfig.rs](../../crates/arbitrate-tools/src/mcpconfig.rs)（导出 `read_config_file`，复用既有普通文件检查、Unix `O_NONBLOCK`、打开后元数据复检与 `MAX_CONFIG_BYTES = 1 MiB` 限制）、[gate.rs](../../crates/arbitrate-agent/src/hooksconfig/gate.rs)（`read_config` 改走 `mcpconfig::read_config_file`）。
+    - 验证结果：`hooksconfig::project_gate_rejects_oversize_and_non_regular_hooks_toml_before_trust`（[hooksconfig.rs](../../crates/arbitrate-agent/tests/hooksconfig.rs)）覆盖超 1 MiB 文件、目录及 Unix FIFO，确认零授权回调、零语法检查并限时返回诊断，通过。
+  - **CR6-03（P1）模型流同轮取消与错误竞态将干净取消误报为 `ErrorEvent` 并跳过 `bridge.interrupt()`**。
+    - 依据：Plan 6 C10/C12 要求取消模型流走 `AgentEnd` 终态且撤销计划预批（`bridge.interrupt()`）。原 `Run::request` 在 `select!` 分支直接 `result?`，当取消与底层返回错误落在同一轮询时提前返回 `Err`，跳过 `if self.cancel.is_cancelled()` 判定，导致发出 `ErrorEvent` 且 `pre_approved` 残留。
+    - 修复位置：[turn.rs](../../crates/arbitrate-agent/src/agent/turn.rs)（`Err(_) if self.cancel.is_cancelled()` 统一收敛为取消并触发 `stop.send_replace(true)`）、[summary.rs](../../crates/arbitrate-agent/src/agent/summary.rs)（摘要路径同步收敛取消错误）。
+    - 验证结果：`retry_budget::same_poll_cancel_and_provider_error_is_clean_cancellation`（[retry_budget.rs](../../crates/arbitrate-agent/tests/retry_budget.rs)）验证同轮取消+错误产出 `AgentEnd { turns: 0 }`、零 `ErrorEvent` 且 `pre_approved` 已撤销，通过。
+  - **CR6-04（P1）`ProjectGate::load_hooks` 在取消信号触发后仍继续遍历剩余钩子执行语法检查**。
+    - 依据：Plan 6 C1/C2 取消传播要求启动阶段取消后尽快停止后续外部检查与进程派发。
+    - 修复位置：[gate.rs](../../crates/arbitrate-agent/src/hooksconfig/gate.rs)（循环前检查 `cancel.is_some_and(CancelSignal::is_cancelled)`，命中后记录取消诊断并中止后续检查）。
+    - 验证结果：`hooksconfig::load_hooks_stops_syntax_checks_after_cancel`（[hooksconfig.rs](../../crates/arbitrate-agent/tests/hooksconfig.rs)）验证首个钩子取消后第二个钩子零调用，通过。
+- 未解决 P0/P1：无。
+- 本次已解决 P2
+  - **CR6-05（C3）** 按总纲品牌约束和本地 `internal/sysprompt` 模板，修正 [sysprompt.rs](../../crates/arbitrate-agent/src/sysprompt.rs) 中自动权限询问的产品名。仅同步改动合成提示 fixture 的同一句话，保留上游署名和协议名。`sysprompt::root_prompt_exact_and_stable` 等 4 项通过。
+  - **CR6-06（C7）** 根据本地 `internal/memory/distill.go` 及同包测试的前导说明和代码围栏场景，[distill.rs](../../crates/arbitrate-agent/src/distill.rs) 现在能解析带方括号或花括号的前导说明后的围栏数组或对象。仅在解析失败时尝试围栏，保留有效 JSON 内的反引号及候选字段校验错误。`distill::candidate_fence_takes_precedence_over_brackets_in_prose` 验证以上场景及损坏内容拒绝。
+  - **CR6-07（C6）** 对齐本地 `internal/memory/hook.go:403` 的首标签判定，[memory_hook.rs](../../crates/arbitrate-agent/src/memory_hook.rs) 将空首标签归入末尾的 `general` 组。`grouped_index_places_empty_first_tag_in_general` 验证后续标签不会替代首标签。
+- 延后 P2：无。
+- 本次未完成改动与清理情况：无。
+- 完整评审验证结果（2026-12-14，macOS arm64 `aarch64-apple-darwin`，Rust `1.90.0`，全量复跑于最终修复代码 `3189b0d3...`）：
+  - `cargo fmt --check --all && git diff --check d5add6f && git diff --exit-code d5add6f -- assets/webfrontend.html assets/LICENSE assets/NOTICE tests/fixtures/events`：通过（退出 0，冻结资产零差异）。
+  - `cargo check --workspace --locked`：通过。
+  - `cargo clippy -p arbitrate-agent --all-targets --locked -- -D warnings`：通过。
+  - `cargo clippy --workspace --locked -- -D warnings`：通过。
+  - `cargo test -p arbitrate-agent --locked --test hooksconfig --test retry_budget --test turn_commit -- -q`：通过（`hooksconfig` 12/12、`retry_budget` 5/5、`turn_commit` 9/9）。
+  - `cargo test -p arbitrate --locked --test agent_session_mcp --test event_fixtures --test dependency_graph --all-features -- -q`：通过（`agent_session_mcp` 2/2、`dependency_graph` 8/8、`event_fixtures` 2/2）。
+  - `cargo test -p arbitrate-tools --locked --test contracts --test registry_tools --test plan_snapshot -- -q`：通过（`contracts` 1/1、`plan_snapshot` 7/7、`registry_tools` 7/7）。
+  - `cargo test --workspace --locked -- -q`（因回环 HTTP 绑定需放开本地沙箱网络限制后执行）：通过（退出 0，含文档测试；`arbitrate-agent` 21 个测试目标 112 通过、0 失败、0 忽略；工作区合计 136 个测试汇总行 1,189 通过 / 含 `skill_and_mgr` 内部 6 次子进程单测报告，0 失败，5 既有忽略项为 fixture 清单生成、Unicode 表生成、DeepSeek 在线冒烟 2 项、OpenCode 在线冒烟 1 项）。
+- 首次增量评审验证结果（macOS arm64，Rust 1.90.0，`e59b274e…`）
+  - 按 Plan 6 I2 原命令运行，退出状态均为 0。格式、workspace check、Agent 全 target 和 workspace 的严格 Clippy 均通过。相对 `d5add6f` 的差异检查通过，冻结资产与事件 fixture 无变化。未变更依赖、脚本、CLI、配置路径、存储或 CI。r2 归一化摘要与冻结值一致。
+  - 修复前分别复现模板字节不匹配、方括号误解析、空分组标题。最终 `cargo test -p arbitrate-agent --locked --lib --test distill --test memory_hook --test sysprompt -- -q` 通过 23 项。Agent 全包 21 个测试目标共 114 通过，0 失败，0 忽略。
+  - 会话与提交 14 项，根包 MCP 2 项，全部 feature 下依赖图与事件夹具 10 项，tools 的 `contracts`、`registry_tools`、`plan_snapshot` 共 15 项，均通过。
+  - `cargo test --workspace --locked -- -q` 含文档测试通过。主测试 1,185 通过，0 失败，5 项既有忽略原因同上。计数排除 `skill_and_mgr` 内部 6 次带过滤条件的子进程结果。
+- 本地代码评审结论：通过（最终实现提交 `3fbfacf` 的三平台原生 CI `49243430316` 已通过）。已更新 [MIGRATION.md](../MIGRATION.md) 与 [Plan 6 归档](../archive/m2-plan6-agent/README.md)，待 PR 合并签收。

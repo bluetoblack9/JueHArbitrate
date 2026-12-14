@@ -1101,3 +1101,69 @@ fn fresh_entry_omits_optional_empty_fields_in_jsonl() {
         );
     }
 }
+#[test]
+fn guarded_add_rechecks_cancellation_under_the_file_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let fixture = Fixture::new();
+    let project = ProjectMemory::load_or_create(&fixture.paths, &fixture.cwd, 5).unwrap();
+    project
+        .add(Entry::new("existing", "old", "old rationale"), 5)
+        .unwrap();
+    let path = project.memory_dir().join("memory.jsonl");
+    let original = fs::read(&path).unwrap();
+    let file = lock_for_write(project.memory_dir()).unwrap();
+    let running = AtomicBool::new(true);
+    std::thread::scope(|scope| {
+        let (notify, arrived) = mpsc::channel();
+        let task = scope.spawn(|| {
+            BEFORE_WRITE_LOCK.set(Some(notify));
+            project.add_if(Entry::new("existing", "new", "new rationale"), 10, || {
+                running.load(Ordering::SeqCst)
+            })
+        });
+        arrived.recv().unwrap();
+        running.store(false, Ordering::SeqCst);
+        drop(file);
+        assert_eq!(task.join().unwrap().unwrap(), None);
+    });
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(project.get("existing").unwrap().content, "old rationale");
+}
+
+#[test]
+fn observe_stats_add_atomically_across_handles_and_preserve_invalid_files() {
+    let fixture = Fixture::new();
+    let first = fixture.open(1).unwrap();
+    let second = fixture.open(1).unwrap();
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        let start = &start;
+        for (project, seen, saved) in [(&first, 3, 2), (&second, 4, 1)] {
+            scope.spawn(move || {
+                start.wait();
+                project.record_observe_session(seen, saved, 20).unwrap();
+            });
+        }
+    });
+    let stats = first.load_observe_stats().unwrap().unwrap();
+    assert_eq!(
+        (
+            stats.sessions_observed,
+            stats.candidates_seen,
+            stats.candidates_saved
+        ),
+        (2, 7, 3)
+    );
+    assert_eq!(stats.updated_at, 20);
+
+    let path = first.memory_dir().join(STATS);
+    for bytes in [
+        b"invalid json".as_slice(),
+        br#"{"schema_version":2,"updated_at":1}"#,
+    ] {
+        fs::write(&path, bytes).unwrap();
+        assert!(first.record_observe_session(1, 0, 30).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}

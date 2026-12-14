@@ -465,6 +465,13 @@ pub fn store_doc_with_max(
     store_bytes(dir, ext, data, "document", max_bytes)
 }
 
+/// Reads an explicitly selected document using the regular-file and size gates of the asset store.
+pub fn read_doc_source(path: &Path) -> Result<Vec<u8>, AssetsError> {
+    validate_doc_ext(path)?;
+    let file = open_explicit_source_regular_file(path)?;
+    read_bounded_asset(file, path, "document", DEFAULT_MAX_DOC_BYTES)
+}
+
 /// Reads a document file from `src` and stores it into `dir` using `DEFAULT_MAX_DOC_BYTES`.
 pub fn store_doc_file(dir: &Path, src: &Path) -> Result<String, AssetsError> {
     store_doc_file_with_max(dir, src, DEFAULT_MAX_DOC_BYTES)
