@@ -1,13 +1,13 @@
 # Code Review Status
 
-- 状态：已通过（本地增量评审通过，待修复提交的三平台原生 CI 与归档签收），2026-12-14。
+- 状态：已通过（本地增量评审与三平台原生 CI 均已通过，待 PR 合并签收），2026-12-14。
 - 目标计划及冻结基线：[2026-12-12-m2-plan6-agent.md](../superpowers/plans/2026-12-12-m2-plan6-agent.md)（`r2`，2026-12-13 冻结；自「基线与范围」至 I2 命令块结束行且任务框归一化为 `[ ]` 的 SHA-256 为 `0ff90d978aabaa028a83a7ff077fded38d9e9976b42fb044b0424a3e3ee5e2ff`，未改动冻结正文或计划评审状态）。
 - 实施前基线及当前代码基线：
   - 实施前 `main` 基线：`d5add6f1cef87c41cb7599f0e6563ba8a238fab5`（PR #16 合入 Plan 5）。
   - 评审前工作区实现与测试摘要：`316b53d731fc0ccf19e8fc2f9906cead624e2707cee270dfd238fd3763ef97b4`。
   - 完整评审验收基线（排除文档的 `Cargo.toml Cargo.lock crates tests` 摘要）：`3189b0d3687dbf724586ebccf6d65f5433a6a55bbced382ec2d1d26517af65df`（分支 `feat/m2-plan6-agent`，核查命令 `git ls-files --cached --others --exclude-standard -- Cargo.toml Cargo.lock crates tests | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256`）。
   - 变更范围：`Cargo.toml`、`Cargo.lock`、`crates/arbitrate-agent/**`、`crates/arbitrate-state/src/{assets.rs,memory.rs,memory/project.rs,memory/project/tests.rs}`、`crates/arbitrate-tools/src/{bgjob.rs,bgjob/capture.rs,bgjob/proc_*.rs,cancel.rs,mcpconfig.rs,tools/memorytool.rs}`、`tests/{agent_session_mcp.rs,event_fixtures.rs,support/event_contract.rs}` 及 `docs/{MIGRATION.md,plans/m2-headless-agent.md,reviews/m2-plan5-tools-mcp-code-review.md,superpowers/plans/2026-12-12-m2-plan6-agent.md}`。
-  - 增量评审从干净的 `c2687135db0a4610c94dcb5c5b2afe834493fa9b` 开始。代码摘要与完整评审一致，原提交的 CI 运行 `49230119600` 三平台通过。修复后按同一命令复算为 `e59b274eefba70c1cea34f7e0719c79f736863fd4bcd7622d63bbc62ad11abbf`，仅涉及下列 3 项修复及其测试。
+  - 增量评审从干净的 `c2687135db0a4610c94dcb5c5b2afe834493fa9b` 开始。代码摘要与完整评审一致，原提交的 CI 运行 `49230119600` 三平台通过。修复后提交为 `3fbfacf898386b104a74f96641636a7d511234bd`，按同一命令复算摘要为 `e59b274eefba70c1cea34f7e0719c79f736863fd4bcd7622d63bbc62ad11abbf`，仅涉及下列 3 项修复及其测试，其 Push CI 运行 `49243430316` 三平台通过（`ubuntu-latest` `151495284694`、`macos-latest` `151495284582`、`windows-latest` `151495283992`）。
 - 本次阶段：首次增量评审。
 - 常规预算：完整评审 2/3，首次增量评审 2/2。
 - 后续阶段及本次实际轮次：增量第 1 轮复现并修复完整评审遗留的 3 项 P2。第 2 轮复核改动及关联路径，补测正文含反引号时的候选校验错误，并完成最终验证。
@@ -58,4 +58,4 @@
   - 修复前分别复现模板字节不匹配、方括号误解析、空分组标题。最终 `cargo test -p arbitrate-agent --locked --lib --test distill --test memory_hook --test sysprompt -- -q` 通过 23 项。Agent 全包 21 个测试目标共 114 通过，0 失败，0 忽略。
   - 会话与提交 14 项，根包 MCP 2 项，全部 feature 下依赖图与事件夹具 10 项，tools 的 `contracts`、`registry_tools`、`plan_snapshot` 共 15 项，均通过。
   - `cargo test --workspace --locked -- -q` 含文档测试通过。主测试 1,185 通过，0 失败，5 项既有忽略原因同上。计数排除 `skill_and_mgr` 内部 6 次带过滤条件的子进程结果。
-- 本地代码评审结论：通过。修复提交需独立核对三平台原生 CI，归档及 PR 合并签收另行跟踪。
+- 本地代码评审结论：通过（最终实现提交 `3fbfacf` 的三平台原生 CI `49243430316` 已通过）。已更新 [MIGRATION.md](../MIGRATION.md) 与 [Plan 6 归档](../archive/m2-plan6-agent/README.md)，待 PR 合并签收。
