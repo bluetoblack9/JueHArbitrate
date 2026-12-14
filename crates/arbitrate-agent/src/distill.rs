@@ -328,13 +328,22 @@ fn strip_fence(raw: &str) -> &str {
 /// Parses the model's candidate array, also accepting a single object or a fenced JSON reply.
 pub fn parse_candidates(raw: &str) -> Result<Vec<Candidate>, DistillError> {
     let raw = raw.trim();
-    let json_start = raw.find(['[', '{']);
-    let fence_start = raw.find("```");
-    let raw = match (fence_start, json_start) {
-        (Some(fence), Some(json)) if fence < json => strip_fence(&raw[fence..]),
-        (_, Some(json)) => &raw[json..],
-        _ => raw,
-    };
+    let json = raw.find(['[', '{']).unwrap_or(0);
+    if let Some(fence) = raw.find("```") {
+        // A bracket in the introduction need not start JSON. Preserve valid
+        // unfenced JSON first, since content can itself include backticks.
+        if json < fence {
+            match parse_candidate_json(&raw[json..]) {
+                Err(DistillError::InvalidResponse(_)) => {}
+                result => return result,
+            }
+        }
+        return parse_candidate_json(strip_fence(&raw[fence..]));
+    }
+    parse_candidate_json(&raw[json..])
+}
+
+fn parse_candidate_json(raw: &str) -> Result<Vec<Candidate>, DistillError> {
     let candidates: Vec<Candidate> = if raw.starts_with('{') {
         let candidate: Candidate =
             serde_json::from_str(raw).map_err(DistillError::InvalidResponse)?;

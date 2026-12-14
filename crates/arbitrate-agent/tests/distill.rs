@@ -123,6 +123,31 @@ async fn distill_request_renders_transcript_and_honors_cap() {
 }
 
 #[test]
+fn candidate_fence_takes_precedence_over_brackets_in_prose() {
+    for preamble in ["[1] 建议如下", "Here is the {decision}"] {
+        for json in [SAMPLE.to_string(), format!("[{SAMPLE}]")] {
+            let reply = format!("{preamble}\n```json\n{json}\n```\nEnd");
+            let candidates = parse_candidates(&reply).unwrap();
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].name, "storage-format");
+        }
+    }
+    assert!(parse_candidates("[1]\n```json\n[{broken]\n```").is_err());
+    let literal = SAMPLE.replace(
+        "One stable record per durable decision.",
+        "Use ```json and ```.",
+    );
+    assert_eq!(
+        parse_candidates(&literal).unwrap()[0].content,
+        "Use ```json and ```."
+    );
+    assert!(matches!(
+        parse_candidates(&literal.replace("storage-format", "Bad-Name")),
+        Err(DistillError::InvalidCandidate(_))
+    ));
+}
+
+#[test]
 fn parse_distill_candidates_accepts_known_formats_and_rejects_garbage() {
     let variants = [
         SAMPLE.to_owned(),

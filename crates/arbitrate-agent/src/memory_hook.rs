@@ -346,7 +346,7 @@ fn grouped_index(
     let mut groups: BTreeMap<&str, Vec<&Entry>> = BTreeMap::new();
     let mut general = Vec::new();
     for &entry in entries {
-        if let Some(tag) = entry.tags.first() {
+        if let Some(tag) = entry.tags.first().filter(|tag| !tag.is_empty()) {
             groups.entry(tag).or_default().push(entry);
         } else {
             general.push(entry);
@@ -382,4 +382,20 @@ fn grouped_index(
 fn append_entry(body: &mut String, entry: &Entry) {
     let prefix = if entry.auto_sourced { "[auto] " } else { "" };
     let _ = writeln!(body, "- {prefix}{}: {}", entry.name, entry.tagline);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_index_places_empty_first_tag_in_general() {
+        let mut entry = Entry::new("alpha", "first", "content");
+        entry.tags = vec![String::new(), "later".to_owned()];
+
+        assert_eq!(
+            grouped_index(&[&entry], false, None, None),
+            "Project memory index\n\n### general\n- alpha: first"
+        );
+    }
 }
