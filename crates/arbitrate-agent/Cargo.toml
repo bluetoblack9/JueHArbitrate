@@ -5,3 +5,18 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arbitrate-core = { workspace = true }
+arbitrate-deepseek = { workspace = true }
+arbitrate-llm = { workspace = true }
+arbitrate-state = { workspace = true }
+arbitrate-tools = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }

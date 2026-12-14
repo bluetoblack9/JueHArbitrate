@@ -6,7 +6,7 @@
 //! a new session/process group via `setsid()`/`setpgid()`.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -27,76 +27,55 @@ pub struct PipeReader {
 
 impl PipeReader {
     pub(super) async fn pump_to_job(self, job: Arc<Job>, mut stop_rx: watch::Receiver<bool>) {
-        set_nonblock(self.fd.as_raw_fd());
-        // SAFETY: `self.fd` is an exclusively owned `OwnedFd` valid for the lifetime of `AsyncFd`.
-        let Ok(async_fd) = (unsafe { AsyncFd::register(self.fd) }) else {
-            return;
+        let _ = tokio::select! {
+            result = self.consume(|bytes| job.append_output_internal(bytes)) => result,
+            _ = async {
+                while !*stop_rx.borrow_and_update() && stop_rx.changed().await.is_ok() {}
+            } => Ok(()),
         };
+    }
+
+    pub(super) async fn consume(self, mut capture: impl FnMut(&[u8])) -> io::Result<()> {
+        set_nonblock(self.fd.as_raw_fd())?;
+        // SAFETY: the exclusively owned FD remains valid while registered.
+        let async_fd = unsafe { AsyncFd::register(self.fd) }?;
         let mut buf = [0u8; 8192];
         loop {
-            if *stop_rx.borrow() {
-                break;
-            }
-            let readable = tokio::select! {
-                res = async_fd.readable() => res,
-                _ = stop_rx.changed() => {
-                    if *stop_rx.borrow() {
-                        break;
-                    }
-                    continue;
+            let mut readiness = async_fd.readable().await?;
+            match readiness.try_io(|fd| {
+                let n = unsafe {
+                    libc::read(fd.get_ref().as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                };
+                if n >= 0 {
+                    Ok(n as usize)
+                } else {
+                    Err(io::Error::last_os_error())
                 }
-            };
-            let Ok(mut guard) = readable else {
-                break;
-            };
-            let n = unsafe {
-                libc::read(
-                    async_fd.get_ref().as_raw_fd(),
-                    buf.as_mut_ptr().cast::<libc::c_void>(),
-                    buf.len(),
-                )
-            };
-            if n > 0 {
-                job.append_output_internal(&buf[..n as usize]);
-            } else if n == 0 {
-                break;
-            } else {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    guard.clear_ready();
-                    continue;
+            }) {
+                Ok(Ok(0)) => return Ok(()),
+                Ok(Ok(n)) => {
+                    capture(&buf[..n]);
+                    tokio::task::consume_budget().await;
                 }
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
+                Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {}
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {}
             }
         }
     }
 }
 
-fn set_nonblock(fd: i32) {
+fn set_nonblock(fd: i32) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags >= 0 {
-        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 fn make_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0i32; 2];
-    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    for fd in [r.as_raw_fd(), w.as_raw_fd()] {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags >= 0 {
-            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
-        }
-    }
-    Ok((r, w))
+    let (reader, writer) = io::pipe()?;
+    Ok((reader.into(), writer.into()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +134,21 @@ impl ProcessTree {
         spec: &SpawnSpec,
         authorize: impl FnOnce() -> Result<(), SpawnError>,
     ) -> Result<Self, SpawnError> {
+        Self::spawn_with_overrides_guarded(spec, &[], authorize)
+    }
+
+    pub(super) fn spawn_with_overrides(
+        spec: &SpawnSpec,
+        env_overrides: &[(String, String)],
+    ) -> Result<Self, SpawnError> {
+        Self::spawn_with_overrides_guarded(spec, env_overrides, || Ok(()))
+    }
+
+    fn spawn_with_overrides_guarded(
+        spec: &SpawnSpec,
+        env_overrides: &[(String, String)],
+        authorize: impl FnOnce() -> Result<(), SpawnError>,
+    ) -> Result<Self, SpawnError> {
         let (out_r, out_w) = make_cloexec_pipe().map_err(|e| SpawnError {
             message: format!("create stdout pipe: {e}"),
             uncleaned: None,
@@ -179,6 +173,8 @@ impl ProcessTree {
                 cmd.env(k, v);
             }
         }
+
+        cmd.envs(env_overrides.iter().map(|(key, value)| (key, value)));
 
         // Put child into its own process group (`pgid == pid`) before exec.
         unsafe {

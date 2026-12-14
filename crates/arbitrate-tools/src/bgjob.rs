@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 
 use crate::cancel::CancelSignal;
 
+mod capture;
 #[cfg(not(any(unix, windows)))]
 mod proc_other;
 #[cfg(unix)]
@@ -20,6 +21,8 @@ mod proc_unix;
 #[cfg(windows)]
 mod proc_windows;
 mod ring;
+
+pub use capture::{CaptureStatus, CapturedOutput, capture_process};
 
 #[cfg(not(any(unix, windows)))]
 pub use proc_other::{PipeReader, ProcessTree};

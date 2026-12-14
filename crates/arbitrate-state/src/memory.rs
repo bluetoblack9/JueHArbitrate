@@ -10,7 +10,8 @@ pub use cadence::{
     ENV_AUTO_DREAM_DAYS, ENV_AUTO_DREAM_SESSIONS, auto_dream_enabled, auto_dream_enabled_from,
 };
 pub use project::{
-    ProjectMemory, is_valid_project_id, parse_project_id_marker, resolve_memory_project_id,
+    ObservationWrite, ProjectMemory, is_valid_project_id, parse_project_id_marker,
+    resolve_memory_project_id,
 };
 pub use score::{
     ARCHIVE_STALE_PERSISTENCE_SECS, ARCHIVE_THRESHOLD, AUTO_PROMOTE_OBSERVATIONS,

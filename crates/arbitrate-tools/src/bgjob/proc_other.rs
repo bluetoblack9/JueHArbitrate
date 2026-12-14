@@ -9,6 +9,10 @@ use super::{BgJobError, Job, SpawnError, SpawnSpec};
 pub struct PipeReader;
 
 impl PipeReader {
+    pub(super) async fn consume(self, _capture: impl FnMut(&[u8])) -> std::io::Result<()> {
+        Ok(())
+    }
+
     pub(super) async fn pump_to_job(self, _job: Arc<Job>, _stop_rx: watch::Receiver<bool>) {}
 }
 
@@ -21,6 +25,13 @@ impl ProcessTree {
             message: "process tree spawning is unsupported on this platform".into(),
             uncleaned: None,
         })
+    }
+
+    pub(super) fn spawn_with_overrides(
+        spec: &SpawnSpec,
+        _env_overrides: &[(String, String)],
+    ) -> Result<Self, SpawnError> {
+        Self::spawn(spec)
     }
 
     pub fn take_stdout(&mut self) -> Option<PipeReader> {

@@ -299,6 +299,12 @@ fn load(
     layer
 }
 
+/// Reads a regular configuration file up to [`MAX_CONFIG_BYTES`] without blocking on Unix FIFOs.
+/// Returns `Ok(None)` when the path does not exist.
+pub fn read_config_file(path: &Path) -> Result<Option<Vec<u8>>, (Stage, String)> {
+    read(path)
+}
+
 fn read(path: &Path) -> Result<Option<Vec<u8>>, (Stage, String)> {
     let read_error = |error: io::Error| (Stage::Read, error.to_string());
     let non_regular = || (Stage::Read, "expected a regular file".into());
