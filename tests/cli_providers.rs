@@ -3,7 +3,7 @@ mod host;
 mod support;
 
 use std::fs;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use serde_json::{Value, json};
 use support::{
@@ -265,10 +265,9 @@ fn opencode_session_header_is_stable_across_tool_rounds_with_or_without_storage(
         if no_save {
             args.push("-no-save");
         }
-        let out = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+        let out = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
             .current_dir(root.project("cwd"))
             .args(args)
-            .env_clear()
             .env("OPENCODE_API_KEY", "fixture-opencode")
             .env("SEEK_HOME", root.path.join("home"))
             .env("SEEK_SESSIONS_DIR", root.path.join("sessions"))
@@ -326,10 +325,9 @@ fn glm_and_opencode_use_environment_then_config_then_flag_endpoint() {
             )
             .unwrap();
             let flag_url = format!("{base_url}/flag");
-            let mut command = Command::new(env!("CARGO_BIN_EXE_arbitrate"));
+            let mut command = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"));
             command
                 .current_dir(root.project("cwd"))
-                .env_clear()
                 .env("SEEK_HOME", &home)
                 .env("SEEK_OPENCODE_CATALOG", "0")
                 .args([

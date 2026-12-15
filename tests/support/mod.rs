@@ -7,6 +7,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Keep the native process and network environment available to Windows
+/// without inheriting credentials, provider overrides or proxy settings.
+pub fn isolated_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command
+        .env_clear()
+        .env("NO_PROXY", "127.0.0.1,localhost,::1");
+    for name in [
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+}
+
 pub struct TempRoot {
     pub path: PathBuf,
 }

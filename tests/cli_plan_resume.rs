@@ -1,7 +1,7 @@
 mod support;
 
 use std::fs;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use arbitrate_core::types::{Message, ToolCall};
 use arbitrate_state::session::{Session, Store};
@@ -47,7 +47,7 @@ fn new_reply() -> Reply {
 }
 
 fn run(root: &TempRoot, server: &MockHttp, id: &str, flags: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_arbitrate"));
+    let mut command = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"));
     command
         .current_dir(root.project("workspace"))
         .env("SEEK_HOME", root.user_root())

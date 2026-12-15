@@ -2,18 +2,14 @@
 mod support;
 use arbitrate_state::session::{Session, Store};
 use serde_json::Value;
-use std::{
-    fs,
-    process::{Command, Output},
-};
+use std::{fs, process::Output};
 use support::{
     TempRoot,
     mock_http::{MockHttp, Reply},
 };
 
 fn invoke(root: &TempRoot, server: &MockHttp, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_arbitrate"))
-        .env_clear()
+    support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
         .env("SEEK_HOME", root.path.join("home"))
         .env("SEEK_SESSIONS_DIR", root.path.join("sessions"))
         .current_dir(root.project("cwd"))
@@ -155,8 +151,7 @@ fn live_deepseek_smoke() {
     let key = std::env::var("DEEPSEEK_API_KEY").unwrap();
     assert!(!key.trim().is_empty());
     let root = TempRoot::new("manual");
-    let output = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
-        .env_clear()
+    let output = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
         .env("DEEPSEEK_API_KEY", key)
         .env("SEEK_HOME", root.path.join("home"))
         .current_dir(root.project("cwd"))

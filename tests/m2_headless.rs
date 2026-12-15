@@ -1,13 +1,12 @@
 mod support;
-use std::process::{Command, Output};
+use std::process::Output;
 use support::{
     TempRoot,
     mock_http::{MockHttp, Reply},
 };
 
 fn run(root: &TempRoot, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_arbitrate"))
-        .env_clear()
+    support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
         .current_dir(root.project("cwd"))
         .env("SEEK_HOME", root.path.join("home"))
         .args(args)

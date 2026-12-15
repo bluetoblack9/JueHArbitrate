@@ -13,20 +13,14 @@ use arbitrate_tools::cancel::CancelSource;
 use std::{env, process::Command, time::Duration};
 
 pub fn command(root: &TempRoot, server: &MockHttp, args: &[&str]) -> Command {
-    let mut cmd = Command::new(env::current_exe().unwrap());
+    let mut cmd = crate::support::isolated_command(env::current_exe().unwrap());
     cmd.args(["--exact", "host::dispatch", "--nocapture"])
         .current_dir(root.project("cwd"))
-        .env_clear()
         .env("SEEK_HOME", root.path.join("home"))
         .env("SEEK_SESSIONS_DIR", root.path.join("sessions"))
         .env("SEEK_OPENCODE_CATALOG", "0")
         .env("TEST_ENDPOINT", format!("http://{}", server.addr))
         .env("TEST_FLAGS", serde_json::to_string(args).unwrap());
-    for key in ["PATH", "SystemRoot", "COMSPEC", "TEMP", "TMP", "TMPDIR"] {
-        if let Some(value) = env::var_os(key) {
-            cmd.env(key, value);
-        }
-    }
     cmd
 }
 

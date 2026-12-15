@@ -360,6 +360,9 @@ fn open_for_resume_before_line1_published_returns_locked() {
         "stderr={}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // Mirror SessionLock::drop. A concurrently forked child can still hold
+    // this open file description between fork and exec, even with CLOEXEC.
+    lock_file.unlock().unwrap();
     drop(lock_file);
     // 锁释放且首行从未发布时返回 NotFound
     assert!(matches!(

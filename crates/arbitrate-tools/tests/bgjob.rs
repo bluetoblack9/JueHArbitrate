@@ -232,7 +232,11 @@ async fn foreground_head_tail_preservation_65k_overlap_and_128k_burst() {
         wr1.cleanup_error
     );
     let snap1 = fg1.head_tail_snapshot();
-    assert_eq!(snap1.head.len(), DEFAULT_FOREGROUND_HEAD_CAP);
+    assert_eq!(
+        snap1.head.len(),
+        DEFAULT_FOREGROUND_HEAD_CAP,
+        "burst-65k: {wr1:?}"
+    );
     assert!(snap1.head.starts_with(b"HEAD65K:"));
     assert!(snap1.tail.ends_with(b":TAIL65K"));
     assert_eq!(
@@ -403,7 +407,7 @@ async fn four_concurrent_process_jobs_have_independent_pipe_eof() {
             wr.cleanup_error
         );
         let text = String::from_utf8_lossy(&wr.window);
-        assert!(text.contains(&format!("job-{i}-ok")), "got: {text:?}");
+        assert!(text.contains(&format!("job-{i}-ok")), "job {i}: {wr:?}");
     }
     assert!(start.elapsed() < Duration::from_secs(5));
 }

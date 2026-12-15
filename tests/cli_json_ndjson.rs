@@ -32,9 +32,8 @@ impl Cli {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_arbitrate"));
+        let mut command = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"));
         command
-            .env_clear()
             .env("SEEK_HOME", &self.home)
             .current_dir(&self.cwd)
             .args([
