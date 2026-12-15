@@ -121,6 +121,9 @@ fn no_save(provider: &str, existing: bool) {
         args.extend(["-resume", id]);
     }
     let mut cmd = host::command(&root, &inference, &args);
+    if cfg!(windows) || deep {
+        cmd.env("TEST_HOOK_CHILD", "1");
+    }
     cmd.env("OPENCODE_API_KEY", "fixture")
         .env("DEEPSEEK_API_KEY", "fixture")
         .env("SEEK_OPENCODE_CATALOG", "1")
@@ -209,6 +212,9 @@ fn project_trust_is_separate_per_domain_and_requires_interactive_text() {
             args.push(extra)
         }
         let mut cmd = host::command(&root, &server, &args);
+        if cfg!(windows) || hooks {
+            cmd.env("TEST_HOOK_CHILD", "1");
+        }
         if terminal {
             cmd.env("TEST_TTY", "1");
         }

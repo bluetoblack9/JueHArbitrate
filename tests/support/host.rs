@@ -26,6 +26,14 @@ pub fn command(root: &TempRoot, server: &MockHttp, args: &[&str]) -> Command {
 
 #[test]
 fn dispatch() {
+    if let Ok(marker) = env::var("TEST_HOOK_MARKER") {
+        if marker != "check" {
+            assert_eq!(env::var("SEEK_EVENT").unwrap(), "pre_prompt_inject");
+            assert!(!env::var("SEEK_SESSION_ID").unwrap().is_empty());
+            println!("{marker}");
+        }
+        return;
+    }
     let Ok(raw) = env::var("TEST_FLAGS") else {
         return;
     };
@@ -48,6 +56,8 @@ fn dispatch() {
             endpoint: Some(env::var("TEST_ENDPOINT").unwrap().parse().unwrap()),
             catalog,
             terminal: Some(env::var_os("TEST_TTY").is_some()),
+            hook_executor: env::var_os("TEST_HOOK_CHILD")
+                .map(|_| std::sync::Arc::new(HookChild) as std::sync::Arc<dyn ProcessExecutor>),
         };
         let (source, _) = CancelSource::new();
         let code = run_with(flags, host, &source).await;
@@ -63,4 +73,39 @@ fn dispatch() {
         code
     });
     std::process::exit(code)
+}
+
+use arbitrate_agent::hooks::{
+    HookFuture, NativeProcessExecutor, ProcessCommand, ProcessExecutor, ProcessOutput,
+};
+use arbitrate_tools::cancel::CancelSignal;
+
+// Exercise the native child lifecycle even on runners without a working Bash.
+// The executable only accepts the two literal commands owned by the fixture.
+struct HookChild;
+impl ProcessExecutor for HookChild {
+    fn run<'a>(
+        &'a self,
+        mut request: ProcessCommand,
+        cancel: Option<&'a CancelSignal>,
+    ) -> HookFuture<'a, ProcessOutput> {
+        assert_eq!(request.program, std::path::Path::new("bash"));
+        let marker = match request.args.last().unwrap().as_str() {
+            "echo PRE_APPROVED_CONTEXT" => "PRE_APPROVED_CONTEXT",
+            "echo INDEPENDENT_USER" => "INDEPENDENT_USER",
+            other => panic!("unexpected fixture hook {other}"),
+        };
+        let check = request.args[0] == "-n";
+        request.program = env::current_exe().unwrap();
+        request.args = vec![
+            "--exact".into(),
+            "host::dispatch".into(),
+            "--nocapture".into(),
+        ];
+        request.env.push((
+            "TEST_HOOK_MARKER".into(),
+            if check { "check" } else { marker }.into(),
+        ));
+        NativeProcessExecutor.run(request, cancel)
+    }
 }

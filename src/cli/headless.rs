@@ -8,6 +8,7 @@ use super::{
 };
 use arbitrate_agent::{
     AgentConfig, Event, Lane,
+    hooks::ProcessExecutor,
     hooksconfig::TrustPreview,
     memory_hook,
     session::{SessionBuilder, SessionStartError, Storage},
@@ -29,7 +30,7 @@ use arbitrate_state::{
     soul::Soul,
 };
 use arbitrate_tools::{
-    cancel::{CancelSignal, CancelSource},
+    cancel::CancelSource,
     permission::{Preference, Workflow},
     tools::{skill::Env, webfetch::WebFetchOptions},
 };
@@ -70,6 +71,7 @@ pub struct Host {
     pub endpoint: Option<reqwest::Url>,
     pub catalog: Option<CatalogClient>,
     pub terminal: Option<bool>,
+    pub hook_executor: Option<Arc<dyn ProcessExecutor>>,
 }
 
 pub async fn run(flags: Flags) -> i32 {
@@ -157,7 +159,7 @@ pub async fn run_with(flags: Flags, host: Host, source: &CancelSource) -> i32 {
         !flags.no_save,
         host.catalog,
     );
-    let result = execute(flags, tty, &paths, cfg, built, source, cancel).await;
+    let result = execute(flags, tty, &paths, cfg, built, source, host.hook_executor).await;
     if let Some(task) = refresh {
         task.finish().await;
     }
@@ -330,8 +332,9 @@ async fn execute(
     cfg: Config,
     built: BuiltProvider,
     source: &CancelSource,
-    cancel: &CancelSignal,
+    hook_executor: Option<Arc<dyn ProcessExecutor>>,
 ) -> Result<i32, String> {
+    let cancel = &source.signal();
     let cwd =
         canonical_project_root(&std::env::current_dir().map_err(describe)?).map_err(describe)?;
     let explicit_plan = flags.plan;
@@ -367,6 +370,9 @@ async fn execute(
     )?;
     if flags.plan {
         builder.policy.set_workflow(Workflow::PlanAnalyze)
+    }
+    if let Some(executor) = hook_executor {
+        builder.executor = executor;
     }
     builder.explicit_plan = explicit_plan;
     builder.options.whitelist = &flags.tools;
