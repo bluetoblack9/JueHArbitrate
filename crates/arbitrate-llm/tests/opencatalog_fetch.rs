@@ -28,6 +28,22 @@ fn fixture_client(server: &MockHttp) -> CatalogClient {
 }
 
 #[tokio::test]
+async fn cancelled_refresh_skips_fetch_and_cache() {
+    let server = MockHttp::start(vec![Reply::Json {
+        status: 200,
+        body: VALID.into(),
+    }]);
+    let client = fixture_client(&server);
+    let catalog = arbitrate_llm::opencatalog::Catalogue::new();
+    let result = catalog
+        .refresh_until(&client, KEY, None, std::future::ready(()))
+        .await
+        .unwrap();
+    assert_eq!(result, None);
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn sends_a_single_authenticated_get_with_catalog_headers() {
     assert_eq!(
         DEFAULT_MODELS_URL,
@@ -314,4 +330,62 @@ async fn accepts_exact_limit_and_rejects_extra_bytes_even_after_valid_json() {
         ));
     }
     assert_eq!(server.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn cancellation_stops_an_inflight_catalog_request() {
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let server = MockHttp::start(vec![Reply::PausedHeaders {
+        release: release.clone(),
+    }]);
+    let client = fixture_client(&server);
+    let cancelled = async {
+        while server.requests.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let result = arbitrate_llm::opencatalog::Catalogue::new()
+        .refresh_until(&client, KEY, None, cancelled)
+        .await;
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    assert_eq!(result.unwrap(), None);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn cancellation_after_fetch_waits_for_blocked_publication() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = MockHttp::start(vec![Reply::Json {
+            status: 200,
+            body: VALID.into(),
+        }]);
+        let client = fixture_client(&server);
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let hold = tokio::task::spawn_blocking(move || wait.blocking_recv());
+        let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let catalog = arbitrate_llm::opencatalog::Catalogue::new();
+        let refresh = tokio::spawn(async move {
+            catalog
+                .refresh_until(&client, KEY, None, async {
+                    let _ = cancelled.await;
+                })
+                .await
+        });
+        // Dropping the cancellation future signals that fetch has finished. The
+        // only blocking worker is still occupied, so publication cannot be done.
+        let mut cancel = cancel;
+        tokio::time::timeout(Duration::from_secs(5), cancel.closed())
+            .await
+            .unwrap();
+        assert!(!refresh.is_finished());
+        release.send(()).unwrap();
+        hold.await.unwrap().unwrap();
+        assert_eq!(refresh.await.unwrap().unwrap(), Some(1));
+    });
 }

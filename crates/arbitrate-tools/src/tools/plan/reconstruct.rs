@@ -30,36 +30,22 @@ pub fn reconstruct_from_transcript(messages: &[Message]) -> (Vec<Step>, Option<u
 
 /// Replays decisions and successful step results from the committed prefix.
 pub fn reconstruct_workflow(messages: &[Message]) -> RecoveredPlan {
-    let mut batch = HashMap::<&str, Option<&ToolCall>>::new();
+    let mut batch = ToolBatch::new(&[]);
     let mut state = State::default();
     let mut decision = RecoveryDecision::Unrecorded;
     for message in messages {
         if message.role != "tool" {
-            batch.clear();
-            if message.role == "assistant" {
-                for call in &message.tool_calls {
-                    if !call.id.is_empty() {
-                        batch
-                            .entry(call.id.as_str())
-                            .and_modify(|entry| *entry = None)
-                            .or_insert(Some(call));
-                    }
-                }
-            }
+            batch = ToolBatch::new(if message.role == "assistant" {
+                &message.tool_calls
+            } else {
+                &[]
+            });
             continue;
         }
 
-        let Some(entry) = batch.get_mut(message.tool_call_id.as_str()) else {
+        let Some(call) = batch.consume(message) else {
             continue;
         };
-        let Some(call) = *entry else {
-            continue;
-        };
-        if call.name != message.name {
-            continue;
-        }
-        *entry = None;
-
         let mut lines = message.content.lines();
         let marker = lines.next().unwrap_or_default();
         let replay = lines.next();
@@ -99,6 +85,73 @@ pub fn reconstruct_workflow(messages: &[Message]) -> RecoveredPlan {
         steps: state.steps,
         active: state.active,
     }
+}
+
+struct ToolBatch<'a>(HashMap<&'a str, Option<&'a ToolCall>>);
+
+impl<'a> ToolBatch<'a> {
+    fn new(calls: &'a [ToolCall]) -> Self {
+        let mut entries = HashMap::with_capacity(calls.len());
+        for call in calls.iter().filter(|call| !call.id.is_empty()) {
+            entries
+                .entry(call.id.as_str())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(call));
+        }
+        Self(entries)
+    }
+
+    fn consume(&mut self, result: &Message) -> Option<&'a ToolCall> {
+        let entry = self.0.get_mut(result.tool_call_id.as_str())?;
+        let call = (*entry)?;
+        if call.name != result.name {
+            return None;
+        }
+        entry.take()
+    }
+}
+
+/// Keeps the matched calls and results of a final assistant tool batch containing a
+/// plan result. Pairing uses the original calls, so filtering cannot resolve duplicate IDs.
+pub fn repair_final_plan_batch(messages: &mut Vec<Message>) -> bool {
+    let Some(index) = messages
+        .iter()
+        .rposition(|m| m.role == "assistant" && !m.tool_calls.is_empty())
+    else {
+        return false;
+    };
+    let mut batch = ToolBatch::new(&messages[index].tool_calls);
+    let mut has_plan_result = false;
+    let mut paired_ids = std::collections::HashSet::new();
+    let paired_results = messages[index + 1..]
+        .iter()
+        .take_while(|m| m.role == "tool")
+        .map(|result| {
+            if let Some(call) = batch.consume(result) {
+                has_plan_result |= matches!(call.name.as_str(), "plan" | "propose");
+                paired_ids.insert(call.id.clone());
+                true
+            } else {
+                false
+            }
+        })
+        .collect::<Vec<_>>();
+    if !has_plan_result {
+        return false;
+    }
+
+    messages[index]
+        .tool_calls
+        .retain(|call| paired_ids.contains(&call.id));
+    let end = index + 1 + paired_results.len();
+    let mut paired_results = paired_results.into_iter();
+    let mut position = 0;
+    messages.retain(|_| {
+        let keep = position <= index || position >= end || paired_results.next().unwrap();
+        position += 1;
+        keep
+    });
+    true
 }
 
 fn replay_args<'a>(line: Option<&'a str>, legacy: &'a str) -> Option<&'a str> {

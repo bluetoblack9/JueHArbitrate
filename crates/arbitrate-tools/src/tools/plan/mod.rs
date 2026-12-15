@@ -3,6 +3,7 @@ mod reconstruct;
 
 pub use reconstruct::{
     RecoveredPlan, RecoveryDecision, reconstruct_from_transcript, reconstruct_workflow,
+    repair_final_plan_batch,
 };
 
 use std::sync::{Arc, Mutex};

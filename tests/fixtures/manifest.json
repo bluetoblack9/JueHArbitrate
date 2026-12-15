@@ -9,7 +9,7 @@
     {
       "path": "cli-subcommands.json",
       "schema_version": "cli-subcommands/1",
-      "sha256": "aa0b7280ac1473c52daea1a41772c748b2327dfa28cfa7b8d094ca5ab202b19a",
+      "sha256": "289aaedd29cb202e5528d189b1c0b1ff013c073217c29355ca5883d9b83047ea",
       "spec_source": "锁定 commit 各 CLI 解析器；docs/cli-source-audit.md"
     },
     {

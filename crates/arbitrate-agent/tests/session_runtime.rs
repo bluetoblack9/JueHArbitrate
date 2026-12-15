@@ -298,3 +298,335 @@ async fn legacy_only_configuration_is_ignored_without_creating_new_paths() {
         );
     }
 }
+
+#[tokio::test]
+async fn rejected_new_session_leaves_no_files() {
+    use arbitrate_agent::session::SessionStartError;
+
+    for name in [
+        "unknown",
+        "agent",
+        "enter_worktree",
+        "exit_worktree",
+        "schedule_wakeup",
+        "read",
+    ] {
+        let dir = Dir::new();
+        let paths = Paths::from_root(dir.0.join("home"));
+        let store = Store::at(paths.sessions()).unwrap();
+        let session = Session::new("model", "", "", false, false).unwrap();
+        let (source, cancel) = CancelSource::new();
+        let mut builder = SessionBuilder::new(
+            &paths,
+            &dir.0,
+            Script::new(vec![]).config(),
+            Preference::Deny,
+            "date",
+        )
+        .unwrap();
+        builder.options.whitelist = name;
+        if name == "read" {
+            source.cancel();
+        }
+        let result = builder
+            .start_detailed(Storage::Create { store, session }, &cancel)
+            .await;
+        if name == "read" {
+            assert!(matches!(result, Err(SessionStartError::Cancelled)));
+        } else {
+            assert!(
+                matches!(result, Err(SessionStartError::UnknownTools(message)) if message.starts_with(&format!("-tools: unknown tool(s): {name}\navailable tools: ")))
+            );
+        }
+        assert!(
+            !paths.sessions().exists() || std::fs::read_dir(paths.sessions()).unwrap().count() == 0
+        );
+    }
+}
+
+#[tokio::test]
+async fn resumed_tool_warning_compares_sets_and_ignores_missing_metadata() {
+    for (prior, warn) in [
+        (vec!["read"], true),
+        (vec!["read", "grep", "grep"], false),
+        (vec![], false),
+    ] {
+        let dir = Dir::new();
+        let paths = Paths::from_root(dir.0.join("home"));
+        let mut session = Session::new("model", "", "", false, false).unwrap();
+        session.tools = prior.into_iter().map(str::to_owned).collect();
+        let (_, cancel) = CancelSource::new();
+        let mut builder = SessionBuilder::new(
+            &paths,
+            &dir.0,
+            Script::new(vec![]).config(),
+            Preference::Deny,
+            "date",
+        )
+        .unwrap();
+        builder.options.whitelist = "grep,read";
+        let rt = builder
+            .start(Storage::Memory(Some(session)), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            rt.diagnostics
+                .iter()
+                .any(|m| m == "tools: 工具集变了，缓存会失效一次"),
+            warn
+        );
+        rt.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn explicit_plan_overrides_a_replayed_approval() {
+    use arbitrate_core::types::{Message, ToolCall};
+    use arbitrate_tools::permission::Workflow;
+
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("home"));
+    let mut session = Session::new("model", "", "", false, false).unwrap();
+    session.messages = vec![
+        Message {
+            role: "assistant".into(),
+            tool_calls: vec![ToolCall {
+                id: "proposal".into(),
+                name: "propose".into(),
+                arguments: r#"{"steps":["first","second"]}"#.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        Message {
+            role: "tool".into(),
+            name: "propose".into(),
+            tool_call_id: "proposal".into(),
+            content: "[plan: approved]".into(),
+            ..Default::default()
+        },
+    ];
+    session.committed_message_count = session.messages.len();
+    let (_, cancel) = CancelSource::new();
+    for (explicit, expected) in [
+        (false, Workflow::PlanExecute),
+        (true, Workflow::PlanAnalyze),
+    ] {
+        let mut builder = SessionBuilder::new(
+            &paths,
+            &dir.0,
+            Script::new(vec![]).config(),
+            Preference::Deny,
+            "date",
+        )
+        .unwrap();
+        builder.explicit_plan = explicit;
+        let rt = builder
+            .start(Storage::Memory(Some(session.clone())), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(rt.bridge.policy.workflow(), expected);
+        assert!(!rt.bridge.policy.pre_approved());
+        assert_eq!(rt.bridge.plan.snapshot().0[0].text, "first");
+        rt.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn shutdown_cleans_file_checkpoints_unless_kept() {
+    for keep in [false, true] {
+        let dir = Dir::new();
+        let paths = Paths::from_root(dir.0.join("home"));
+        let store = Store::at(paths.sessions()).unwrap();
+        let session = Session::new("model", "", "", false, false).unwrap();
+        let checkpoint = Arc::new(CheckpointManager::new(CheckpointConfig {
+            root: paths.root().to_owned(),
+            session_id: session.id.clone(),
+            project_abs: dir.0.clone(),
+            cwd: dir.0.clone(),
+            keep_on_exit: keep,
+            sink: None,
+            git: None,
+            clock: None,
+        }));
+        let script = Script::new(vec![
+            vec![
+                call("w", "write", r#"{"path":"file","content":"new"}"#),
+                done("tool_calls"),
+            ],
+            answer("done"),
+        ]);
+        let mut config = script.config();
+        config.checkpoint = Some(checkpoint.clone());
+        let (_, cancel) = CancelSource::new();
+        let rt = SessionBuilder::new(&paths, &dir.0, config, Preference::Ask, "date")
+            .unwrap()
+            .start(Storage::Create { store, session }, &cancel)
+            .await
+            .unwrap();
+        run(&rt.agent, "write").await;
+        assert_eq!(std::fs::read_to_string(dir.0.join("file")).unwrap(), "new");
+        let checkpoint_dir = checkpoint.file_checkpoint_dir().unwrap();
+        assert!(checkpoint_dir.is_dir());
+        rt.shutdown().await;
+        assert_eq!(checkpoint_dir.is_dir(), keep);
+    }
+}
+
+#[tokio::test]
+async fn cancellation_in_start_hook_releases_the_writer_and_skips_creation() {
+    use arbitrate_agent::{
+        hooks::{HookFuture, Observer, SessionStartEvent},
+        session::SessionStartError,
+    };
+    use arbitrate_tools::cancel::CancelSignal;
+
+    struct CancelOnStart(CancelSource);
+    impl Observer<SessionStartEvent> for CancelOnStart {
+        fn observe<'a>(
+            &'a self,
+            _: &'a SessionStartEvent,
+            _: Option<&'a CancelSignal>,
+        ) -> HookFuture<'a, ()> {
+            Box::pin(async { self.0.cancel() })
+        }
+    }
+
+    for resume in [false, true] {
+        let dir = Dir::new();
+        let paths = Paths::from_root(dir.0.join("home"));
+        let store = Store::at(paths.sessions()).unwrap();
+        let session = Session::new("model", "", "", false, false).unwrap();
+        let id = session.id.clone();
+        let storage = if resume {
+            Storage::Save(store.create(session).unwrap())
+        } else {
+            Storage::Create {
+                store: store.clone(),
+                session,
+            }
+        };
+        let (source, cancel) = CancelSource::new();
+        let mut config = Script::new(vec![]).config();
+        config
+            .hooks
+            .register_session_start("cancel", Arc::new(CancelOnStart(source)));
+        let result = SessionBuilder::new(&paths, &dir.0, config, Preference::Deny, "date")
+            .unwrap()
+            .start_detailed(storage, &cancel)
+            .await;
+        assert!(matches!(result, Err(SessionStartError::Cancelled)));
+        if resume {
+            assert!(store.open_for_resume(&id).is_ok());
+        } else {
+            assert!(!paths.sessions().exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn checkpoint_cleanup_reports_warning_before_releasing_the_writer() {
+    use arbitrate_state::{checkpoint::CheckpointSink, session::SessionError};
+
+    struct Warnings {
+        store: Store,
+        id: String,
+        messages: Mutex<Vec<String>>,
+    }
+    impl CheckpointSink for Warnings {
+        fn warn(&self, message: &str) {
+            assert!(matches!(
+                self.store.open_for_resume(&self.id),
+                Err(SessionError::Locked { .. })
+            ));
+            self.messages.lock().unwrap().push(message.into());
+        }
+    }
+
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("home"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let session = Session::new("model", "", "", false, false).unwrap();
+    let id = session.id.clone();
+    let warnings = Arc::new(Warnings {
+        store: store.clone(),
+        id: id.clone(),
+        messages: Mutex::default(),
+    });
+    let checkpoint = Arc::new(CheckpointManager::new(CheckpointConfig {
+        root: paths.root().to_owned(),
+        session_id: id.clone(),
+        project_abs: dir.0.clone(),
+        cwd: dir.0.clone(),
+        keep_on_exit: false,
+        sink: Some(warnings.clone()),
+        git: None,
+        clock: None,
+    }));
+    let invalid_dir = checkpoint.file_checkpoint_dir().unwrap();
+    std::fs::create_dir_all(invalid_dir.parent().unwrap()).unwrap();
+    std::fs::write(&invalid_dir, "invalid checkpoint directory").unwrap();
+    let mut config = Script::new(vec![]).config();
+    config.checkpoint = Some(checkpoint);
+    let (_, cancel) = CancelSource::new();
+    let runtime = SessionBuilder::new(&paths, &dir.0, config, Preference::Deny, "date")
+        .unwrap()
+        .start(
+            Storage::Create {
+                store: store.clone(),
+                session,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let shutdown = runtime.shutdown().await;
+    assert!(shutdown.is_empty(), "{shutdown:?}");
+    assert!(warnings.messages.lock().unwrap()[0].contains("checkpoint session cleanup"));
+    assert!(store.open_for_resume(&id).is_ok());
+}
+
+#[tokio::test]
+async fn cancelled_hook_approval_stops_before_mcp_approval() {
+    use arbitrate_agent::{hooksconfig::TrustPreview, session::SessionStartError};
+    use arbitrate_core::paths::{canonical_project_root, project_hooks_toml, project_mcp_json};
+
+    let dir = Dir::new();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    let paths = Paths::from_root(cwd.join("home"));
+    let hooks = project_hooks_toml(&cwd);
+    std::fs::create_dir_all(hooks.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hooks,
+        "[[session_start]]\nname = 'fixture'\ncommand = 'true'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project_mcp_json(&cwd),
+        r#"{"mcpServers":{"fixture":{"command":"unused"}}}"#,
+    )
+    .unwrap();
+
+    let store = Store::at(paths.sessions()).unwrap();
+    let session = Session::new("model", "", "", false, false).unwrap();
+    let (source, cancel) = CancelSource::new();
+    let mut approve = |preview: TrustPreview<'_>| {
+        assert_eq!(preview.path, hooks);
+        source.cancel();
+        false
+    };
+    let mut builder = SessionBuilder::new(
+        &paths,
+        &cwd,
+        Script::new(vec![]).config(),
+        Preference::Deny,
+        "date",
+    )
+    .unwrap();
+    builder.approve = Some(&mut approve);
+    let result = builder
+        .start_detailed(Storage::Create { store, session }, &cancel)
+        .await;
+    assert!(matches!(result, Err(SessionStartError::Cancelled)));
+    assert!(!paths.sessions().exists());
+}

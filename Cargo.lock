@@ -23,9 +23,13 @@ version = "0.1.0"
 dependencies = [
  "arbitrate-agent",
  "arbitrate-core",
+ "arbitrate-deepseek",
  "arbitrate-llm",
  "arbitrate-state",
+ "arbitrate-surfaces",
  "arbitrate-tools",
+ "base64 0.22.1",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

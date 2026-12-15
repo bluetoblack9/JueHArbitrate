@@ -239,3 +239,274 @@ fn subcommand_inventory_covers_all_canonical_entries() {
             .is_empty()
     );
 }
+
+#[test]
+fn binary_help_obeys_fixture_scan_cases_and_streams() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(&support::load_fixture("cli-contract.json")).unwrap();
+    let temp = support::TempRoot::new("cli-help");
+    for case in fixture["dispatch"]["help_scan_cases"].as_array().unwrap() {
+        let args = case["argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap());
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+            .env_clear()
+            .env("SEEK_HOME", temp.path.join("home"))
+            .current_dir(&temp.path)
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        if case["requested"] == true {
+            assert_eq!(result.status.code(), Some(0), "{case}");
+            assert!(result.stderr.is_empty(), "{case}");
+            assert!(stdout.contains("arbitrate 0.1.0"), "{case}");
+            for flag in EXPECTED_FLAGS {
+                assert!(
+                    stdout
+                        .lines()
+                        .any(|line| line.split_whitespace().next() == Some(&format!("-{flag}"))),
+                    "{case}: missing -{flag}"
+                );
+            }
+        } else {
+            assert!(!stdout.contains("Usage:"), "{case}");
+            assert!(
+                !String::from_utf8(result.stderr).unwrap().contains("Usage:"),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn parser_help_and_parse_error_have_distinct_stderr_contracts() {
+    for (arg, code, diagnostic) in [
+        ("-help", 0, None),
+        ("--h", 0, None),
+        (
+            "-unknown",
+            2,
+            Some("flag provided but not defined: -unknown"),
+        ),
+        (
+            "-max-turns=09",
+            2,
+            Some("invalid value \"09\" for flag -max-turns"),
+        ),
+        (
+            "-rpc=yes",
+            2,
+            Some("invalid boolean value \"yes\" for -rpc"),
+        ),
+        ("-p", 2, Some("flag needs an argument: -p")),
+        ("---theme", 2, Some("bad flag syntax: ---theme")),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+            .arg(arg)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{arg}");
+        assert!(output.stdout.is_empty(), "{arg}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("Usage:"), "{stderr}");
+        if let Some(diagnostic) = diagnostic {
+            assert!(stderr.starts_with(diagnostic), "{stderr}");
+        } else {
+            assert!(stderr.starts_with("arbitrate 0.1.0"), "{stderr}");
+        }
+    }
+}
+
+#[test]
+fn parser_preserves_go_boolean_and_positional_semantics() {
+    use arbitrate::cli::args::{FlagKind, FlagParser};
+    let specs = [("enabled", FlagKind::Bool), ("name", FlagKind::String)];
+    let parse = |args: &[&str]| {
+        FlagParser::parse(
+            &args.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            &specs,
+        )
+        .unwrap()
+    };
+    let parsed = parse(&[
+        "--name",
+        "first",
+        "-name=last",
+        "--enabled",
+        "false",
+        "--name=ignored",
+    ]);
+    assert_eq!(parsed.string("name"), Some("last"));
+    assert_eq!(parsed.bool("enabled"), Some(true));
+    assert_eq!(parsed.positional, ["false", "--name=ignored"]);
+    let parsed = parse(&["--enabled=False", "--", "-name", "literal"]);
+    assert_eq!(parsed.bool("enabled"), Some(false));
+    assert!(parsed.explicit("enabled"));
+    assert!(!parsed.explicit("name"));
+    assert_eq!(parsed.positional, ["-name", "literal"]);
+    let parsed = parse(&["-", "--enabled"]);
+    assert_eq!(parsed.positional, ["-", "--enabled"]);
+}
+
+#[test]
+fn parser_accepts_go_signed_base_zero_integers() {
+    use arbitrate::cli::args::{FlagKind, FlagParser};
+    for (input, expected) in [
+        ("-1", Some(-1)),
+        ("+10", Some(10)),
+        ("010", Some(8)),
+        ("0_10", Some(8)),
+        ("-0o10", Some(-8)),
+        ("0x_2a", Some(42)),
+        ("0B1_010", Some(10)),
+        ("-0x8000000000000000", Some(i64::MIN)),
+        ("9223372036854775807", Some(i64::MAX)),
+        ("_1", None),
+        ("1__0", None),
+        ("0x_", None),
+        ("0b2", None),
+        ("08", None),
+        ("9223372036854775808", None),
+        ("-9223372036854775809", None),
+    ] {
+        let result = FlagParser::parse(&["-n".into(), input.into()], &[("n", FlagKind::Int)]);
+        match expected {
+            Some(expected) => assert_eq!(result.unwrap().int("n"), Some(expected), "{input}"),
+            None => assert!(result.is_err(), "{input}"),
+        }
+    }
+}
+
+#[test]
+fn export_option_reordering_keeps_values_and_bare_dash_attached() {
+    use arbitrate::cli::args::{FlagKind, FlagParser, flags_first};
+    let args = ["id", "--o", "-literal", "--test", "-"].map(str::to_owned);
+    let options = flags_first(&args, &["o"]);
+    let parsed = FlagParser::parse(
+        &options,
+        &[("o", FlagKind::String), ("test", FlagKind::Bool)],
+    )
+    .unwrap();
+    assert_eq!(parsed.string("o"), Some("-literal"));
+    assert_eq!(parsed.bool("test"), Some(true));
+    assert_eq!(parsed.positional, ["id", "-"]);
+}
+
+#[test]
+fn declared_defaults_and_all_flag_names_match_contract_fixture() {
+    use arbitrate::cli::args::Flags;
+    fn fields(flags: &Flags) -> [serde_json::Value; 32] {
+        let f = flags;
+        [
+            serde_json::json!(f.prompt),
+            serde_json::json!(f.model),
+            serde_json::json!(f.max_turns),
+            serde_json::json!(f.max_tokens),
+            serde_json::json!(f.auto_continue),
+            serde_json::json!(f.yolo),
+            serde_json::json!(f.plan),
+            serde_json::json!(f.json),
+            serde_json::json!(f.resume),
+            serde_json::json!(f.cont),
+            serde_json::json!(f.no_save),
+            serde_json::json!(f.no_suggest),
+            serde_json::json!(f.no_cron_tick),
+            serde_json::json!(f.list),
+            serde_json::json!(f.no_project_md),
+            serde_json::json!(f.provider),
+            serde_json::json!(f.base_url),
+            serde_json::json!(f.provider_name),
+            serde_json::json!(f.theme),
+            serde_json::json!(f.rpc),
+            serde_json::json!(f.benchmark),
+            serde_json::json!(f.benchmark_out),
+            serde_json::json!(f.version),
+            serde_json::json!(f.upgrade),
+            serde_json::json!(f.upgrade_force),
+            serde_json::json!(f.upgrade_dry_run),
+            serde_json::json!(f.upgrade_check),
+            serde_json::json!(f.install),
+            serde_json::json!(f.dream),
+            serde_json::json!(f.dream_write),
+            serde_json::json!(f.keep_checkpoints),
+            serde_json::json!(f.tools),
+        ]
+    }
+
+    let fixture: serde_json::Value =
+        serde_json::from_str(&support::load_fixture("cli-contract.json")).unwrap();
+    let defaults = Flags::parse(&[]).unwrap();
+    let default_fields = fields(&defaults);
+    for (index, spec) in fixture["flags"].as_array().unwrap().iter().enumerate() {
+        let name = spec["name"].as_str().unwrap();
+        assert_eq!(default_fields[index], spec["default"], "{name}");
+        assert!(!defaults.explicit(name));
+        let (raw, expected) = match spec["type"].as_str().unwrap() {
+            "bool" => ("True", serde_json::json!(true)),
+            "int" => ("0x2A", serde_json::json!(42)),
+            "string" => ("test", serde_json::json!("test")),
+            _ => panic!("unknown fixture type"),
+        };
+        let parsed = Flags::parse(&[format!("--{name}={raw}")]).unwrap();
+        assert_eq!(fields(&parsed)[index], expected, "{name}");
+        assert!(parsed.explicit(name));
+    }
+}
+
+#[test]
+fn binary_executes_m2_leaf_help_and_unconditional_fixture_examples() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(&support::load_fixture("cli-subcommands.json")).unwrap();
+    let check = |args: &[&str], expected: &serde_json::Value| {
+        let root = support::TempRoot::new("leaf-contract");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+            .current_dir(root.project("cwd"))
+            .env_clear()
+            .env("SEEK_HOME", root.path.join("home"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code().map(i64::from),
+            expected["exit_code"].as_i64(),
+            "{args:?}: {out:?}"
+        );
+        if expected["stream"] == "stderr" {
+            assert!(
+                out.stdout.is_empty() && !out.stderr.is_empty(),
+                "{args:?}: {out:?}"
+            );
+        }
+    };
+    for entry in fixture["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["owner"] == "M2")
+    {
+        let name = entry["command"].as_str().unwrap();
+        let mut args: Vec<_> = name.split_whitespace().collect();
+        if matches!(name, "skill create" | "memory add") {
+            args.push("fixture");
+        }
+        args.push("-h");
+        check(&args, &entry["help"]);
+        for case in entry["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|case| case["preconditions"] == "none")
+        {
+            let args = case["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap())
+                .collect::<Vec<_>>();
+            check(&args, case);
+        }
+    }
+}

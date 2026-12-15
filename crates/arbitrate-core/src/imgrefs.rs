@@ -36,6 +36,11 @@ fn clean_token(mut tok: &str) -> String {
 
 /// 有序去重返回 text 中引用现存 regular 图片文件的 token。@ 前缀剥离。
 pub fn detect(text: &str) -> Vec<String> {
+    detect_with(text, |p| std::path::Path::new(p).is_file())
+}
+
+/// Detect references relative to the host's project directory.
+pub fn detect_with(text: &str, mut is_file: impl FnMut(&str) -> bool) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for tok in text.split_whitespace() {
@@ -47,11 +52,17 @@ pub fn detect(text: &str) -> Vec<String> {
             continue;
         }
         // stat 门：不是真实 regular 文件 → 不是图片引用
-        if !std::fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false) {
+        if !is_file(&p) {
             continue;
         }
         seen.insert(p.clone());
         out.push(p);
     }
     out
+}
+
+#[test]
+fn image_references_use_callers_directory() {
+    let found = detect_with("@pic.png pic.png x.gif not.txt", |p| p == "pic.png");
+    assert_eq!(found, ["pic.png"]);
 }

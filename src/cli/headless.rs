@@ -1,0 +1,667 @@
+use super::{
+    args::Flags,
+    catalog::Refresh,
+    fetchers::{GitSubprocessFetcher, HttpTarballFetcher},
+    json_out,
+    provider::{self, BuiltProvider},
+    resume, setup, trust, vision,
+};
+use arbitrate_agent::{
+    AgentConfig, Event, Lane,
+    hooksconfig::TrustPreview,
+    memory_hook,
+    session::{SessionBuilder, SessionStartError, Storage},
+};
+use arbitrate_core::{
+    config::{self, Config},
+    paths::{Paths, canonical_project_root},
+    pricing, projectmd,
+    types::format_hit_ratio,
+};
+use arbitrate_llm::opencatalog::CatalogClient;
+use arbitrate_state::{
+    atomic::{format_rfc3339_utc, unix_now_secs},
+    checkpoint::{CheckpointConfig, CheckpointManager, CheckpointSink},
+    memory::ProjectMemory,
+    session::{Session, Store},
+    skill,
+    skillstats::StatsWriter,
+    soul::Soul,
+};
+use arbitrate_tools::{
+    cancel::{CancelSignal, CancelSource},
+    permission::{Preference, Workflow},
+    tools::{skill::Env, webfetch::WebFetchOptions},
+};
+use serde_json::json;
+use std::{
+    io::{self, IsTerminal, Write},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+fn enabled(name: &str) -> bool {
+    env(name).is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+fn describe(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+#[derive(Default)]
+struct Warnings(Mutex<Vec<String>>);
+impl CheckpointSink for Warnings {
+    fn warn(&self, msg: &str) {
+        self.0.lock().unwrap().push(msg.into())
+    }
+}
+
+/// Overrides for embedded hosts. Production uses the selected provider's endpoint.
+#[derive(Default)]
+pub struct Host {
+    pub endpoint: Option<reqwest::Url>,
+    pub catalog: Option<CatalogClient>,
+    pub terminal: Option<bool>,
+}
+
+pub async fn run(flags: Flags) -> i32 {
+    // The synchronous project approval callback may be waiting for stdin.
+    // Run the signal driver independently of the current-thread agent runtime.
+    let (source, _) = CancelSource::new();
+    let source = Arc::new(source);
+    let watcher = source.clone();
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let thread = std::thread::spawn(move || -> io::Result<()> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async move {
+            #[cfg(unix)]
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            #[cfg(unix)]
+            let mut interrupt =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+            #[cfg(windows)]
+            let mut interrupt = tokio::signal::windows::ctrl_c()?;
+            let _ = ready.send(());
+            #[cfg(unix)]
+            tokio::select! {
+                _ = interrupt.recv() => watcher.cancel(),
+                _ = term.recv() => watcher.cancel(),
+                _ = done => {}
+            }
+            #[cfg(windows)]
+            tokio::select! {
+                _ = interrupt.recv() => watcher.cancel(),
+                _ = done => {}
+            }
+            Ok(())
+        })
+    });
+    let code = if started.recv().is_ok() {
+        run_with(flags, Host::default(), &source).await
+    } else {
+        1
+    };
+    let _ = stop.send(());
+    match thread.join() {
+        Ok(Ok(())) => code,
+        Ok(Err(e)) => super::fail(e),
+        Err(_) => super::fail("signal listener failed"),
+    }
+}
+
+pub async fn run_with(flags: Flags, host: Host, source: &CancelSource) -> i32 {
+    let cancel = &source.signal();
+    let tty = host.terminal.unwrap_or_else(|| io::stdin().is_terminal());
+    let paths = match Paths::resolve() {
+        Ok(p) => p,
+        Err(e) => return super::fail(e),
+    };
+    let path = paths.root().join(config::FILENAME);
+    let cfg = config::load_from(&path);
+    if !super::uses_headless(&flags, tty) {
+        if !flags.no_save
+            && flags.provider.is_empty()
+            && cfg.as_ref().is_ok_and(|c| setup::needed(c, &env))
+        {
+            let read = || {
+                trust::input(cancel, true)
+                    .ok()
+                    .filter(|line| !line.is_empty())
+            };
+            if let Err(e) = setup::wizard(&path, read, &mut io::stderr(), setup::ping).await {
+                return super::fail(e);
+            }
+        }
+        return super::fail("interactive TUI is not yet implemented");
+    }
+    let cfg = cfg.unwrap_or_default();
+    let mut built = match provider::build(&flags, &cfg, &env, host.endpoint) {
+        Ok(b) => b,
+        Err(e) => return super::fail(e),
+    };
+    let refresh = Refresh::start(
+        &paths,
+        built.catalog_key.take(),
+        !flags.no_save,
+        host.catalog,
+    );
+    let result = execute(flags, tty, &paths, cfg, built, source, cancel).await;
+    if let Some(task) = refresh {
+        task.finish().await;
+    }
+    match result {
+        Ok(code) => code,
+        Err(e) => super::fail(e),
+    }
+}
+
+fn storage(flags: &mut Flags, default: &str, cwd: &Path) -> Result<(Storage, String), String> {
+    let store = Store::resolve().map_err(describe)?;
+    let id =
+        if !flags.resume.is_empty() {
+            Some(flags.resume.clone())
+        } else if flags.cont {
+            Some(store.latest_id().map_err(describe)?.ok_or_else(|| {
+                format!("continue: no saved sessions in {}", store.dir().display())
+            })?)
+        } else {
+            None
+        };
+    let mut effort = String::from("max");
+    let resumed = if let Some(id) = id {
+        let (storage, warnings) =
+            resume::resume(&store, &id, !flags.no_save).map_err(|e| format!("resume {id}: {e}"))?;
+        for warning in warnings {
+            eprintln!("{warning}")
+        }
+        let loaded = match &storage {
+            Storage::Save(w) => w.session(),
+            Storage::Memory(Some(s)) => s,
+            _ => return Err("missing resumed session".into()),
+        };
+        if flags.model.is_empty() {
+            flags.model.clone_from(&loaded.model)
+        }
+        flags.yolo |= loaded.yolo;
+        flags.plan |= loaded.plan;
+        effort.clone_from(&loaded.effort);
+        Some(storage)
+    } else {
+        None
+    };
+    if flags.model.is_empty() {
+        flags.model = default.into()
+    }
+    let storage = if let Some(s) = resumed {
+        s
+    } else if flags.no_save {
+        Storage::Memory(None)
+    } else {
+        let mut session = Session::new(
+            &flags.model,
+            &cwd.to_string_lossy(),
+            "",
+            flags.yolo,
+            flags.plan,
+        )
+        .map_err(describe)?;
+        session.effort.clone_from(&effort);
+        Storage::Create { store, session }
+    };
+    Ok((storage, effort))
+}
+
+fn attach_context(builder: &mut SessionBuilder<'_>, cwd: &Path, flags: &Flags, cfg: &Config) {
+    let paths = builder.paths;
+    if !flags.no_project_md {
+        match projectmd::load(&cwd.to_string_lossy()) {
+            Ok(instructions) => {
+                if instructions.truncate {
+                    eprintln!(
+                        "project-md: truncated {} ({} bytes)",
+                        instructions.path, instructions.bytes
+                    )
+                }
+                builder.project_section = instructions.section();
+            }
+            Err(err) => eprintln!("project-md: {err}"),
+        }
+    }
+    let (skills, stats) = skill::load(&skill::LoadOptions {
+        project_dir: Some(cwd.to_owned()),
+        user_skills_dir: Some(paths.user_skills()),
+    });
+    for error in stats.errors {
+        eprintln!("skills: {error}")
+    }
+    builder.skills = Arc::new(skills);
+    let project = if flags.no_save {
+        ProjectMemory::load_read_only(paths, cwd)
+    } else {
+        ProjectMemory::load_or_create(paths, cwd, unix_now_secs()).map(Some)
+    };
+    match project {
+        Ok(p) => builder.memory.project = p.map(Arc::new),
+        Err(err) => eprintln!("memory: {err}"),
+    }
+    match Soul::load_from_paths(paths) {
+        Ok(s) => builder.memory.soul = Some(Arc::new(s)),
+        Err(err) => eprintln!("soul: {err}"),
+    }
+    builder.memory.observe_max =
+        memory_hook::observe_max_from(env(memory_hook::ENV_OBSERVE_MAX).as_deref());
+    builder.memory.auto_distill =
+        memory_hook::auto_distill_enabled_from(env(memory_hook::ENV_AUTO_DISTILL).as_deref());
+    builder.options.auto_distill = builder.memory.auto_distill;
+    builder.options.read_max_lines = cfg.read_max_limit().try_into().unwrap_or(usize::MAX);
+    builder.options.read_whole_bytes = cfg.read_whole_read_bytes().try_into().unwrap_or(u64::MAX);
+    builder.options.webfetch = (!enabled("SEEK_NO_WEBFETCH")).then(|| WebFetchOptions {
+        allow_http: enabled("SEEK_WEBFETCH_ALLOW_HTTP"),
+        ..Default::default()
+    });
+    builder.options.web_search = !enabled("SEEK_NO_WEBSEARCH");
+    builder.skill_install.tarball_fetcher = Some(Arc::new(HttpTarballFetcher::default()));
+    builder.skill_install.git_fetcher = Some(Arc::new(GitSubprocessFetcher));
+    builder
+        .bash
+        .env_passthrough
+        .clone_from(&cfg.bash_env_passthrough);
+}
+
+fn attach_writers(
+    builder: &mut SessionBuilder<'_>,
+    storage: &Storage,
+    cwd: &Path,
+    keep: bool,
+    label: String,
+    warnings: Arc<Warnings>,
+) {
+    let id = match storage {
+        Storage::Create { session, .. } => session.id.clone(),
+        Storage::Save(w) => w.id().to_owned(),
+        Storage::Memory(_) => return,
+    };
+    let paths = builder.paths;
+    builder.config.checkpoint = Some(Arc::new(CheckpointManager::new(CheckpointConfig {
+        root: paths.root().to_owned(),
+        session_id: id.clone(),
+        project_abs: cwd.to_owned(),
+        cwd: cwd.to_owned(),
+        keep_on_exit: keep,
+        sink: Some(warnings),
+        git: None,
+        clock: None,
+    })));
+    let model = builder.config.model.clone();
+    let project_id = builder
+        .memory
+        .project
+        .as_ref()
+        .map(|p| p.id().to_owned())
+        .unwrap_or_default();
+    builder.skill_stats = Some((
+        Arc::new(StatsWriter::new(paths.user_skill_stats())),
+        Arc::new(move || Env {
+            ts: unix_now_secs(),
+            session_id: id.clone(),
+            model: model.clone(),
+            provider: label.clone(),
+            project_id: project_id.clone(),
+        }),
+    ));
+}
+
+async fn execute(
+    mut flags: Flags,
+    tty: bool,
+    paths: &Paths,
+    cfg: Config,
+    built: BuiltProvider,
+    source: &CancelSource,
+    cancel: &CancelSignal,
+) -> Result<i32, String> {
+    let cwd =
+        canonical_project_root(&std::env::current_dir().map_err(describe)?).map_err(describe)?;
+    let explicit_plan = flags.plan;
+    let (storage, effort) = storage(&mut flags, built.model, &cwd)?;
+    if flags.prompt.is_empty() && !tty {
+        flags.prompt = trust::input(cancel, false).map_err(describe)?
+    }
+    if flags.prompt.is_empty() {
+        return Err("empty prompt (pass -p or pipe text on stdin)".into());
+    }
+    let suggest =
+        !flags.no_suggest && cfg.suggest_reply_enabled() && matches!(built.lane, Lane::DeepSeek(_));
+    let mut config = AgentConfig::new(built.lane, &flags.model);
+    config.effort = effort;
+    config.suggest = suggest;
+    config.max_turns = flags.max_turns;
+    config.max_tokens = flags.max_tokens;
+    config.auto_continue = flags.auto_continue;
+    config.safety_level = cfg.safety_check_level().into();
+    let pref = if flags.yolo {
+        Preference::Yolo
+    } else {
+        Preference::Deny
+    };
+    let warnings = Arc::new(Warnings::default());
+    let mut approve = |preview: TrustPreview<'_>| trust::approve(preview, cancel);
+    let mut builder = SessionBuilder::new(
+        paths,
+        &cwd,
+        config,
+        pref,
+        &format_rfc3339_utc(unix_now_secs())[..10],
+    )?;
+    if flags.plan {
+        builder.policy.set_workflow(Workflow::PlanAnalyze)
+    }
+    builder.explicit_plan = explicit_plan;
+    builder.options.whitelist = &flags.tools;
+    if tty && !flags.json && !flags.no_save {
+        builder.approve = Some(&mut approve)
+    }
+    attach_context(&mut builder, &cwd, &flags, &cfg);
+    attach_writers(
+        &mut builder,
+        &storage,
+        &cwd,
+        flags.keep_checkpoints,
+        built.label,
+        warnings.clone(),
+    );
+    let mut runtime = match builder.start_detailed(storage, cancel).await {
+        Ok(runtime) => runtime,
+        Err(SessionStartError::UnknownTools(e)) => {
+            eprintln!("{e}");
+            return Ok(2);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    for message in &runtime.diagnostics {
+        eprintln!("{message}")
+    }
+    let dir = paths.project_assets(&cwd);
+    let (text, images) = vision::route(
+        &cwd,
+        (!flags.no_save).then_some(dir.as_path()),
+        &flags.model,
+        &flags.prompt,
+    );
+    let (text, files) = runtime.router.route(cancel, &text).await;
+    let result = drive(
+        io::stdout(),
+        runtime.agent.model(),
+        &runtime.id,
+        &runtime.tracker,
+        &flags,
+        source,
+        || {
+            runtime
+                .agent
+                .prompt_files(&text, images, files, cancel.clone())
+        },
+    )
+    .await;
+    runtime.agent.wait_idle().await;
+    if result.is_ok() && suggest && !cancel.is_cancelled() {
+        let (deadline, child) = cancel.child();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            deadline.cancel()
+        });
+        if let Err(e) = runtime.agent.predict_next(&child).await {
+            eprintln!("suggest: {e}")
+        }
+        timer.abort();
+    }
+    for warning in runtime.shutdown().await {
+        eprintln!("{warning}")
+    }
+    for warning in warnings.0.lock().unwrap().drain(..) {
+        eprintln!("{warning}")
+    }
+    result.map(|()| 0)
+}
+
+fn progress(out: &mut impl Write, event: &Event) -> io::Result<()> {
+    match event {
+        Event::MessageDelta {
+            reasoning: true,
+            delta,
+        } => eprint!("\x1b[2m{delta}\x1b[0m"),
+        Event::MessageDelta { delta, .. } => {
+            out.write_all(delta.as_bytes())?;
+            out.flush()?;
+        }
+        Event::ToolExecStart { name, args, .. } => {
+            let mut size = args.len().min(200);
+            while !args.is_char_boundary(size) {
+                size -= 1
+            }
+            let suffix = if size < args.len() { "…" } else { "" };
+            eprintln!("\n\x1b[36m[tool] → {name} {}{suffix}\x1b[0m", &args[..size]);
+        }
+        Event::ToolExecEnd {
+            name,
+            err: Some(err),
+            ..
+        } => eprintln!("\x1b[31m[tool] ← {name} ERROR: {err}\x1b[0m"),
+        Event::ToolExecEnd { name, result, .. } => {
+            eprintln!("\x1b[36m[tool] ← {name} ({} bytes)\x1b[0m", result.len())
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arbitrate_core::cache::Tracker;
+    use tokio::sync::mpsc;
+    #[tokio::test]
+    async fn prompt_failure_and_missing_terminal_have_one_error_after_start() {
+        for fail in [true, false] {
+            let mut out = Vec::new();
+            let flags = Flags::parse(&["-json".into()]).unwrap();
+            let (source, _) = CancelSource::new();
+            let result = drive(
+                &mut out,
+                "model",
+                "id",
+                &Tracker::new(),
+                &flags,
+                &source,
+                || {
+                    if fail {
+                        Err("failed".into())
+                    } else {
+                        Ok(mpsc::channel(1).1)
+                    }
+                },
+            )
+            .await;
+            let lines = std::str::from_utf8(&out)
+                .unwrap()
+                .lines()
+                .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                lines,
+                [
+                    json!({"type":"agent_start","model":"model"}),
+                    json!({"type":"error","error":result.unwrap_err()})
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn broken_stdout_cancels_without_abandoning_the_bounded_receiver() {
+        struct BrokenAfterStart(bool);
+        impl Write for BrokenAfterStart {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            }
+        }
+        let (source, signal) = CancelSource::new();
+        let flags = Flags::parse(&["-json".into()]).unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        let producer = tokio::spawn(async move {
+            tx.send(Event::TurnStart { index: 0 }).await.unwrap();
+            signal.cancelled().await;
+            for index in 1..4 {
+                tx.send(Event::TurnStart { index }).await.unwrap();
+            }
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            drive(
+                BrokenAfterStart(false),
+                "model",
+                "id",
+                &Tracker::new(),
+                &flags,
+                &source,
+                || Ok(rx),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().starts_with("stdout:"));
+        producer.await.unwrap();
+    }
+}
+
+async fn drive(
+    mut out: impl Write,
+    model: &str,
+    id: &str,
+    tracker: &arbitrate_core::cache::Tracker,
+    flags: &Flags,
+    source: &CancelSource,
+    start: impl FnOnce() -> Result<tokio::sync::mpsc::Receiver<Event>, String>,
+) -> Result<(), String> {
+    let now = unix_now_secs();
+    let tier = pricing::tier_label(pricing::current_tier(now));
+    let session = (!flags.no_save).then_some(id);
+    let output_failed = |error: io::Error| {
+        source.cancel();
+        format!("stdout: {error}")
+    };
+    if flags.json {
+        json_out::emit(&mut out, json!({"type":"agent_start","model":model}))
+            .map_err(output_failed)?;
+    } else {
+        let (next, when) = pricing::next_transition(now);
+        let at = format_rfc3339_utc(when + 8 * 3600);
+        eprintln!(
+            "\x1b[2mtier: {tier} → next {} at {} CST\x1b[0m",
+            pricing::tier_label(next),
+            at[..16].replace('T', " ")
+        );
+    }
+    let before = Instant::now();
+    let mut first = None;
+    let mut terminal = None;
+    let mut failure = None;
+    match start() {
+        Err(err) => failure = Some(err),
+        Ok(mut events) => {
+            // Continue draining on every failure so the producer can commit and shut down.
+            while let Some(event) = events.recv().await {
+                if failure.is_some() || terminal.is_some() {
+                    continue;
+                }
+                match &event {
+                    Event::ErrorEvent { err } => {
+                        failure = Some(err.to_string());
+                        continue;
+                    }
+                    Event::AgentEnd {
+                        turns, tool_calls, ..
+                    } => terminal = Some((*turns, *tool_calls)),
+                    Event::MessageDelta { .. } => {
+                        first.get_or_insert_with(|| before.elapsed());
+                    }
+                    _ => {}
+                }
+                let written = if flags.json {
+                    json_out::project(&event, tracker.cumulative(), session)
+                        .map_or(Ok(()), |row| json_out::emit(&mut out, row))
+                } else {
+                    progress(&mut out, &event)
+                };
+                if let Err(error) = written {
+                    let message = output_failed(error);
+                    while events.recv().await.is_some() {}
+                    return Err(message);
+                }
+            }
+        }
+    }
+    if !flags.json {
+        writeln!(out)
+            .and_then(|_| out.flush())
+            .map_err(output_failed)?;
+    }
+    let Some((turns, calls)) = terminal else {
+        let error =
+            failure.unwrap_or_else(|| "agent stream closed without a terminal event".into());
+        if flags.json {
+            json_out::emit(&mut out, json!({"type":"error","error":error}))
+                .map_err(output_failed)?;
+        }
+        return Err(error);
+    };
+    if !flags.json {
+        let usage = tracker.cumulative();
+        eprintln!("\n--- arbitrate stats ---");
+        eprintln!(
+            "yolo:         {}\nplan:         {}\nmodel:        {}\ntier:         {tier}",
+            flags.yolo, flags.plan, model
+        );
+        eprintln!("turns:        {turns}\ntool calls:   {calls}");
+        eprintln!(
+            "ttfb:         {}ms\nelapsed:      {}ms",
+            first.unwrap_or_default().as_millis(),
+            before.elapsed().as_millis()
+        );
+        eprintln!(
+            "prompt tok:   {} (cache hit {} / miss {}, ratio {})",
+            usage.prompt_tokens,
+            usage.prompt_cache_hit_tokens,
+            usage.prompt_cache_miss_tokens,
+            format_hit_ratio(&usage)
+        );
+        eprintln!("completion:   {} tok", usage.completion_tokens);
+        eprintln!(
+            "est. cost:    {} (saved ~{} input tok via cache)",
+            pricing::format_cost(tracker.cumulative_cost()),
+            tracker.saved_tokens()
+        );
+        if let Some(id) = session {
+            eprintln!("session:      {id} (--resume to continue)")
+        }
+    }
+    Ok(())
+}

@@ -547,6 +547,25 @@ impl SessionWriter {
         dropped
     }
 
+    /// Stages repaired history while retaining the old commit boundary until the
+    /// next atomic save. Rejects writers with pending changes or interrupted appends.
+    pub fn replace_committed_messages(
+        &mut self,
+        messages: Vec<Message>,
+    ) -> Result<(), SessionError> {
+        if self.needs_rewrite || self.session.messages.len() != self.session.committed_message_count
+        {
+            return Err(SessionError::AppendRecoveryRequired {
+                id: self.bound_id.clone(),
+            });
+        }
+        if self.session.messages != messages {
+            self.session.messages = messages;
+            self.needs_rewrite = true;
+        }
+        Ok(())
+    }
+
     /// Reopens the bound JSONL file in append mode, writes and flushes `msg` as a single line,
     /// and pushes it into memory without advancing `committed_message_count`.
     pub fn append_message(&mut self, msg: Message) -> Result<(), SessionError> {

@@ -1,31 +1,199 @@
+mod support;
+
 use std::process::Command;
+use support::TempRoot;
 
 #[test]
-fn scaffold_binary_prints_version() {
-    let out = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
-        "arbitrate 0.1.0"
-    );
-}
-
-#[test]
-fn scaffold_rejects_unimplemented_entries() {
-    for args in [
-        vec!["serve"],
-        vec!["-p", "hello"],
-        vec!["-install"],
-        vec!["-version"],
+fn version_and_short_circuit_priority() {
+    for (args, code, stdout, stderr) in [
+        (
+            &["-version", "-upgrade", "-install", "-theme=invalid", "goal"][..],
+            0,
+            "arbitrate 0.1.0\n",
+            "",
+        ),
+        (&["-version", "goal"], 0, "arbitrate 0.1.0\n", ""),
+        (
+            &["-version", "-yolo", "-plan"],
+            1,
+            "",
+            "arbitrate: --yolo and --plan are mutually exclusive\n",
+        ),
+        (
+            &["-upgrade-force", "-upgrade-check", "-install"],
+            1,
+            "",
+            "arbitrate: -upgrade: not yet implemented\n",
+        ),
+        (
+            &["-upgrade-dry-run"],
+            1,
+            "",
+            "arbitrate: -upgrade: not yet implemented\n",
+        ),
+        (
+            &["-upgrade-check", "-install"],
+            1,
+            "",
+            "arbitrate: -upgrade-check: not yet implemented\n",
+        ),
+        (
+            &["-theme=invalid", "-list"],
+            1,
+            "",
+            "arbitrate: --theme must be auto, dark, or light (got \"invalid\")\n",
+        ),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
             .args(args)
             .output()
             .unwrap();
-        assert!(!out.status.success());
-        assert!(out.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("not yet implemented"));
+        assert_eq!(out.status.code(), Some(code), "{args:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), stdout, "{args:?}");
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), stderr, "{args:?}");
     }
+}
+
+#[test]
+fn pre_parse_stub_verbs_own_help() {
+    for verb in ["worktree", "cron", "agents", "keys", "serve"] {
+        assert_stub(&[verb, "-h"], verb);
+    }
+}
+
+#[test]
+fn positional_and_flag_stubs_exit_before_provider_lookup() {
+    for verb in ["acp", "goal", "autopilot"] {
+        assert_stub(&[verb, "-version"], verb);
+    }
+    for (arg, label) in [
+        ("-rpc", "-rpc"),
+        ("-benchmark=sample", "-benchmark"),
+        ("-dream", "-dream"),
+    ] {
+        assert_stub(&[arg], label);
+    }
+}
+
+#[test]
+fn help_precedes_positional_stub_and_modifiers_follow_normal_dispatch() {
+    let help = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+        .args(["acp", "-h"])
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8(help.stdout).unwrap().contains("Usage:"));
+    assert!(help.stderr.is_empty());
+    let root = TempRoot::new("cli-modifiers");
+    let run = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+            .env_clear()
+            .env("SEEK_HOME", root.path.join("home"))
+            .current_dir(&root.path)
+            .args(flags)
+            .args(["-p", "sample"])
+            .output()
+            .unwrap()
+    };
+    let plain = run(&[]);
+    for flag in ["-dream-write", "--benchmark-out=report.json"] {
+        let modified = run(&[flag]);
+        assert_eq!(modified.status, plain.status);
+        assert_eq!(modified.stdout, plain.stdout);
+        assert_eq!(modified.stderr, plain.stderr);
+        assert!(!root.path.join("report.json").exists());
+    }
+}
+
+fn assert_stub(args: &[&str], label: &str) {
+    let out = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{args:?}");
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!("arbitrate: {label}: not yet implemented\n")
+    );
+}
+
+#[test]
+fn list_wins_over_flag_and_positional_stubs_and_does_not_create_its_directory() {
+    let temp = TempRoot::new("cli-list-empty");
+    let (key, dir) = temp.seek_sessions_dir_uncreated_env();
+    for args in [
+        &["-list", "-rpc"][..],
+        &["-list", "acp"],
+        &["-theme=DaRk", "-list"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+            .env(&key, &dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("no saved sessions in {dir}\n")
+        );
+        assert!(out.stderr.is_empty());
+        assert!(!std::path::Path::new(&dir).exists());
+    }
+}
+
+#[test]
+fn list_renders_sorted_session_headers_without_mutating_the_store() {
+    use arbitrate_state::session::{Session, Store};
+    let temp = TempRoot::new("cli-list");
+    let (key, dir) = temp.seek_sessions_dir_env();
+    let store = Store::at(&dir).unwrap();
+    let old = Session::new_at("previous", ".", "", false, false, 0).unwrap();
+    let old_id = old.id.clone();
+    drop(store.create(old).unwrap());
+    let mut new = Session::new_at("123456789中xyz", ".", "", false, false, 1_709_251_199).unwrap();
+    new.parent_id = old_id.clone();
+    new.turns = 3;
+    new.tool_calls = 6;
+    let new_id = new.id.clone();
+    drop(store.create(new).unwrap());
+    std::fs::write(store.dir().join("bad.jsonl"), "broken\n").unwrap();
+    let before = support::snapshot_tree(store.dir());
+    let out = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+        .env(&key, &dir)
+        .arg("-list")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        [
+            "ID", "UPDATED", "(UTC)", "MODEL", "TURNS", "TOOLS", "PARENT"
+        ]
+    );
+    assert_eq!(
+        lines[1].split_whitespace().collect::<Vec<_>>(),
+        [
+            &new_id,
+            "2024-02-29",
+            "23:59:59",
+            "123456789…",
+            "3",
+            "6",
+            &old_id
+        ]
+    );
+    assert_eq!(
+        lines[2].split_whitespace().collect::<Vec<_>>(),
+        [&old_id, "1970-01-01", "00:00:00", "previous", "0", "0", "-"]
+    );
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .starts_with("warning: skipped unreadable session: bad:")
+    );
+    assert_eq!(support::snapshot_tree(store.dir()), before);
 }

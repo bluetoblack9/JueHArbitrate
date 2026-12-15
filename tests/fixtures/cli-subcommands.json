@@ -242,7 +242,8 @@
       "cases": [
         { "argv": ["skill", "status"], "preconditions": "none", "expect": "usage stderr + 'status: exactly one <name> is required'", "exit_code": 1 },
         { "argv": ["skill", "status", "nope"], "preconditions": "skill not loaded", "expect": "'status: skill \"nope\" not loaded' via seek: stderr", "exit_code": 1 },
-        { "argv": ["skill", "status", "loaded-skill", "--json"], "preconditions": "skill loaded; --json before name would also parse", "expect": "indented skillStatusReport JSON stdout (query.go:306-308)", "exit_code": 0 }
+        { "argv": ["skill", "status", "--json", "loaded-skill"], "preconditions": "skill loaded", "expect": "indented skillStatusReport JSON stdout (query.go:306-308)", "exit_code": 0 },
+        { "argv": ["skill", "status", "loaded-skill", "--json"], "preconditions": "skill loaded", "expect": "usage stderr + 'status: exactly one <name> is required'", "exit_code": 1 }
       ]
     },
     {
@@ -773,7 +774,7 @@
         { "argv": ["memory", "add", "-h"], "preconditions": "none", "expect": "stderr usage line (name guard fires before FlagSet)", "exit_code": 0 },
         { "argv": ["memory", "add", "n", "-tagline", "t"], "preconditions": "none", "expect": "stderr usage line (content missing)", "exit_code": 0 },
         { "argv": ["memory", "remember", "n", "-tagline", "t", "-content", "c", "-tags", "a, b ,,"], "preconditions": "project memory writable; entry name free", "expect": "stdout 'added \"n\" to project memory'; tags stored as [a b]", "exit_code": 0 },
-        { "argv": ["memory", "add", "dup", "-tagline", "t", "-content", "c"], "preconditions": "entry 'dup' already exists", "expect": "stderr 'memory: add \"dup\": <err>'", "exit_code": 0 }
+        { "argv": ["memory", "add", "dup", "-tagline", "t", "-content", "c"], "preconditions": "entry 'dup' already exists", "expect": "stdout 'added \"dup\" to project memory' (upsert)", "exit_code": 0 }
       ]
     },
     {
@@ -1210,7 +1211,7 @@
       "cases": [
         { "argv": ["undo", "-h"], "preconditions": "none", "expect": "default usage stderr + 'seek: flag: help requested'", "exit_code": 1 },
         { "argv": ["undo"], "preconditions": "no sessions", "expect": "'no session to operate on ...' via seek: stderr", "exit_code": 1 },
-        { "argv": ["undo"], "preconditions": "session exists, nothing to undo", "expect": "stdout '(nothing to undo)'", "exit_code": 0 },
+        { "argv": ["undo"], "preconditions": "session exists, nothing to undo", "expect": "stderr NoUndoable", "exit_code": 1 },
         { "argv": ["undo", "-n", "2", "some/file"], "preconditions": "session with file checkpoints for the path", "expect": "stdout 'undone: <path>' per step (up to 2)", "exit_code": 0 }
       ]
     },
@@ -1257,7 +1258,7 @@
       },
       "cases": [
         { "argv": ["redo", "-h"], "preconditions": "none", "expect": "default usage stderr + 'seek: flag: help requested'", "exit_code": 1 },
-        { "argv": ["redo"], "preconditions": "session exists, nothing to redo", "expect": "stdout '(nothing to redo)'", "exit_code": 0 },
+        { "argv": ["redo"], "preconditions": "session exists, nothing to redo", "expect": "stderr NoRedoable", "exit_code": 1 },
         { "argv": ["redo", "-n", "1"], "preconditions": "session with a prior undo", "expect": "stdout 'redone: <path>'", "exit_code": 0 }
       ]
     },

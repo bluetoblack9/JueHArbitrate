@@ -67,22 +67,24 @@
 
 ## 表 3：10 类 CLI 公开 NDJSON 投影映射表（`arbitrate -p -json`）
 
-> **Plan 7 开工前核定项（未开工）**：本节已冻结「10 类公开事件类型集合、6 类隐藏事件及 stdout/stderr 隔离规则」，但下表第 4 列字段形状仅为 **M2.0 草案示例**。锁定上游 `cmd/seek/json_test.go` 与 `cmd/seek/main.go` 中，工具事件使用 `id`、致命错误使用 `error`、`turn_end` 另含用量字段。**Plan 7 开工前必须对照上游 `cmd/seek/json_test.go` 与 `cmd/seek/main.go` 最终核定 `-json` 的公开字段名、字段省略条件及对应 Rust 测试，并将定稿直接回填到本表（保持唯一公开字段契约表，不另起副本）**；内部事件继续使用 Rust 自有结构，若对公开 NDJSON 输出作有意改动须显式登记偏差依据。
+经对照上游 `cmd/seek/main.go:2751-2900`（`jsonLine`、`runJSON`）与 `cmd/seek/json_test.go:1-336` 核对，M2.0 草案中的 `call_id`/`err`/`message` 属于早期占位名，上游锁定线格式为统一扁平 `JsonLine` 结构体，采用 Go `omitempty` 语义（空字符串、`0`、`false` 省略序列化）：
 
-在批 D & M2.5（`arbitrate -p -json` 无头 JSON 输出模式）中，内部代理事件向 stdout 单行 JSON（NDJSON）的 10 类投影映射如下（字段示例为草案，最终字段由 Plan 7 开工核定后回填本表）：
+| # | `type` | 映射内部 `Event` | 实际输出字段（严格省略空串 / `0` / `false`） | 上游测试锚点 |
+| --- | --- | --- | --- | --- |
+| 1 | `agent_start` | 调用前合成一次，消费 `Event::AgentStart` 去重 | `type`, `model?`（仅本事件携带 `model`；空串省略） | `TestRunJSON_AgentStartCarriesModel`, `TestRunJSON_ModelOmittedWhenEmpty` |
+| 2 | `turn_start` | `Event::TurnStart` | `type`, `index?`（`0` 省略，与 Go `omitempty` 一致） | `TestRunJSON_PlainTextTurn` |
+| 3 | `text_delta` | `Event::MessageDelta { reasoning: false }` | `type`, `delta?` | `TestRunJSON_PlainTextTurn` |
+| 4 | `reasoning_delta` | `Event::MessageDelta { reasoning: true }` | `type`, `delta?` | `TestRunJSON_ReasoningDelta` |
+| 5 | `tool_start` | `Event::ToolExecStart` | `type`, `id?`, `name?`, `args?`（字段名为 `id`，非 `call_id`） | `TestRunJSON_ToolCallSuccess` |
+| 6 | `tool_delta` | `Event::ToolDelta` | `type`, `id?`, `name?`, `delta?`, `reasoning?`（`false` 省略） | `runJSON` 的 `ToolDelta` 分支，Rust 补测流式分块 |
+| 7 | `tool_end` | `Event::ToolExecEnd` | `type`, `id?`, `name?` + 互斥分支：`err.is_some()` 时仅输出 `error`（省略 `result`/`bytes`）；`err.is_none()` 时输出 `result?`（空省略）与 `bytes?`（`result.len()`，`0` 省略）。权限拒绝在 `Event::ToolExecEnd` 中 `err == None`，故走 `result`+`bytes` 分支 | `TestRunJSON_ToolCallSuccess`, `TestRunJSON_ToolCallError` |
+| 8 | `turn_end` | `Event::TurnEnd` | `type`, `index?`, `prompt_tokens?`, `completion_tokens?`, `cache_hit_tokens?`, `tool_calls?` | `TestRunJSON_PlainTextTurn`, `TestRunJSON_ToolCallSuccess` |
+| 9 | `agent_end` | `Event::AgentEnd` | `type`, `turns?`, `tool_calls?`, `prompt_tokens?`, `completion_tokens?`, `cache_hit_tokens?`, `session_id?`（`--no-save` 或无会话时省略 `session_id`） | `TestRunJSON_PlainTextTurn`, `TestRunJSON_AgentEndHasCumulativeTokens`，Rust 补测无盘省略 |
+| 10 | `error` | `Event::ErrorEvent` / 运行期致命错误 | `type`, `error?`（字段名为 `error`，非 `message`）；若运行返回错误且未曾从事件流发出 `error` 行，兜底补发一条并置非零退出码 | `TestRunJSON_ErrorEvent` |
 
-| 序号 | CLI stdout NDJSON `type` | 对应内部事件来源 | stdout NDJSON 字段形状（草案，待 Plan 7 核定回填） | 责任批次 & 测试定位 |
-|---|---|---|---|---|
-| 1 | `agent_start` | `AgentStart` | `{"type":"agent_start"}`（可附带会话元数据字段，如 `session_id`） | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
-| 2 | `turn_start` | `TurnStart { index }` | `{"type":"turn_start","index":<usize>}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
-| 3 | `text_delta` | `MessageDelta { delta, reasoning: false }` | `{"type":"text_delta","delta":"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
-| 4 | `reasoning_delta` | `MessageDelta { delta, reasoning: true }` | `{"type":"reasoning_delta","delta":"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
-| 5 | `tool_start` | `ToolExecStart { call_id, name, args }` | `{"type":"tool_start","call_id":"...","name":"...","args":"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
-| 6 | `tool_delta` | `ToolDelta` | `{"type":"tool_delta","call_id":"...","name":"...","delta":"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
-| 7 | `tool_end` | `ToolExecEnd { call_id, name, result, err }` | `{"type":"tool_end","call_id":"...","name":"...","result":...,"err":null\|"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
-| 8 | `turn_end` | `TurnEnd { index, tool_calls }` | `{"type":"turn_end","index":<usize>,"tool_calls":<u64>}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
-| 9 | `agent_end` | `AgentEnd { turns, tool_calls }` | `{"type":"agent_end","turns":<u64>,"tool_calls":<u64>}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
-| 10 | `error` | `ErrorEvent` / 运行时致命错误 | `{"type":"error","message":"..."}` | 批 D & M2.5（`tests/cli_json_ndjson.rs`） |
+Rust 验收见 `tests/cli_json_ndjson.rs` 和 `src/cli/json_out.rs`。进入 JSON 运行阶段先发一条 `agent_start`，每行以 LF 结尾并立即刷新。工具结果按 UTF-8 字节计数。`turn_end` 用本轮用量，`agent_end` 用本次轮数、工具调用数和含恢复基线的累计用量。
+
+启动及参数错误不进入事件流。运行阶段首个 `ErrorEvent`、提交提示失败或缺失终态时只发一条 `error` 并以 1 退出。即使截断后内部继续提交，也不再投影成功终行或预测。输出失败时取消并排空内部事件，诊断仅写 stderr。
 
 ### 投影隐藏与流/退出码隔离规则
 
