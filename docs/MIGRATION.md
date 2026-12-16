@@ -16,10 +16,12 @@
 | **M2.2（Plan 4 / Plan 5）** | 批 B：Plan 4（B1 权限与底座）+ Plan 5（B2 24 工具 + B3 MCP） | **已签收** | PR #15 `efbdf41` · PR #16 `d5add6f` · [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §M2.2 |
 | **M2.3（Plan 6）** | 批 C：`arbitrate-agent`（循环/hooks/suggester/fileroute/distill/friction） | **已签收（PR #17，合并 SHA `92c167e`）** | [Plan 6 执行计划](superpowers/plans/2026-12-12-m2-plan6-agent.md) · [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §M2.3 · [归档](archive/m2-plan6-agent/README.md) |
 | **M2.4–M2.5（Plan 7）** | 批 D：Headless CLI、7 子命令、`-install`、Stub 与 M2 全量阶段验收 | **已签收（PR #18，合并 SHA `db266c2`）** | 冻结实现 `8e458e3`（`live_deepseek_smoke` 手工在线门控未验证）· [Plan 7 执行计划](superpowers/plans/2026-12-14-m2-plan7-cli-acceptance.md) · [M2 全阶段覆盖汇总](m2-test-matrix.md#m2-全阶段覆盖核对与签收汇总) · [代码评审](reviews/m2-plan7-cli-acceptance-code-review.md) · [归档](archive/m2-plan7-cli-acceptance/README.md) |
-| **M3** | TUI + `clipimage` + `skilldistill` + `upgrade` | 占位概要 | [plans/m3-tui.md](plans/m3-tui.md) |
+| **M3** | TUI + `clipimage` + `skilldistill` + `upgrade` | 阶段拆分评审通过，待编写 Plan 1 | [M3 阶段文档](plans/m3-tui.md) |
 | **M4** | 编排（`subagent`/`worktree`/`goal`/`autopilot`/`routines` + 4 工具 + CLI） | 占位概要 | [plans/m4-orchestration.md](plans/m4-orchestration.md) |
 | **M5** | 表面与运维（`rpc`/`acp`/`controlplane`/`servecli`/`keyscli`/`dream`/`benchmark`） | 占位概要 | [plans/m5-surfaces.md](plans/m5-surfaces.md) |
 | **M6** | Rust 全量验收、缓存正对照与三平台发布构建 | 占位概要 | [plans/m6-acceptance-release.md](plans/m6-acceptance-release.md) |
+
+**当前开工入口**：按 [M3 执行计划拆分与推进顺序](plans/m3-tui.md#7-后续执行计划拆分与推进顺序) 编写 Plan 1（M3.0 前置与 Spike）。M3 的后续计划以该节的依赖顺序推进。
 
 ## 2. 已签收模块映射（M0 + M1 + M2.0）
 
@@ -45,7 +47,7 @@
 
 ## 4. 后续阶段目录索引（M3 – M6，已核对上游实际路径）
 
-- **M3（TUI + Upgrade）**：`internal/tui`、`internal/clipimage`、`internal/skilldistill`、`internal/upgrade`（含 `checkcache.go` / `checkcache_test.go` 升级检查缓存）→ `crates/arbitrate-tui/`、根 CLI，详见 [plans/m3-tui.md](plans/m3-tui.md)。
+- **M3（TUI + Upgrade）**：`internal/tui` 与 `internal/keymap` 的交互渲染 → `crates/arbitrate-tui/`，`internal/clipimage` → `crates/arbitrate-tui/src/clipimage.rs`，`internal/skilldistill` → `crates/arbitrate-agent/src/skilldistill/`，`internal/upgrade`（含 `checkcache.go` / `checkcache_test.go`）→ `src/upgrade/` 与 `RELEASE-CHANNEL.json`。`cmd/seek/{main,pathprompt}.go` 与 `internal/skillcli/drafts.go` 的交互、升级参数、PATH 提示及草案差异接线归 `src/cli/`，M3.0 的前置扩展归 `arbitrate-core::pathop` 与 `arbitrate-agent::session`。详见 [M3 阶段文档](plans/m3-tui.md)。
 - **M4（编排）**：`internal/subagent`、`internal/worktree`、`internal/goal`、`internal/autopilot`、`internal/routines`、`internal/agentsmgr`、`internal/{agentscli,worktreecli,routinescli}`、`internal/tools/{agent,enterworktree,exitworktree,wakeup}` 及 `cmd/seek/{subagent_route_test,subagent_transcript_test}.go` → `arbitrate-tools` / `arbitrate-agent` / 根 CLI，详见 [plans/m4-orchestration.md](plans/m4-orchestration.md)。
 - **M5（表面 + 运维）**：`internal/rpc`、`internal/acp`、`internal/controlplane`、`internal/{servecli,keyscli}`、`internal/memory/dream.go`、`cmd/seek/{dream.go,benchmark.go,benchmark_test.go,acp_test.go}` → `crates/arbitrate-surfaces/`、根 CLI，详见 [plans/m5-surfaces.md](plans/m5-surfaces.md)。
 - **M6（全量验收 + 发布）**：Rust eval/benchmark、缓存正对照、三平台发布构建，详见 [plans/m6-acceptance-release.md](plans/m6-acceptance-release.md)。
