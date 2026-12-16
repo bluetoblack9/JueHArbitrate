@@ -61,3 +61,42 @@ M1（Provider 层）已完成 M1.0–M1.4 全部交付与三平台原生 CI 验�
 - **M4（编排）**：子代理派生与 `Tracker::adopt_child`、工作树、`goal`、`autopilot`、定时任务及四个保留工具名。
 - **M5（表面 + 运维）**：`keys`、`serve`、ACP、RPC、`-dream` 与 `-benchmark` 入口，ASR / TTS 语音前端及冻结前端契约适配。M6 承接完整评测与发布验证。
 - **手工在线门控（永不进 CI，当前均为「未运行（未验证）」）**：DeepSeek 5 项（Chat / ChatStream / Files / TTS / ASR，见 `crates/arbitrate-deepseek/tests/smoke_manual.rs`）与 OpenCode 3 项（目录连通 / 聊天用量 / 网关计费资格，见 `crates/arbitrate-llm/tests/opencode_smoke_manual.rs`，须使用 `--release` 并核对控制台账单来源）。M2 的 `tests/m2_acceptance.rs::live_deepseek_smoke` 也未运行，需要同时提供 `SEEK_SMOKE=1` 和 `DEEPSEEK_API_KEY`。未补齐实测证据前不得声称在线或计费行为已确认。
+
+# 延后登记（M2.5 末）
+
+M2（状态 + 工具 + Headless Agent + 首个可用 CLI）全部 7 份子执行计划（M2.0–M2.5，Plan 1–Plan 7）已于 2026-12-16 全量合入 `main` 并签收（收口 PR #18，合并提交 `db266c2f91a3490023afacf9eb2b8e16ac2275ea`，最终实现 `8e458e37a42fa21b050da6c966e0f15971dc140d`，三平台原生 Push CI `49749303032` / PR CI `49749313867` 全绿）。全阶段能力与场景核对见 [M2 测试矩阵](m2-test-matrix.md#m2-全阶段覆盖核对与签收汇总)。
+
+## 本阶段已关闭事项（M0 / M1 移交至 M2 全部落地）
+
+- **持久化状态与导出（Plan 1–Plan 3）**：Rust 自有 `schema_version = 1` 存储契约（`m2-state-schema.md`）、`assets`（路径守卫、32/100 MiB 上限、非普通文件/链接拒绝）、`session`（单写者 `<id>.lock`、四入口恢复矩阵、`--no-save` 三目录快照无盘验收、损坏矩阵）、`sessionexport`、`memory`/`soul`、`checkpoint`（Git + File CAS `undo`/`redo` + `keep-checkpoints`）、`skill`/`skillmgr`/`skillstats` 与 `project_identity`。
+- **成本锁定与核心接线（Plan 5–Plan 7）**：`cache::Tracker` 生产接线（`TurnEnd` → `record`，搜索/路由 → `record_flat_cost`，会话保存 `cumulative_cost_usd` 并在 `-resume` 经 `set_base_locked` 恢复）；`projectmd` 规范工作目录调用、`diff` 输入限制（1 MiB / 1,000,000 LCS 单元）、`sysprompt` 品牌最小适配、`fileroute`、`friction` 与 `distill` 记忆提炼基础能力。
+- **工具层、安全边界与 Agent 运行时（Plan 4–Plan 6）**：权限双轴与 `memory_recall` 调度/效果分离、`askuser`、三平台沙箱能力矩阵（含 Linux Landlock trampoline fail-closed）、`bgjob`、`fsobserve`、`lspclient`、24 静态工具与 MCP 动态桥（含 M4 四保留名守卫与单缓冲区信任门控）、双车道 `Agent` 循环、15 类内部事件全集覆盖与 `suggester` 请求期校准。
+- **Headless CLI、子命令与发布门禁（Plan 7）**：7 条模型服务路径、OpenCode 启动刷新与无盘内存发布、10 类公开 `-json` NDJSON 投影、7 组顶层子命令（`session`/`memory`/`checkpoint`/`undo`/`redo`/`skill`/`hooks`）、无 key 短路 `-install`（含 `pathop` 替身 `ProcessPathUpdate` 部分成功恢复与非 Windows 拒绝）、M3/M4/M5 显式 `"not yet implemented"` stub，以及 Linux musl 静态构建、ELF 无 `PT_INTERP`/无 `DT_NEEDED` 与 `-version` 冒烟门禁。
+
+## 移交后续阶段与存留细项
+
+- **M3（TUI + upgrade）**：
+  - `arbitrate-tui` 交互终端 UI、askuser/permission TUI 弹窗、`clipimage`、`/model refresh` 与模型选择器、`keymap` TUI 集成。
+  - `skilldistill` 交互技能提炼、`skill drafts show` 相似度计算、`/distill` 交互审阅。
+  - `upgrade`/`upgradecheck`、构建期 `RELEASE-CHANNEL.json` 独立发布源校验、Windows 交互 PATH 提示（`maybeWindowsPATHPrompt`）、UNC host/share 段 `..` 保护与 Windows PATH Unicode 大小写比较规则。
+- **M4（编排）**：
+  - `subagent`（真实 `AgentSpawner` 注入、`Tracker::adopt_child` 生产调用方、子代理权限 `tighten` 单调收紧）、`worktree`、`goal`、`autopilot`、`routines`（cron 调度与自动 tick）。
+  - 4 个保留工具（`agent`/`enter_worktree`/`exit_worktree`/`schedule_wakeup`）及 `worktree`/`cron`/`agents` 顶层子命令。
+- **M5（表面 + 运维）**：
+  - `rpc`、`acp`、`controlplane`（`serve`）、`servecli`、`keyscli`、`-dream`/`-dream-write` 与 `memory/dream.go` 跨项目 L 层审阅流、`-benchmark`。
+  - ASR / TTS 语音前端接线及冻结 `assets/webfrontend.html` 的 HTTP/SSE/JSON/RPC 接口契约适配。
+- **M6（全量验收 + 发布）**：
+  - Rust eval/benchmark、在线前缀缓存正对照、三平台正式发布构建与发布仓库身份实测。
+  - 存量 `reference/upstream/` 3 个历史 Go 文件（见文首 `# 上游 Go 源码清理`）的替换与清理。
+- **既有轻量记录（不阻塞阶段签收，后续按需处理）**：
+  - `TurnRecord` 的 `model`/`tier` 审计字段按后续导出需求再增补（D3-5）；`agenttypes` 逐条目目录 IO 错误跳过与 `seal()` ~1 ulp 显示漂移维持 M0 既有决议；后续改动 `i18n` / `projectmd` / `pathop` 时按 M0 登记补齐对应边界用例。
+
+## 手工在线门控总表（共 9 项，永不进 CI，均为「未运行（未验证）」）
+
+| 来源阶段 | 测试位置 | 覆盖项 | 触发条件 | 当前状态 |
+| --- | --- | --- | --- | --- |
+| M1（DeepSeek 5 项） | `crates/arbitrate-deepseek/tests/smoke_manual.rs` | Chat / ChatStream / Files / TTS / ASR | `#[ignore]`，`SEEK_SMOKE=1` + `DEEPSEEK_API_KEY` | **未运行（未验证）** |
+| M1（OpenCode 3 项） | `crates/arbitrate-llm/tests/opencode_smoke_manual.rs` | 目录连通 / 聊天用量 / `--release` 网关计费资格 | `#[ignore]`，`SEEK_SMOKE=1` + 对应凭据 | **未运行（未验证）** |
+| M2（Headless 1 项） | `tests/m2_acceptance.rs::live_deepseek_smoke` | `arbitrate -p` 真实 DeepSeek 在线冒烟 | `#[ignore]`，`SEEK_SMOKE=1` + `DEEPSEEK_API_KEY` | **未运行（未验证）** |
+
+> 未补齐实测证据前，不得声称真实外部服务调用、在线计费资格或在线前缀缓存命中率已验证。

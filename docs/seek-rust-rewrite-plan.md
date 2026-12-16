@@ -101,7 +101,7 @@ Rust 模块按依赖边界拆分，不整包复制上游耦合：checkpoint 的 
 |---|---|---|---|---|---|
 | **M0** | 脚手架 + arbitrate-core | workspace/CI/资产复制/Rust 测试底座 + 15 个叶子包（paths/config/pricing/cache/frontmatter/i18n 等） | 参考源码 ~4.6k + 测试 4.2k | 可复现工程底座；core 测试全绿；Rust mock/fixture 基础设施就绪 | [plans/m0-scaffold-core.md](plans/m0-scaffold-core.md)（**已签收**，`527ec07`） |
 | **M1** | Provider 层 | pkg/deepseek 全量（stream/retry/files/fim/search/vision/asr/tts）+ pkg/llm 四 provider + opencatalog 获取/缓存（llm）及纯数据（core） | ~3.7k | 双 provider crate，mock 测试全过，分层禁令 CI 生效 | [plans/m1-providers.md](plans/m1-providers.md)（**已签收**，PR #9 `a9cb906`；8 项手工在线门控未验证） |
-| **M2** | 状态 + 工具 + headless agent | session/memory/checkpoint/skill/assets + 24 静态逻辑工具（20 目录含 MCP 桥，动态工具另计）+ permission/hooks/sandbox/suggester + agent 循环 + print 模式 CLI/-install | ~27k（最大） | **首个可用 CLI**：Rust 新建/重启/续作链路与 headless 行为验收 | [plans/m2-headless-agent.md](plans/m2-headless-agent.md)（M2.0–M2.3 已签收，M2.4–M2.5 [三平台 CI 已通过](archive/m2-plan7-cli-acceptance/README.md)，待合并，详见[迁移进度](MIGRATION.md)） |
+| **M2** | 状态 + 工具 + headless agent | session/memory/checkpoint/skill/assets + 24 静态逻辑工具（20 目录含 MCP 桥，动态工具另计）+ permission/hooks/sandbox/suggester + agent 循环 + print 模式 CLI/-install | ~27k（最大） | **首个可用 CLI**：Rust 新建/重启/续作链路与 headless 行为验收 | [plans/m2-headless-agent.md](plans/m2-headless-agent.md)（**已签收**，PR #10/#12/#13/#15/#16/#17/#18，收口合并 `db266c2`；`live_deepseek_smoke` 手工在线门控未验证） |
 | **M3** | TUI + upgrade | internal/tui 全量 + clipimage + skilldistill + upgrade + askuser UI 侧 | ~14k | 完整交互 TUI，Rust 场景测试与快照通过 | [plans/m3-tui.md](plans/m3-tui.md)（占位概要） |
 | **M4** | 编排 | subagent/worktree/goal/autopilot/routines(cron) + 4 个工具（含 schedule_wakeup） | ~10.7k（含从 M2 移入的 wakeup） | 并行 worktree 子代理、goal 循环、零 daemon 调度 | [plans/m4-orchestration.md](plans/m4-orchestration.md)（占位概要） |
 | **M5** | 表面 + 运维 | rpc/acp/controlplane(serve)/servecli/keyscli/dream/benchmark | ~7.2k | 五入口齐全；web 前端原样嵌入跑通 | [plans/m5-surfaces.md](plans/m5-surfaces.md)（占位概要） |
@@ -137,6 +137,7 @@ Rust 模块按依赖边界拆分，不整包复制上游耦合：checkpoint 的 
 - **M1 签收同步**（2026-12-02）：M1（M1.0–M1.4）经 PR #9（合并提交 `a9cb9060bb3a873d669cb788add748f963fbeb79`，冻结实现 `d9b5066560a5da520653d103affd765f7315ca6a`，三平台原生 CI [Run 46890265298](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/46890265298) 全绿）签收；Global Constraints 1–14 保持一致，已回写 M0 §3（`arbitrate-core::types` 新增 `Message`/`ChatResponse`，`pricing::embedded_rate` / `budget::embedded_limit`）与 M1 验收状态（8 项手工在线门控显式登记为未验证），后续进入 M2（`plans/m2-headless-agent.md`）详细拆分。
 
 - **v2.9**（2026-12-12）：统一设计与功能等价、零 Go 依赖、旧配置与数据隔离、非 Go 资产保留和 CLI 命令适配的评审要求。
+- **M2 签收同步**（2026-12-16）：M2（M2.0–M2.5，Plan 1–Plan 7）经 PR #10（`8c25b9b`）、PR #12（`6420715`）、PR #13（`90e51ac`）、PR #15（`efbdf41`）、PR #16（`d5add6f`）、PR #17（`92c167e`）与收口 PR #18（合并提交 `db266c2f91a3490023afacf9eb2b8e16ac2275ea`，最终实现 `8e458e37a42fa21b050da6c966e0f15971dc140d`，三平台原生 Push CI [Run 49749303032](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/49749303032) 与 PR CI [Run 49749313867](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/49749313867) 全绿）全量签收；Global Constraints 1–14 与 [DECISIONS.md](DECISIONS.md)（`D01`–`D20`）保持一致，已在 [m2-test-matrix.md](m2-test-matrix.md#m2-全阶段覆盖核对与签收汇总) 完成 M2 全阶段能力与场景汇总核对并在 [deferred.md](deferred.md#延后登记m25-末) 收口阶段移交清单（9 项手工在线门控均显式登记为「未运行（未验证）」），后续具备进入 M3（`plans/m3-tui.md`）详细拆分条件。
 
 ## 执行约定
 
