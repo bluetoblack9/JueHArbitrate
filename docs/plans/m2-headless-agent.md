@@ -1,6 +1,6 @@
 # M2 — 状态 + 工具 + headless agent（首个可用 CLI）（详细拆分）
 
-> 状态：详细拆分已完成评审修订 r3（2026-12-03）；本文定义 M2 的批次职责、接口契约、依赖关系与验收条件，**实时子计划进度与当前开工入口统一以 [MIGRATION.md](../MIGRATION.md) 为单一事实源**。
+> 状态：**M2（M2.0–M2.5，Plan 1–Plan 7）已于 2026-12-16 全量签收（收口 PR #18，合并提交 `db266c2f91a3490023afacf9eb2b8e16ac2275ea`，最终实现 `8e458e37a42fa21b050da6c966e0f15971dc140d`，三平台原生 Push CI [Run 49749303032](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/49749303032) / PR CI [Run 49749313867](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/49749313867) 全绿）。** 手工在线门控 `live_deepseek_smoke` 显式登记为「未运行（未验证）」，全阶段能力覆盖核对见 [M2 测试矩阵](../m2-test-matrix.md#m2-全阶段覆盖核对与签收汇总)，已关闭与移交项见 [延后登记（M2.5 末）](../deferred.md#延后登记m25-末)；实时进度与下一阶段入口统一以 [MIGRATION.md](../MIGRATION.md) 为单一事实源。
 > 上级文档：[seek-rust-rewrite-plan.md](../seek-rust-rewrite-plan.md)（全局契约见其 Global Constraints，本文隐含包含）· 前置参考：[m0-scaffold-core.md](m0-scaffold-core.md) · [m1-providers.md](m1-providers.md)。
 > 源码参照：上游 commit `cb27b90d2979f5f840526100b28ade586d034df9`（`v0.12.0-5-gcb27b90`，与 `UPSTREAM-REFERENCE.txt` 一致），只读；不编译、不运行 Go 代码，不兼容旧 Go 项目文件与记录。
 > 基线说明：M0（`527ec07`）与 M1（PR #9 `a9cb906`，冻结实现 `d9b5066`）均已完成三平台原生 CI 签收；以下全部跨 crate 签名与前置补丁均已对照 `main @ a9cb906` 实际源码核验。

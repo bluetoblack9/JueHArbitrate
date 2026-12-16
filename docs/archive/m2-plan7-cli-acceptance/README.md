@@ -1,6 +1,6 @@
 # M2.4–M2.5 Plan 7 交付归档
 
-实现提交为 `8e458e37a42fa21b050da6c966e0f15971dc140d`（在首轮三平台通过提交 `ebaa5fda732b3a4dff43677116cbb08a7ab3e1dd` 与完整评审修复提交 `ba592db0c1eebb07c726d06a28c0cd16ca4decb6` 基础上完成首次增量评审全部 P1/P2 修复与回归测试补齐），基线为 `92c167e`（PR #17）。本地 Seek 只读参考锁定于 `cb27b90d2979f5f840526100b28ade586d034df9`。实现、构建与验证均未引入 Go 环境。
+实现提交为 `8e458e37a42fa21b050da6c966e0f15971dc140d`（在首轮三平台通过提交 `ebaa5fda732b3a4dff43677116cbb08a7ab3e1dd` 与完整评审修复提交 `ba592db0c1eebb07c726d06a28c0cd16ca4decb6` 基础上完成首次增量评审全部 P1/P2 修复与回归测试补齐），基线为 `92c167e`（PR #17）。已于 2026-12-16 经 [PR #18](https://github.com/bluetoblack9/JueHArbitrate/pull/18) 以 merge commit `db266c2f91a3490023afacf9eb2b8e16ac2275ea` 合入 `main`（归档刷新提交 `538401d` 亦通过 Push CI `49768319697` 与 PR CI `49768328677` 三平台全绿）。本地 Seek 只读参考锁定于 `cb27b90d2979f5f840526100b28ade586d034df9`。实现、构建与验证均未引入 Go 环境。
 
 [Plan 7 执行计划](../../superpowers/plans/2026-12-14-m2-plan7-cli-acceptance.md) · [实施覆盖记录](../../superpowers/plans/2026-12-14-m2-plan7-cli-acceptance.md#实施覆盖记录) · [代码评审记录](../../reviews/m2-plan7-cli-acceptance-code-review.md) · [M2 测试矩阵](../../m2-test-matrix.md) · [接口契约](../../plans/m2-headless-agent.md)
 

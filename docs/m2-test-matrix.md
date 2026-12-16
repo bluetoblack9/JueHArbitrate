@@ -101,3 +101,40 @@ Rust 验收见 `tests/cli_json_ndjson.rs` 和 `src/cli/json_out.rs`。进入 JSO
    - 所有诊断日志、`load_committed_prefix_readonly` / `open_for_resume` 告警与 CLI 报错详情**仅输出到 `stderr`**。
 3. **非零退出码语义**：
    - 发生致命错误或 `ErrorEvent` 导致运行失败时：向 `stdout` 发射 `{"type":"error", ...}`，向 `stderr` 输出诊断文本，并返回非零退出码（运行时错误返回 `1`；参数/工具白名单错误如未知 `-tools` 返回 `2`）。
+
+---
+
+## M2 全阶段覆盖核对与签收汇总
+
+2026-12-16，M2 全部 7 份子执行计划（覆盖 M2.0–M2.5）均已通过代码评审、本地全量门禁与 Linux / macOS / Windows 三平台原生 CI 并以 merge commit 合入 `main`（收口提交 `db266c2f91a3490023afacf9eb2b8e16ac2275ea`，最终工作区实测 1,307 项主测试通过、0 失败、6 项按配置忽略）。
+
+### 1. 子计划签收总表（Plan 1–Plan 7）
+
+| 执行计划 | 逻辑子阶段 | PR & 合并 SHA（`main`） | 冻结实现 SHA | 三平台原生 CI（最终实现） | 行为覆盖记录与交付归档 |
+| --- | --- | --- | --- | --- | --- |
+| **Plan 1** | M2.0 前置契约与测试底座 | PR #10 · `8c25b9b` | `63c5cf9` | Push `47040879728` / PR `47040885708` | [Plan 1 归档](archive/m2-foundation-contracts/README.md) · [m2-state-schema.md](m2-state-schema.md) |
+| **Plan 2** | M2.1（上）`assets`/`session`/`sessionexport` | PR #12 · `6420715` | `1abbd12` | Push `47128287984` | [Plan 2 覆盖记录](superpowers/plans/2026-12-03-m2-plan2-session-assets.md) · [归档](archive/m2-plan2-session-assets/README.md) |
+| **Plan 3** | M2.1（下）`memory`/`checkpoint`/`skill*` | PR #13 · `90e51ac` | `dc9409d` | Push `47740612063` | [Plan 3 覆盖记录](superpowers/plans/2026-12-03-m2-plan3-memory-checkpoint-skill.md#行为覆盖记录上游测试与设计锚点--rust-验收用例) · [归档](archive/m2-plan3-memory-checkpoint-skill/README.md) |
+| **Plan 4** | M2.2（上）B1 权限/沙箱/LSP/bgjob 底座 | PR #15 · `efbdf41` | `bbe6800` | Push `48517879161` | [Plan 4 覆盖记录](superpowers/plans/2026-12-07-m2-plan4-tools-foundation.md#行为覆盖记录上游测试与设计锚点--rust-验收用例) · [归档](archive/m2-plan4-tools-foundation/README.md) |
+| **Plan 5** | M2.2（下）B2 24 工具 + B3 MCP 桥 | PR #16 · `d5add6f` | `ffb6178` | Push `48989047028` / PR `48989052198` | [Plan 5 覆盖记录](superpowers/plans/2026-12-10-m2-plan5-tools-mcp.md#plan-5-实施覆盖) · [评审](reviews/m2-plan5-tools-mcp-code-review.md) · [归档](archive/m2-plan5-tools-mcp/README.md) |
+| **Plan 6** | M2.3 批 C `arbitrate-agent` 全量 | PR #17 · `92c167e` | `3fbfacf` | Push `49243430316` | [Plan 6 覆盖记录](superpowers/plans/2026-12-12-m2-plan6-agent.md#plan-6-实施覆盖) · [评审](reviews/m2-plan6-agent-code-review.md) · [归档](archive/m2-plan6-agent/README.md) |
+| **Plan 7** | M2.4 + M2.5 Headless CLI 与阶段验收 | PR #18 · `db266c2` | `8e458e3` | Push `49749303032` / PR `49749313867`（归档 `538401d`：`49768319697` / `49768328677`） | [Plan 7 覆盖记录](superpowers/plans/2026-12-14-m2-plan7-cli-acceptance.md#实施覆盖记录) · [评审](reviews/m2-plan7-cli-acceptance-code-review.md) · [归档](archive/m2-plan7-cli-acceptance/README.md) |
+
+### 2. 上游能力、场景与门禁全阶段覆盖核对
+
+| 核对维度 | 上游能力 / 规格范围（`cb27b90d`） | 实际 Rust 验收落点 | 核对结论 |
+| --- | --- | --- | --- |
+| **M2 场景 `#1`–`#12`** | [m2-scenarios.md](m2-scenarios.md) 全部 12 类存储、重启、无盘、损坏、资产、身份、权限、工具、提炼与 `-install` 场景 | `crates/arbitrate-state/tests/{session,session_nosave,memory_soul,checkpoint,corruption,corruption_state,assets,project_identity,skill_and_mgr}.rs`、`crates/arbitrate-tools/tests/{snapshotter,plan_snapshot,permission,registry_mcp}.rs`、`crates/arbitrate-agent/tests/{plan_mode,distill,session_runtime,turn_commit,approval}.rs`、`tests/{cli_session_nosave,cli_checkpoint,cli_plan_resume,cli_tools_whitelist,cli_install,cli_saved_assets,m2_acceptance}.rs` | **12/12 全部覆盖并通过三平台 CI** |
+| **表 2 · 15 类内部事件** | `tests/event_fixtures.rs` 冻结的 15 类 `KINDS`（M0 既有 11 类 + M2.3 补齐 4 类） | `tests/event_fixtures.rs` + `crates/arbitrate-agent/tests/events_coverage.rs`（含并集 `== KINDS` 严格断言） | **15/15 全集覆盖并通过** |
+| **表 3 · 10 类公开 NDJSON** | `arbitrate -p -json` 扁平 `JsonLine` 10 类投影、6 类隐藏事件与 stdout/stderr/退出码隔离 | `src/cli/json_out.rs` + `tests/cli_json_ndjson.rs` | **10/10 全集覆盖并通过** |
+| **状态组与导出（12 包）** | `assets`/`session`/`sessionexport`/`memory`（存储与 soul）/`checkpoint`/`skill`/`skillmgr`/`skillstats` | `crates/arbitrate-state/`、`crates/arbitrate-surfaces/src/sessionexport.rs`、`crates/arbitrate-surfaces/tests/sessionexport.rs`（`memory/{hook,distill}` 归 `arbitrate-agent`，`memory/dream` 归 M5） | **已全量核对并签收** |
+| **工具底座与 24+MCP 工具（9+20）** | `permission`/`askuser`/`sandbox`/`bgjob`/`fsobserve`/`lspclient`/`registry`/`repeatguard` + 24 静态工具 + `mcpconfig`/`mcp`/`mcptool` | `crates/arbitrate-tools/tests/{permission,ask_user,registry_repeatguard,sandbox_trampoline,bgjob,fsobserve,lspclient,file_reads,file_writes,shell_jobs,git_tool,webfetch,deepseek_tools,plan_mode_tools,plan_snapshot,references_tool,skill_tool,skill_install_tools,memory_tools,mcpconfig,mcp_client,registry_mcp,registry_tools}.rs`、`tests/{mcp_client_stdio,sandbox_trampoline}.rs`（M4 四保留名显式拦截） | **已全量核对并签收** |
+| **Agent 循环与编排（8 包）** | `hooksconfig`/`hooks`/`sysprompt`/`suggester`/`fileroute`/`memory_hook`/`distill`/`agent`/`friction` | `crates/arbitrate-agent/tests/{hooksconfig,hooks,sysprompt,suggester,fileroute,memory_hook,distill,agent,turn_stream,turn_commit,dispatch,retry_budget,summarise,translate,attachments,approval,plan_mode,friction,session_runtime,events_coverage}.rs`、`tests/agent_session_mcp.rs` | **已全量核对并签收** |
+| **Headless CLI 与 7 子命令** | 32 顶层 flag、12 预分发动词、3 位置车道、7 条 provider 路由、`-install`、`setup`/`vision`/`trust`、`session`/`memory`/`checkpoint`/`undo`/`redo`/`skill`/`hooks` 及 M3/M4/M5 stub | `src/cli/**`、`tests/{cli_contract,cli_scaffold,cli_providers,cli_json_ndjson,cli_session_nosave,cli_plan_resume,cli_saved_assets,cli_checkpoint,cli_skill,cli_subcommands,cli_tools_whitelist,cli_install,m2_headless,m2_acceptance}.rs` | **已全量核对并签收** |
+| **架构与发布红线** | 零 Go 依赖、旧数据隔离、冻结资产原字节、纯层零网络/UI 依赖图、`cargo-deny`、Linux musl 静态二进制无 `PT_INTERP`/无 `DT_NEEDED` 与 `-version` 冒烟 | `tests/{assets,asset_checkout,dependency_graph,fixture_manifest,workspace_meta}.rs` + Linux `ubuntu-latest` CI（Run `49749303032` / `49768319697`） | **全部通过** |
+
+### 3. 遗漏排查、已批准偏差与延后归属
+
+- **未分配上游能力核查**：零遗漏。M2 范围外能力均已明确归属至 M3（TUI / `clipimage` / `skilldistill` / `upgrade` / Windows 交互 PATH 提示）、M4（`subagent` / `worktree` / `goal` / `autopilot` / `routines` 及 4 个保留工具）、M5（`rpc` / `acp` / `controlplane` / `serve` / `keys` / `-dream` / `-benchmark` / 语音前端 / 冻结前端契约适配）或 M6（评测 / 在线缓存正对照 / 正式发布与存量上游样例清理）。
+- **已批准偏差总表**：安全强化、分层解耦与 Rust 原生持久化偏差统一登记于 [plans/m2-headless-agent.md §4](plans/m2-headless-agent.md) 与 [DECISIONS.md](DECISIONS.md)（`D01`–`D20`）。
+- **延后与手工在线门控**：M2 已关闭项、移交后续阶段清单及全部 9 项「未运行（未验证）」手工在线门控（含 M2 `tests/m2_acceptance.rs::live_deepseek_smoke`）统一收口于 [deferred.md](deferred.md#延后登记m25-末)。
