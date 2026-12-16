@@ -1,12 +1,12 @@
 # Code Review Status
 
-- 状态：已通过（本地首次增量评审与全量本地门禁已通过；本次增量修复位于工作区，待获准提交推送并通过三平台原生 CI 后刷新归档与签收记录），2026-12-16。
+- 状态：已通过（本地首次增量评审与三平台原生 CI 均已通过，已刷新归档，待 PR #18 合并签收），2026-12-16。
 - 目标计划及冻结基线：[2026-12-14-m2-plan7-cli-acceptance.md](../superpowers/plans/2026-12-14-m2-plan7-cli-acceptance.md)（`r3`，2026-12-15 冻结；原冻结正文 SHA-256 `75dde7186744e129d4b44ead1a99613c32e4140dee36783849a36d5ba71e8556`；D0 仅按授权将 §1.1 表格等义移入 [M2 测试矩阵表 3](../m2-test-matrix.md) 并追加实施覆盖记录，当前正文 SHA-256 `db8fee1c7627ba5ce347e3264522d377e4bcbd202a2602e0901a87e49fed050c`，未修改冻结计划要求或计划评审状态）。
 - 实施前基线及当前代码基线：
   - 实施前 `main` 基线：`92c167e23c2d4f898b01349c3d677aee489d58ec`（PR #17 合入 Plan 6）。
   - 评审前分支基线：`feat/m2-plan7-cli-acceptance` @ `de3c92e`（基于实现 `ebaa5fd`，相对 `main` 变更 61 个文件）。
   - 完整评审实现提交：`ba592db0c1eebb07c726d06a28c0cd16ca4decb6`（代码摘要 `8f805823d84fd0819f43eced1edcf3e8f3171253225aabc10710c91e697a0cf6`），Push CI `49688438928` 与 PR CI `49688445120` 三平台通过；归档提交 `07f8d17`。
-  - 本次首次增量评审当前验收基线：`HEAD` `07f8d17` + 工作区未暂存修复（5 个 `.rs` 文件，`+283/-30` 行：`crates/arbitrate-agent/src/session.rs`、`crates/arbitrate-agent/tests/session_runtime.rs`、`crates/arbitrate-tools/src/mcptool/bridge.rs`、`src/cli/fetchers.rs`、`src/cli/headless.rs`），排除文档后的代码与 CI 摘要为 `75dc5c35cb447b32b8b97437349459a52ddcdeeefb49f31c8c5bb5a4e5d297dd`（核查命令 `git ls-files --cached --others --exclude-standard -- Cargo.toml Cargo.lock src crates tests .github/workflows/ci.yml | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256`）。
+  - 首次增量评审实现提交：`8e458e37a42fa21b050da6c966e0f15971dc140d`（在 `07f8d17` 上合入 5 个 `.rs` 文件，`+283/-30` 行：`crates/arbitrate-agent/src/session.rs`、`crates/arbitrate-agent/tests/session_runtime.rs`、`crates/arbitrate-tools/src/mcptool/bridge.rs`、`src/cli/fetchers.rs`、`src/cli/headless.rs`），排除文档后的代码与 CI 摘要为 `75dc5c35cb447b32b8b97437349459a52ddcdeeefb49f31c8c5bb5a4e5d297dd`（核查命令 `git ls-files --cached --others --exclude-standard -- Cargo.toml Cargo.lock src crates tests .github/workflows/ci.yml | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256`），Push CI `49749303032` 与 PR #18 CI `49749313867` 三平台全绿通过。
 - 本次阶段：首次增量评审。
 - 常规预算：完整评审 2/3，首次增量评审 2/2。
 - 后续阶段及本次实际轮次：无后续阶段。本次首次增量评审共 2 轮：第 1 轮在 `07f8d17` 基线上对并发、信号、生命周期、安全边界与 CLI/子命令等价性做对抗深查，发现并集中修复 2 项 P1（`CR7-07`–`CR7-08`）与 4 项 P2（`CR7-09`–`CR7-12`）；第 2 轮复核全部 5 个文件的最终改动、边界条件与全量本地门禁，确认零新增 P0/P1。
@@ -63,12 +63,12 @@
   - **CR7-10（P2）**：[fetchers.rs](../../src/cli/fetchers.rs) `split_git_source` 改为 `split_once('#')` 并拒绝首尾空白，与 `skillmgr::split_ref_fragment` 一致；补测 `split_git_source_uses_first_hash_and_rejects_surrounding_whitespace` 通过。
   - **CR7-11（P2）**：[session.rs](../../crates/arbitrate-agent/src/session.rs) `SessionRuntime::shutdown` 在检查点清理后显式 `drop(self.ledger.state.lock().unwrap().writer.take())`，消除多线程运行时下 `Run::drop` 释放 `<id>.lock` 竞态。
   - **CR7-12（P2）**：[bridge.rs](../../crates/arbitrate-tools/src/mcptool/bridge.rs) `mcptool::load_servers` 在三处 `DiscoveryError::Cancelled` 返回前均先 `let _ = discovery.session.close().await;` 回收已启动 MCP 子进程。
-- 延后 P2：无（待本次增量修复提交推送并通过三平台原生 CI 后，按 `AGENTS.md` 同步刷新 `docs/MIGRATION.md` 与 `docs/archive/m2-plan7-cli-acceptance/README.md` 中的最终实现 SHA 与 CI 编号）。
-- 本次未完成改动与清理情况：无（全部 5 个 `.rs` 修复文件与本记录均已本地验证通过，未擅自提交/推送，待用户确认）。
-- 验证结果（macOS arm64，固定工具链 `rust-toolchain.toml`，对应最新工作区摘要 `75dc5c35...`）：
+- 延后 P2：无。
+- 本次未完成改动与清理情况：无（全部 5 个 `.rs` 修复文件已提交为 `8e458e3`，三平台原生 CI 全绿，并已同步刷新 [docs/MIGRATION.md](../MIGRATION.md) 与 [Plan 7 交付归档](../archive/m2-plan7-cli-acceptance/README.md)）。
+- 验证结果（macOS arm64，固定工具链 `rust-toolchain.toml`，对应实现提交 `8e458e3` / 代码摘要 `75dc5c35...`）：
   - `cargo fmt --check --all`：通过（exit 0）。
   - `cargo clippy --workspace --locked -- -D warnings`：通过（exit 0，0 warnings）。
   - `cargo test --workspace --all-features --locked --test dependency_graph -- -q`：通过（8 passed, 0 failed）。
   - `cargo test --workspace --locked -- -q`：通过（1,307 passed, 0 failed, 6 ignored；其中 `live_deepseek_smoke` 等手工在线/门控用例按 D20 保持 `#[ignore]`）。
-  - 三平台原生 CI：前序实现 `ba592db` 已通过 Push CI `49688438928` 与 PR CI `49688445120`；本次增量修复（`CR7-07`–`CR7-12`）待用户授权提交推送后在 Linux / macOS / Windows 原生 runner 上复验。
-- 本地代码评审结论：**通过**（本地门禁全绿，零未解决 P0/P1）。待完成事项：获用户授权后提交并推送本次增量修复至 `origin/feat/m2-plan7-cli-acceptance`，等待三平台原生 CI 全绿并同步刷新 `docs/MIGRATION.md` 与 `docs/archive/m2-plan7-cli-acceptance/README.md`，再合并 PR 至 `main`。
+  - 三平台原生 CI（最终实现 SHA `8e458e37a42fa21b050da6c966e0f15971dc140d`）：Push CI `49749303032`（`ubuntu-latest` `153256465366`、`macos-latest` `153256464807`、`windows-latest` `153256465269`）与 PR #18 CI `49749313867`（`ubuntu-latest` `153256498278`、`macos-latest` `153256498653`、`windows-latest` `153256498586`）均一次全绿通过（前序实现 `ba592db` 已通过 Push CI `49688438928` 与 PR CI `49688445120`）。
+- 代码评审结论：**通过**（本地门禁与三平台原生 CI 均全绿，零未解决 P0/P1，具备 PR #18 合入 `main` 条件）。
