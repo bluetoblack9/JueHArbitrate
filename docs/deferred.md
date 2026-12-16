@@ -56,8 +56,8 @@ M1（Provider 层）已完成 M1.0–M1.4 全部交付与三平台原生 CI 验�
 
 ## 移交后续阶段与手工门控
 
-- **M2（状态 + 工具 + headless agent）**：`buildProvider` / lane 与 endpoint 优先级解析；通用 `llm::Message` 视图投影与附件未透传提示文案；`Anthropic` `max_tokens` 0→16384 归一化；OpenCode lane 强制传递 `x-opencode-session`；`strip_reasoning_content` → `resolve_images` / `resolve_files` 发送前编排；FIM 接入 edit 快路径、Search 接入 websearch 工具；`opencatalog` 启动时读取 `SEEK_OPENCODE_CATALOG`、安装可用缓存与后台刷新；`Tracker` 生产记账与锁定成本持久化恢复；`state` 磁盘 schema、`fileroute` 与资产库。
-- **M3（TUI + upgrade）**：`/model refresh` 与模型选择器 UI 接入 `Catalogue::rows()`；keymap 与 Windows 交互 PATH 提示集成。
-- **M4（编排）**：`Tracker::adopt_child` 接入子代理派生；`schedule_wakeup` 与 `routines`。
-- **M5（表面 + 运维）**：ASR / TTS 接入语音前端；冻结前端契约提取与服务接口适配。
-- **手工在线门控（永不进 CI，当前均为「未运行（未验证）」）**：DeepSeek 5 项（Chat / ChatStream / Files / TTS / ASR，见 `crates/arbitrate-deepseek/tests/smoke_manual.rs`）与 OpenCode 3 项（目录连通 / 聊天用量 / 网关计费资格，见 `crates/arbitrate-llm/tests/opencode_smoke_manual.rs`，须使用 `--release` 并核对控制台账单来源）。未补齐实测证据前不得声称在线或计费行为已确认。
+- [M2 阶段验收](archive/m2-plan7-cli-acceptance/README.md)已覆盖 M1 移交的七车道选择、请求头和 token 上限、附件发送、OpenCode 目录刷新、工具装配、记账与重启恢复。历史条目中的显式 `-install`、`projectmd`、`fileroute`、`friction` 和会话提炼已接入。以下保留阶段边界与未验证项。
+- **M3（TUI + upgrade）**：交互式 TUI、升级入口、`/model refresh` 与模型选择器、键位集成、Windows 交互 PATH 提示、`skill drafts show` 相似度检索。
+- **M4（编排）**：子代理派生与 `Tracker::adopt_child`、工作树、`goal`、`autopilot`、定时任务及四个保留工具名。
+- **M5（表面 + 运维）**：`keys`、`serve`、ACP、RPC、`-dream` 与 `-benchmark` 入口，ASR / TTS 语音前端及冻结前端契约适配。M6 承接完整评测与发布验证。
+- **手工在线门控（永不进 CI，当前均为「未运行（未验证）」）**：DeepSeek 5 项（Chat / ChatStream / Files / TTS / ASR，见 `crates/arbitrate-deepseek/tests/smoke_manual.rs`）与 OpenCode 3 项（目录连通 / 聊天用量 / 网关计费资格，见 `crates/arbitrate-llm/tests/opencode_smoke_manual.rs`，须使用 `--release` 并核对控制台账单来源）。M2 的 `tests/m2_acceptance.rs::live_deepseek_smoke` 也未运行，需要同时提供 `SEEK_SMOKE=1` 和 `DEEPSEEK_API_KEY`。未补齐实测证据前不得声称在线或计费行为已确认。

@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arbitrate_state::assets::{
     AssetsError, DEFAULT_MAX_DOC_BYTES, DEFAULT_MAX_IMAGE_BYTES, load_doc_bytes,
-    load_doc_bytes_with_max, load_image_data_url, load_image_data_url_with_max, resolve_path,
-    store_doc, store_doc_file, store_doc_file_with_max, store_doc_with_max, store_file,
-    store_file_with_max, store_image, store_image_with_max,
+    load_doc_bytes_with_max, load_image_data_url, load_image_data_url_with_max, read_image_source,
+    resolve_path, store_doc, store_doc_file, store_doc_file_with_max, store_doc_with_max,
+    store_file, store_file_with_max, store_image, store_image_with_max,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -567,4 +567,28 @@ fn managed_asset_load_and_dedup_reject_links() {
         stderr,
         "managed_asset_load_and_dedup_reject_links: PASSED (rejected managed symlinks; imported explicit source symlinks)"
     );
+}
+
+#[test]
+fn read_image_source_validates_mime_and_regular_file() {
+    let tmp = TestTempDir::new("read-image-source");
+    let png = tmp.path.join("pic.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\n1234").unwrap();
+    let (mime, bytes) = read_image_source(&png).unwrap();
+    assert_eq!(mime, "image/png");
+    assert_eq!(bytes, b"\x89PNG\r\n\x1a\n1234");
+
+    let bmp = tmp.path.join("unsupported.bmp");
+    std::fs::write(&bmp, b"BM1234").unwrap();
+    assert!(matches!(
+        read_image_source(&bmp),
+        Err(AssetsError::UnsupportedImageExt(_))
+    ));
+
+    let dir = tmp.path.join("dir.png");
+    std::fs::create_dir(&dir).unwrap();
+    assert!(matches!(
+        read_image_source(&dir),
+        Err(AssetsError::NotRegularFile { .. })
+    ));
 }

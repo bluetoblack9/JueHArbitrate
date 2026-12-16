@@ -465,6 +465,18 @@ pub fn store_doc_with_max(
     store_bytes(dir, ext, data, "document", max_bytes)
 }
 
+/// Read a referenced image once, using the same MIME, file and length gates
+/// whether the caller persists it or embeds its bytes for a single request.
+pub fn read_image_source(path: &Path) -> Result<(&'static str, Vec<u8>), AssetsError> {
+    let (_, mime) = image_ext_and_mime(path)
+        .ok_or_else(|| AssetsError::UnsupportedImageExt(normalized_ext_for_error(path)))?;
+    let file = open_explicit_source_regular_file(path)?;
+    Ok((
+        mime,
+        read_bounded_asset(file, path, "image", DEFAULT_MAX_IMAGE_BYTES)?,
+    ))
+}
+
 /// Reads an explicitly selected document using the regular-file and size gates of the asset store.
 pub fn read_doc_source(path: &Path) -> Result<Vec<u8>, AssetsError> {
     validate_doc_ext(path)?;

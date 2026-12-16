@@ -31,8 +31,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
           musl-gcc --version
-      - name: musl check (Linux only)
+      - name: Verify static musl binary (Linux only)
         if: matrix.os == 'ubuntu-latest'
+        shell: bash
         run: |
+          set -euo pipefail
           rustup target add x86_64-unknown-linux-musl
           cargo check --workspace --locked --target x86_64-unknown-linux-musl
+          cargo build --bin arbitrate --locked --target x86_64-unknown-linux-musl
+          binary=target/x86_64-unknown-linux-musl/debug/arbitrate
+          segments=$(readelf -lW "$binary")
+          dynamic=$(readelf -dW "$binary")
+          [[ "$segments" != *INTERP* && "$dynamic" != *"(NEEDED)"* ]]
+          version=$("$binary" -version)
+          [[ "$version" == "arbitrate 0.1.0" ]]

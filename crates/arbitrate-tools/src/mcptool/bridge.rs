@@ -231,7 +231,10 @@ where
         let deadline = Instant::now() + options.discovery_timeout;
         let attempt = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err(DiscoveryError::Cancelled),
+            () = cancel.cancelled() => {
+                let _ = discovery.session.close().await;
+                return Err(DiscoveryError::Cancelled);
+            }
             result = async { timeout_at(deadline, connect(name, config)).await } => result,
         };
         let client = match attempt {
@@ -264,6 +267,7 @@ where
                 definitions,
             }),
             Err(error) if error.kind == ErrorKind::Cancelled => {
+                let _ = discovery.session.close().await;
                 return Err(DiscoveryError::Cancelled);
             }
             Err(error) => {
@@ -273,6 +277,7 @@ where
         }
     }
     if cancel.is_cancelled() {
+        let _ = discovery.session.close().await;
         return Err(DiscoveryError::Cancelled);
     }
 

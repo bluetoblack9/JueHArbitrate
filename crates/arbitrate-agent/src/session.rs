@@ -18,27 +18,61 @@ use arbitrate_core::{
 use arbitrate_deepseek::{OwnedFileResolver, resolve::FileUploader};
 use arbitrate_state::{
     assets,
-    session::{Session, SessionWriter, generate_id},
+    session::{Session, SessionWriter, Store, generate_id},
     skill::SkillSet,
     skillstats::StatsWriter,
 };
 use arbitrate_tools::{
     askuser, bgjob,
     cancel::CancelSignal,
-    lspclient, mcpconfig,
-    permission::{Policy, Preference},
+    lspclient, mcpconfig, mcptool,
+    permission::{Policy, Preference, Workflow},
     registry::Registry,
-    tools::{self, SessionOptions, SessionTools, bash, plan, propose, skill, skillinstall},
+    tools::{
+        self, SessionOptions, SessionToolError, SessionTools, bash, plan, propose, skill,
+        skillinstall,
+    },
 };
 use std::{
+    collections::BTreeSet,
+    fmt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
-/// A writer already holding the session lock, or a read-only, committed history.
+/// A new managed session, an existing locked writer, or in-memory history.
 pub enum Storage {
+    Create { store: Store, session: Session },
     Save(SessionWriter),
     Memory(Option<Session>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStartError {
+    UnknownTools(String),
+    Cancelled,
+    Other(String),
+}
+
+impl fmt::Display for SessionStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownTools(message) | Self::Other(message) => f.write_str(message),
+            Self::Cancelled => f.write_str("session start cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for SessionStartError {}
+
+impl From<SessionToolError> for SessionStartError {
+    fn from(error: SessionToolError) -> Self {
+        match error {
+            SessionToolError::UnknownTools { .. } => Self::UnknownTools(error.to_string()),
+            SessionToolError::Discovery(mcptool::DiscoveryError::Cancelled) => Self::Cancelled,
+            _ => Self::Other(error.to_string()),
+        }
+    }
 }
 
 pub struct SessionBuilder<'a> {
@@ -58,6 +92,7 @@ pub struct SessionBuilder<'a> {
     pub skill_stats: Option<(Arc<StatsWriter>, skill::EnvFn)>,
     pub bash: bash::BashOptions,
     pub fim_model: String,
+    pub explicit_plan: bool,
 }
 pub struct SessionRuntime {
     pub agent: Agent,
@@ -173,32 +208,53 @@ impl<'a> SessionBuilder<'a> {
             skill_stats: None,
             bash: Default::default(),
             fim_model: String::new(),
+            explicit_plan: false,
         })
     }
 
     pub async fn start(
-        mut self,
+        self,
         storage: Storage,
         cancel: &CancelSignal,
     ) -> Result<SessionRuntime, String> {
-        let (mut writer, history) = match storage {
-            Storage::Save(writer) => (Some(writer), None),
-            Storage::Memory(history) => (None, history),
+        self.start_detailed(storage, cancel)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn start_detailed(
+        mut self,
+        storage: Storage,
+        cancel: &CancelSignal,
+    ) -> Result<SessionRuntime, SessionStartError> {
+        let (mut writer, history, create) = match storage {
+            Storage::Save(writer) => (Some(writer), None, None),
+            Storage::Memory(history) => (None, history, None),
+            Storage::Create { store, session } => {
+                if !session.messages.is_empty() || session.committed_message_count != 0 {
+                    return Err(SessionStartError::Other(
+                        "new session storage must start with no messages".into(),
+                    ));
+                }
+                (None, None, Some((store, session)))
+            }
         };
-        let save = writer.is_some();
+        let save = writer.is_some() || create.is_some();
         let prior = writer
             .as_ref()
             .map(SessionWriter::session)
             .or(history.as_ref());
-        let id = if let Some(w) = &writer {
-            w.id().to_owned()
-        } else {
-            generate_id().map_err(|e| e.to_string())?
+        let id = match (&writer, &create) {
+            (Some(writer), _) => writer.id().to_owned(),
+            (_, Some((_, session))) => session.id.clone(),
+            _ => generate_id().map_err(|err| SessionStartError::Other(err.to_string()))?,
         };
         let tracker = Arc::new(Tracker::new());
         let history = if let Some(s) = prior {
             if s.committed_message_count != s.messages.len() {
-                return Err("resume requires a committed session prefix".into());
+                return Err(SessionStartError::Other(
+                    "resume requires a committed session prefix".into(),
+                ));
             }
             tracker.set_base_locked(s.usage, s.cumulative_cost_usd);
             s.messages.clone()
@@ -209,6 +265,9 @@ impl<'a> SessionBuilder<'a> {
         let cfg = &mut self.config;
         let bridge = PlanBridge::new(self.policy.clone());
         bridge.restore(plan::reconstruct_workflow(&history));
+        if self.explicit_plan {
+            self.policy.set_workflow(Workflow::PlanAnalyze);
+        }
         let read_id = id.clone();
         cfg.session_id = Some(Arc::new(move || read_id.clone()));
         self.options.save = save;
@@ -243,9 +302,15 @@ impl<'a> SessionBuilder<'a> {
 
         let gate = ProjectGate::new(self.paths, &self.cwd, save);
         let checker = hooks::BashSyntaxChecker::with_executor(self.executor.clone());
+        if cancel.is_cancelled() {
+            return Err(SessionStartError::Cancelled);
+        }
         let loaded = gate
             .load_hooks(self.approve.as_deref_mut(), &checker, Some(cancel))
             .await;
+        if cancel.is_cancelled() {
+            return Err(SessionStartError::Cancelled);
+        }
         let project = gate.load_mcp(self.approve);
         let mut diagnostics = loaded.diagnostics;
         diagnostics.extend(project.diagnostics);
@@ -313,10 +378,12 @@ impl<'a> SessionBuilder<'a> {
             discovery: Default::default(),
         };
         let tools = Arc::new(
-            tools::assemble_session(Registry::new(), deps, self.options, Some(mcp), cancel)
-                .await
-                .map_err(|e| e.to_string())?,
+            tools::assemble_session(Registry::new(), deps, self.options, Some(mcp), cancel).await?,
         );
+        if cancel.is_cancelled() {
+            tools.shutdown().await;
+            return Err(SessionStartError::Cancelled);
+        }
         diagnostics.extend(tools.startup_diagnostics().iter().map(ToString::to_string));
         memory.set_recall_registered(tools.registry().contains("memory_recall"));
         let header = sysprompt::Header {
@@ -330,11 +397,24 @@ impl<'a> SessionBuilder<'a> {
             &header,
             sysprompt::mode_label(self.policy.pref(), self.policy.workflow()),
         );
+        let names = tools.registry().names();
+        if let Some(prior) = prior.filter(|session| !session.tools.is_empty())
+            && prior.tools.iter().collect::<BTreeSet<_>>() != names.iter().collect()
+        {
+            diagnostics.push("tools: 工具集变了，缓存会失效一次".into());
+        }
+        let create = create.map(|(store, mut session)| {
+            session.system_prompt.clone_from(&cfg.system_prompt);
+            session.cwd.clone_from(&header.cwd);
+            session.tools.clone_from(&names);
+            session.plan = self.policy.workflow() != Workflow::None;
+            (store, session)
+        });
         if let Some(w) = &mut writer {
             w.update_metadata(|m| {
                 *m.system_prompt = cfg.system_prompt.clone();
-                *m.cwd = header.cwd;
-                *m.tools = tools.registry().names();
+                *m.cwd = header.cwd.clone();
+                *m.tools = names;
             });
         }
         let ledger = Arc::new(Ledger {
@@ -369,7 +449,7 @@ impl<'a> SessionBuilder<'a> {
                 .into_iter()
                 .map(|w| w.message),
         );
-        let session = SessionRuntime {
+        let mut session = SessionRuntime {
             agent,
             tracker,
             id,
@@ -382,8 +462,22 @@ impl<'a> SessionBuilder<'a> {
             ledger,
         };
         if cancel.is_cancelled() {
+            // Startup never completed; do not delete pre-existing checkpoints or create lock files.
+            session.agent.cfg.checkpoint = None;
             session.shutdown().await;
-            return Err("session start cancelled".into());
+            return Err(SessionStartError::Cancelled);
+        }
+        // Session-start hooks can observe cancellation. Publish only once startup succeeds.
+        if let Some((store, new_session)) = create {
+            match store.create(new_session) {
+                Ok(writer) => session.ledger.state.lock().unwrap().writer = Some(writer),
+                Err(error) => {
+                    // Never owned this session ID; do not touch another session's checkpoints.
+                    session.agent.cfg.checkpoint = None;
+                    session.shutdown().await;
+                    return Err(SessionStartError::Other(error.to_string()));
+                }
+            }
         }
         Ok(session)
     }
@@ -418,6 +512,15 @@ impl SessionRuntime {
         warnings.extend(self.agent.take_warnings().into_iter().map(|w| w.message));
         warnings.extend(self.warnings.lock().unwrap().drain(..));
         warnings.extend(self.tools.shutdown().await);
+        if let Some(checkpoint) = self.agent.cfg.checkpoint.clone()
+            && let Err(error) =
+                tokio::task::spawn_blocking(move || checkpoint.on_session_end()).await
+        {
+            warnings.push(format!("checkpoint shutdown task failed: {error}"));
+        }
+        // Deterministically release the session writer lock before returning even if
+        // another thread is still dropping an Arc<Ledger> clone from Run::drop.
+        drop(self.ledger.state.lock().unwrap().writer.take());
         warnings
     }
 }

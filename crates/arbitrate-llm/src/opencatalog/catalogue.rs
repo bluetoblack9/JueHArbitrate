@@ -58,13 +58,33 @@ impl Catalogue {
         api_key: &str,
         cache_path: Option<&Path>,
     ) -> Result<usize, CatalogError> {
-        let snapshot = client.fetch(api_key).await?;
+        self.refresh_until(client, api_key, cache_path, std::future::pending())
+            .await
+            .map(|count| count.expect("pending never cancels"))
+    }
+
+    /// Cancellation applies only to fetching. Once publication starts, join it.
+    pub async fn refresh_until<F>(
+        &self,
+        client: &CatalogClient,
+        api_key: &str,
+        cache_path: Option<&Path>,
+        cancelled: F,
+    ) -> Result<Option<usize>, CatalogError>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let snapshot = tokio::select! {
+            biased;
+            _ = cancelled => return Ok(None),
+            result = client.fetch(api_key) => result?,
+        };
         let count = snapshot.models.len();
         let catalogue = self.clone();
         let path = cache_path.map(Path::to_path_buf);
         tokio::task::spawn_blocking(move || {
             catalogue.publish(snapshot, path.as_deref());
-            count
+            Some(count)
         })
         .await
         .map_err(CatalogError::BackgroundTask)
