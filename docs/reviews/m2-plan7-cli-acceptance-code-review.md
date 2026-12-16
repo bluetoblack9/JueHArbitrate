@@ -1,11 +1,12 @@
 # Code Review Status
 
-- 状态：已通过（本地完整评审与全部本地门禁已通过；待本修复提交的三平台原生 CI 通过后刷新归档与签收记录），2026-12-16。
+- 状态：已通过（本地完整评审与三平台原生 CI 均已通过，待 PR 合并签收），2026-12-16。
 - 目标计划及冻结基线：[2026-12-14-m2-plan7-cli-acceptance.md](../superpowers/plans/2026-12-14-m2-plan7-cli-acceptance.md)（`r3`，2026-12-15 冻结；原冻结正文 SHA-256 `75dde7186744e129d4b44ead1a99613c32e4140dee36783849a36d5ba71e8556`；D0 仅按授权将 §1.1 表格等义移入 [M2 测试矩阵表 3](../m2-test-matrix.md) 并追加实施覆盖记录，当前正文 SHA-256 `db8fee1c7627ba5ce347e3264522d377e4bcbd202a2602e0901a87e49fed050c`，未修改冻结计划要求或计划评审状态）。
 - 实施前基线及当前代码基线：
   - 实施前 `main` 基线：`92c167e23c2d4f898b01349c3d677aee489d58ec`（PR #17 合入 Plan 6）。
   - 评审前分支基线：`feat/m2-plan7-cli-acceptance` @ `de3c92e`（基于实现 `ebaa5fd`，相对 `main` 变更 61 个文件）。
-  - 本次完整评审验收基线（排除文档的 `Cargo.toml Cargo.lock src crates tests .github/workflows/ci.yml` 摘要）：`8f805823d84fd0819f43eced1edcf3e8f3171253225aabc10710c91e697a0cf6`（核查命令 `git ls-files --cached --others --exclude-standard -- Cargo.toml Cargo.lock src crates tests .github/workflows/ci.yml | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256`）。
+  - 本次完整评审最终实现提交：`ba592db0c1eebb07c726d06a28c0cd16ca4decb6`（代码摘要 `8f805823d84fd0819f43eced1edcf3e8f3171253225aabc10710c91e697a0cf6`，核查命令 `git ls-files --cached --others --exclude-standard -- Cargo.toml Cargo.lock src crates tests .github/workflows/ci.yml | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256`）。
+  - 三平台原生 CI（`ba592db`）：Push CI `49688438928`（`ubuntu-latest` `153055697807`、`macos-latest` `153055697793`、`windows-latest` `153055697324`）与 PR CI `49688445120`（`ubuntu-latest` `153055719109`、`macos-latest` `153055719025`、`windows-latest` `153055718673`）全部通过。
   - 本次评审修复变更范围（17 个 `.rs` 文件，`+800/-67` 行）：`crates/arbitrate-agent/src/session.rs`、`crates/arbitrate-agent/tests/session_runtime.rs`、`crates/arbitrate-state/tests/{assets.rs,session.rs}`、`crates/arbitrate-tools/tests/plan_snapshot.rs`、`src/cli/{fetchers.rs,headless.rs,provider.rs,setup.rs,trust.rs,vision.rs}`、`src/cli/subcommands/{checkpoint.rs,mod.rs,skill.rs}`、`tests/{cli_checkpoint.rs,cli_skill.rs,m2_headless.rs}`。
 - 本次阶段：完整评审。
 - 常规预算：完整评审 2/3，首次增量评审 0/2。
@@ -51,13 +52,12 @@
   - **P2-D**：[subcommands/mod.rs](../../src/cli/subcommands/mod.rs) 将 `duration()` 改为 `u128` 精确整数纳秒累积与上取整除法，消除 `1.1m`/`1.1h`/`0.1m0.2m` 的 IEEE-754 浮点 +1s 漂移并补测。
   - **P2-E**：[fetchers.rs](../../src/cli/fetchers.rs) 消除 `rejects_oversized_stream_without_a_content_length` 替身服务端 chunk 写循环中的 `.unwrap()` 竞态 panic。
   - **P2-F**：补齐 `assets::read_image_source`（[assets.rs](../../crates/arbitrate-state/tests/assets.rs)）、`plan::repair_final_plan_batch`（[plan_snapshot.rs](../../crates/arbitrate-tools/tests/plan_snapshot.rs)）、`provider` 端点脱敏校验（[provider.rs](../../src/cli/provider.rs)）、`vision` 标记/降级/字节格式化（[vision.rs](../../src/cli/vision.rs)）、`trust` 预取消双域拒批（[trust.rs](../../src/cli/trust.rs)）及 `headless::enabled_value`（[headless.rs](../../src/cli/headless.rs)）单测。
-- 延后 P2：
-  - `docs/MIGRATION.md` 与 `docs/archive/m2-plan7-cli-acceptance/README.md` 中的实现 SHA、测试计数与 CI run ID 须待本次修复提交的三平台原生 CI 全部通过后按 `AGENTS.md` 同步刷新（并补链本代码评审记录）。
+- 延后 P2：无（`docs/MIGRATION.md` 与 `docs/archive/m2-plan7-cli-acceptance/README.md` 已在三平台 CI 通过后同步刷新至 `ba592db` 并补链本记录）。
 - 本次未完成改动与清理情况：无。
 - 验证结果（macOS arm64，固定工具链 `rust-toolchain.toml`）：
   - `cargo fmt --check --all`：通过（exit 0）。
   - `cargo clippy --workspace --locked -- -D warnings`：通过（exit 0，0 warnings）。
   - `cargo test --workspace --all-features --locked --test dependency_graph -- -q`：通过（8 passed, 0 failed）。
   - `cargo test --workspace --locked -- -q`：通过（1,304 passed, 0 failed, 6 ignored；其中 `live_deepseek_smoke` 等手工在线/门控用例按 D20 保持 `#[ignore]`）。
-  - Linux Landlock `tests/sandbox_trampoline.rs`、Linux musl 静态二进制构建 + ELF 校验 + `-version` 冒烟、Windows 原生构建与测试：待推送至三平台原生 GitHub Actions CI 验证（本机为 macOS）。
-- 本地代码评审结论：**通过**。待完成事项：提交并推送本次修复至 `origin/feat/m2-plan7-cli-acceptance`，等待 Linux / macOS / Windows 三平台原生 CI 全部通过后，按 `AGENTS.md` 更新 `docs/MIGRATION.md`、`docs/archive/m2-plan7-cli-acceptance/README.md` 与本记录中的 CI 证据，再发起/合并目标为 `main` 的 PR。
+  - Linux / macOS / Windows 三平台原生 CI（`ba592db`）：Push CI `49688438928` 与 PR CI `49688445120` 三平台 6/6 全绿（含 Linux Landlock `tests/sandbox_trampoline.rs`、musl 工作区检查 + 产品静态二进制构建 + ELF 无 `PT_INTERP`/无 `DT_NEEDED` + `-version` 冒烟 + `cargo-deny`、Windows 原生构建与测试）。
+- 本地代码评审结论：**通过**（本地门禁与 `ba592db` 三平台原生 CI 均已通过，待 PR 评审合入 `main` 并同步签收）。
