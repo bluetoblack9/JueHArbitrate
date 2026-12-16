@@ -45,13 +45,16 @@ use std::{
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
-fn enabled(name: &str) -> bool {
-    env(name).is_some_and(|s| {
+fn enabled_value(value: Option<&str>) -> bool {
+    value.is_some_and(|s| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "on" | "yes"
         )
     })
+}
+fn enabled(name: &str) -> bool {
+    enabled_value(env(name).as_deref())
 }
 fn describe(err: impl std::fmt::Display) -> String {
     err.to_string()
@@ -142,7 +145,11 @@ pub async fn run_with(flags: Flags, host: Host, source: &CancelSource) -> i32 {
                     .ok()
                     .filter(|line| !line.is_empty())
             };
-            if let Err(e) = setup::wizard(&path, read, &mut io::stderr(), setup::ping).await {
+            if let Err(e) = setup::wizard(&path, read, &mut io::stderr(), |key| {
+                setup::ping(key, cancel.clone())
+            })
+            .await
+            {
                 return super::fail(e);
             }
         }
@@ -335,16 +342,16 @@ async fn execute(
     hook_executor: Option<Arc<dyn ProcessExecutor>>,
 ) -> Result<i32, String> {
     let cancel = &source.signal();
-    let cwd =
-        canonical_project_root(&std::env::current_dir().map_err(describe)?).map_err(describe)?;
-    let explicit_plan = flags.plan;
-    let (storage, effort) = storage(&mut flags, built.model, &cwd)?;
     if flags.prompt.is_empty() && !tty {
         flags.prompt = trust::input(cancel, false).map_err(describe)?
     }
     if flags.prompt.is_empty() {
         return Err("empty prompt (pass -p or pipe text on stdin)".into());
     }
+    let cwd =
+        canonical_project_root(&std::env::current_dir().map_err(describe)?).map_err(describe)?;
+    let explicit_plan = flags.plan;
+    let (storage, effort) = storage(&mut flags, built.model, &cwd)?;
     let suggest =
         !flags.no_suggest && cfg.suggest_reply_enabled() && matches!(built.lane, Lane::DeepSeek(_));
     let mut config = AgentConfig::new(built.lane, &flags.model);
@@ -407,6 +414,7 @@ async fn execute(
         &flags.prompt,
     );
     let (text, files) = runtime.router.route(cancel, &text).await;
+    flags.plan = runtime.bridge.policy.workflow() != Workflow::None;
     let result = drive(
         io::stdout(),
         runtime.agent.model(),
@@ -555,6 +563,17 @@ mod tests {
         .unwrap();
         assert!(result.unwrap_err().starts_with("stdout:"));
         producer.await.unwrap();
+    }
+
+    #[test]
+    fn enabled_value_parses_truthy_falsy_and_trimmed_strings() {
+        for truthy in ["1", "true", "yes", "on", "TRUE", "Yes", "ON", "  yes  "] {
+            assert!(enabled_value(Some(truthy)), "{truthy:?} must be true");
+        }
+        for falsy in ["", "0", "false", "no", "off", "FALSE", " ", "bogus"] {
+            assert!(!enabled_value(Some(falsy)), "{falsy:?} must be false");
+        }
+        assert!(!enabled_value(None));
     }
 }
 

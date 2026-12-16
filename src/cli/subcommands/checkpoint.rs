@@ -69,12 +69,18 @@ fn manager(session_flag: Option<&str>) -> Result<CheckpointManager, String> {
     .map_err(|error| format!("resolve session: {error}"))?
     .ok_or("no session to operate on — pass --session <id> or run `arbitrate -list`")?
     .session;
-    let cwd = if session.cwd.is_empty() {
+    let cwd: std::path::PathBuf = if session.cwd.is_empty() {
         std::env::current_dir().map_err(|error| error.to_string())?
     } else {
         session.cwd.into()
     };
-    let project = std::path::absolute(&cwd).map_err(|error| error.to_string())?;
+    let project = match arbitrate_core::paths::canonical_project_root(&cwd) {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::path::absolute(&cwd).map_err(|err| err.to_string())?
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     let paths = Paths::resolve().map_err(|error| error.to_string())?;
     Ok(CheckpointManager::new(CheckpointConfig {
         root: paths.root().to_owned(),
@@ -273,9 +279,8 @@ fn files(verb: &str, args: &[String]) -> Result<(), String> {
     let path = flags
         .positional
         .first()
-        .map(std::path::absolute)
-        .transpose()
-        .map_err(|error| error.to_string())?;
+        .map(|raw| resolve_target_path(raw))
+        .transpose()?;
     let count = usize::try_from(flags.int("n").unwrap_or(1).max(1)).unwrap_or(usize::MAX);
     let force = flags.bool("force").unwrap_or(false);
     let manager = manager(flags.string("session"))?;
@@ -293,6 +298,17 @@ fn files(verb: &str, args: &[String]) -> Result<(), String> {
         outcome.error
     };
     error.map_or(Ok(()), |error| Err(error.to_string()))
+}
+
+fn resolve_target_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    let abs = std::path::absolute(raw).map_err(|error| error.to_string())?;
+    if !raw.ends_with(['/', '\\'])
+        && let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+        && let Ok(canonical_parent) = arbitrate_core::paths::canonical_project_root(parent)
+    {
+        return Ok(canonical_parent.join(name));
+    }
+    Ok(abs)
 }
 
 fn digits(text: &str) -> Option<i64> {

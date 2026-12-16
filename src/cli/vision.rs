@@ -64,12 +64,16 @@ fn attach(
         .filter(|(w, h)| *w > 0 && *h > 0)
         .map(|(w, h)| format!(" · {w}x{h}"))
         .unwrap_or_default();
-    let size = match data.len() {
+    let size = human_bytes(data.len());
+    Ok((format!("attached natively{dims} · {size}"), part))
+}
+
+fn human_bytes(n: usize) -> String {
+    match n {
         n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / (1 << 20) as f64),
         n if n >= 1024 => format!("{} KiB", n >> 10),
         n => format!("{n} B"),
-    };
-    Ok((format!("attached natively{dims} · {size}"), part))
+    }
 }
 
 fn dimensions(data: &[u8]) -> Option<(u32, u32)> {
@@ -128,4 +132,33 @@ fn dimensions_skip_metadata_and_tolerate_truncation() {
     }
     assert_eq!(dimensions(b"\xff\xd8\xff\xe0\0\0"), None);
     assert_eq!(dimensions(b"RIFF....WEBP"), None);
+}
+
+#[test]
+fn route_markers_degradations_and_no_save_inline() {
+    let dir = std::env::temp_dir().join(format!("arbitrate-vision-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("shot.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x02").unwrap();
+    let bmp = dir.join("raw.bmp");
+    std::fs::write(&bmp, b"BM1234").unwrap();
+
+    // Non-vision model degrades with switch note and zero parts.
+    let (text, parts) = route(&dir, None, "deepseek-v4-pro", "look shot.png");
+    assert!(parts.is_empty());
+    assert!(text.contains("[image: shot.png — 当前模型不支持图片输入"));
+
+    // Vision model in no-save mode attaches inline data URL and degrades unsupported ext in-band.
+    let (text, parts) = route(&dir, None, "deepseek-flash", "look shot.png and raw.bmp");
+    assert_eq!(parts.len(), 1);
+    assert!(parts[0].asset.is_empty());
+    assert!(parts[0].url.starts_with("data:image/png;base64,"));
+    assert!(text.contains("\n\n[image: shot.png — attached natively · 3x2 · "));
+    assert!(text.contains("\n[image: raw.bmp — "));
+
+    // Human-byte formatting across B / KiB / MiB.
+    assert_eq!(human_bytes(512), "512 B");
+    assert_eq!(human_bytes(2048), "2 KiB");
+    assert_eq!(human_bytes(3 << 20), "3.0 MiB");
+    std::fs::remove_dir_all(dir).unwrap();
 }

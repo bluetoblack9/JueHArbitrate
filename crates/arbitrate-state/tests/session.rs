@@ -1270,3 +1270,56 @@ fn writer_update_metadata_and_repair_semantics() {
     let reloaded = store.load(&id).unwrap().session;
     assert_eq!(reloaded.messages[3].content, "(no output)");
 }
+
+#[test]
+fn replace_committed_messages_guards_dirty_writers_and_preserves_commit_boundary() {
+    let tmp = TempRoot::new("session-replace-committed");
+    let store = Store::at(tmp.path.join("sessions")).unwrap();
+    let sess =
+        Session::new_at("deepseek-chat", "/repo", "sys", false, false, 1_768_991_445).unwrap();
+    let id = sess.id.clone();
+    let mut writer = store.create(sess).unwrap();
+    writer.append_message(user_msg("turn 1")).unwrap();
+    writer.append_message(assistant_msg("reply 1")).unwrap();
+    writer.save_atomic_at(1_768_991_500).unwrap();
+
+    // Unchanged messages keep needs_rewrite == false and leave append_message unblocked.
+    let same = writer.session().messages.clone();
+    writer.replace_committed_messages(same).unwrap();
+    writer.append_message(user_msg("uncommitted")).unwrap();
+
+    // Dirty writer (uncommitted append) must be rejected with AppendRecoveryRequired.
+    assert!(matches!(
+        writer.replace_committed_messages(vec![user_msg("cannot replace")]),
+        Err(SessionError::AppendRecoveryRequired { .. })
+    ));
+    writer.save_atomic_at(1_768_991_510).unwrap();
+
+    // Changed messages keep old committed_message_count, set needs_rewrite, and block append until save_atomic.
+    let replaced = vec![user_msg("repaired only")];
+    writer.replace_committed_messages(replaced.clone()).unwrap();
+    assert_eq!(writer.session().committed_message_count, 3);
+    assert_eq!(writer.session().messages, replaced);
+    assert!(matches!(
+        writer.append_message(user_msg("blocked")),
+        Err(SessionError::AppendRecoveryRequired { .. })
+    ));
+    assert!(matches!(
+        writer.replace_committed_messages(vec![user_msg("second replace blocked")]),
+        Err(SessionError::AppendRecoveryRequired { .. })
+    ));
+
+    // Same writer lock and bound ID commit the rewrite cleanly.
+    assert_eq!(writer.id(), id);
+    writer.save_atomic_at(1_768_991_520).unwrap();
+    writer
+        .append_message(assistant_msg("after rewrite"))
+        .unwrap();
+    writer.save_atomic_at(1_768_991_530).unwrap();
+    drop(writer);
+
+    let reloaded = store.load(&id).unwrap().session;
+    assert_eq!(reloaded.messages.len(), 2);
+    assert_eq!(reloaded.messages[0].content, "repaired only");
+    assert_eq!(reloaded.messages[1].content, "after rewrite");
+}

@@ -12,7 +12,10 @@ use arbitrate_tools::{
     permission::{Policy, Preference, Workflow},
     registry::Registry,
     tools::{
-        plan::{Plan, RecoveryDecision, Status, artifact::Writer, reconstruct_workflow},
+        plan::{
+            Plan, RecoveryDecision, Status, artifact::Writer, reconstruct_workflow,
+            repair_final_plan_batch,
+        },
         propose::{Options, Propose, Sink},
     },
 };
@@ -326,4 +329,61 @@ fn no_save_leaves_plans_directory_absent() {
         None
     );
     assert!(!paths.root().exists());
+}
+
+#[test]
+fn repair_final_plan_batch_preserves_valid_pairs_and_keeps_ambiguous_ids_unresolved() {
+    // Non-plan trailing batch returns false without mutating.
+    let mut non_plan = vec![batch(&[("c1", "read", "{}")])];
+    assert!(!repair_final_plan_batch(&mut non_plan));
+    assert_eq!(non_plan.len(), 1);
+
+    // Malformed approval (corrupt propose arguments) paired with valid ID is retained, orphan dropped.
+    let mut malformed = vec![
+        batch(&[("p1", "propose", "{not-json"), ("orphan", "read", "{}")]),
+        result("p1", "propose", "[plan: approved]"),
+    ];
+    assert!(repair_final_plan_batch(&mut malformed));
+    assert_eq!(malformed.len(), 2);
+    assert_eq!(malformed[0].tool_calls.len(), 1);
+    assert_eq!(malformed[0].tool_calls[0].id, "p1");
+    assert_eq!(
+        reconstruct_workflow(&malformed).decision,
+        RecoveryDecision::Analyze
+    );
+
+    // Ambiguous duplicate IDs alone return false and must NOT become a valid approval.
+    let mut ambiguous = vec![
+        batch(&[
+            ("dup", "propose", ORIGINAL),
+            ("dup", "propose", ORIGINAL),
+            ("orphan", "read", "{}"),
+        ]),
+        result("dup", "propose", "[plan: approved]\n1. one"),
+    ];
+    assert!(!repair_final_plan_batch(&mut ambiguous));
+    assert_eq!(
+        reconstruct_workflow(&ambiguous).decision,
+        RecoveryDecision::Unrecorded,
+        "duplicate IDs must not become a valid approval after repair"
+    );
+
+    // When a valid plan pair coexists with duplicate IDs, only the unique valid pair survives.
+    let mut mixed = vec![
+        batch(&[
+            ("ok", "propose", ORIGINAL),
+            ("dup", "propose", ORIGINAL),
+            ("dup", "propose", ORIGINAL),
+        ]),
+        result("ok", "propose", "[plan: approved]"),
+        result("dup", "propose", "[plan: cancelled]"),
+    ];
+    assert!(repair_final_plan_batch(&mut mixed));
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(mixed[0].tool_calls.len(), 1);
+    assert_eq!(mixed[0].tool_calls[0].id, "ok");
+    assert_eq!(
+        reconstruct_workflow(&mixed).decision,
+        RecoveryDecision::Execute
+    );
 }

@@ -383,3 +383,16 @@ fn skill_drafts_review_dispatch_and_collision() {
     );
     assert!(!corrupt.exists());
 }
+
+#[test]
+fn skill_stats_rejects_invalid_earlier_repeated_durations() {
+    let fixture = Fixture::new();
+    failure(
+        fixture.skill(&["stats", "--since=1d", "--since=1h"]),
+        "invalid duration",
+    );
+    failure(
+        fixture.skill(&["stats", "--idle=bogus", "--idle=1h"]),
+        "invalid duration",
+    );
+}

@@ -223,3 +223,85 @@ fn git_checkpoint_list_dry_run_restore_and_prune() {
     );
     assert!(stdout(run(&root, &["checkpoint", "list", "--json"])).is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn checkpoint_and_undo_work_from_symlinked_cwd() {
+    let root = TempRoot::new("symlink-checkpoint");
+    let canonical = root.project_canonical("cwd");
+    let link = root.path.join("cwd-link");
+    std::os::unix::fs::symlink(&canonical, &link).unwrap();
+
+    let file = canonical.join("notes.txt");
+    fs::write(&file, "v1").unwrap();
+
+    // Case A: session recorded with canonical cwd, undo/redo invoked via relative path from symlinked cwd.
+    let (id, manager) = managed_session(&root, &canonical);
+    let snap = manager
+        .snapshot_file(&file, "edit", "edit")
+        .unwrap()
+        .unwrap();
+    fs::write(&file, "v2").unwrap();
+    manager.finalise_snapshot(snap, b"v2").unwrap();
+
+    let out = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+        .current_dir(&link)
+        .env("SEEK_HOME", root.user_root())
+        .env_remove("SEEK_SESSIONS_DIR")
+        .args(["undo", "--session", &id, "notes.txt"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "undo failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"v1");
+
+    let out = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+        .current_dir(&link)
+        .env("SEEK_HOME", root.user_root())
+        .env_remove("SEEK_SESSIONS_DIR")
+        .args(["redo", "--session", &id, "notes.txt"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "redo failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"v2");
+
+    // Case B: session with empty cwd falls back to symlinked current_dir and still resolves canonical project root.
+    let store = Store::at(root.user_root().join("sessions")).unwrap();
+    let empty_cwd_session = Session::new("deepseek-flash", "", "sys", false, false).unwrap();
+    let empty_id = empty_cwd_session.id.clone();
+    store.create(empty_cwd_session).unwrap();
+    let mgr_b = CheckpointManager::new(CheckpointConfig {
+        root: root.user_root(),
+        session_id: empty_id.clone(),
+        project_abs: canonical.clone(),
+        cwd: canonical.clone(),
+        keep_on_exit: true,
+        sink: None,
+        git: None,
+        clock: None,
+    });
+    let snap_b = mgr_b.snapshot_file(&file, "edit", "edit").unwrap().unwrap();
+    fs::write(&file, "v3").unwrap();
+    mgr_b.finalise_snapshot(snap_b, b"v3").unwrap();
+
+    let out = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+        .current_dir(&link)
+        .env("SEEK_HOME", root.user_root())
+        .env_remove("SEEK_SESSIONS_DIR")
+        .args(["undo", "--session", &empty_id])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "empty-cwd undo failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"v2");
+}

@@ -215,4 +215,26 @@ mod tests {
             assert_eq!(route.url, "http://env");
         }
     }
+
+    #[test]
+    fn endpoint_validation_rejects_bad_schemes_credentials_and_fragments_without_leaking_secrets() {
+        let secret = "super-secret-pass";
+        let cred_url = format!("https://user:{secret}@example.com/v1/chat");
+        let cfg = Config::default();
+        for bad in [
+            "ftp://example.com/chat",
+            "https://",
+            &cred_url,
+            "https://example.com/v1/chat#frag",
+        ] {
+            let mut flags = Flags::parse(&[]).unwrap();
+            flags.provider = "compatible".into();
+            flags.base_url = bad.into();
+            let err = match build(&flags, &cfg, &|_| None, None) {
+                Ok(_) => panic!("expected invalid endpoint error for {bad}"),
+                Err(err) => err,
+            };
+            assert!(!err.contains(secret), "secret leaked in error: {err}");
+        }
+    }
 }

@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::duration;
-use crate::cli::args::{FlagError, FlagKind, FlagParser};
+use crate::cli::args::{FlagError, FlagKind, FlagParser, parse_leaf_with};
 use crate::cli::fetchers::{GitSubprocessFetcher, HttpTarballFetcher};
 
 const HELP: &str = "arbitrate skill — manage installed skill packages
@@ -615,7 +615,10 @@ fn print_histogram(label: &str, histogram: &BTreeMap<String, u64>) {
 
 fn stats(args: &[String]) -> Result<(), String> {
     use FlagKind::{Bool, Int, String};
-    let flags = parse(
+    let mut since = 720 * 3600;
+    let mut idle = None;
+    let usage = format!("{STATS}\n");
+    let flags = parse_leaf_with(
         args,
         &[
             ("top", Int),
@@ -624,20 +627,16 @@ fn stats(args: &[String]) -> Result<(), String> {
             ("idle", String),
             ("json", Bool),
         ],
-        STATS,
+        &usage,
+        |name, value| {
+            match name {
+                "since" => since = duration(value)?,
+                "idle" => idle = Some(duration(value)?),
+                _ => {}
+            }
+            Ok(())
+        },
     )?;
-    let parse_duration = |name| {
-        flags
-            .string(name)
-            .map(duration)
-            .transpose()
-            .map_err(|error| {
-                eprintln!("{error}");
-                usage_error(STATS, error)
-            })
-    };
-    let since = parse_duration("since")?.unwrap_or(720 * 3600);
-    let idle = parse_duration("idle")?;
     let distill = flags.bool("distill").unwrap_or_default();
     let as_json = flags.bool("json").unwrap_or_default();
     if let Some(idle) = idle {

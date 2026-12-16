@@ -60,3 +60,31 @@ pub fn approve(preview: TrustPreview<'_>, cancel: &CancelSignal) -> bool {
         !cancel.is_cancelled() && matches!(s.trim().to_ascii_lowercase().as_str(), "yes" | "y")
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arbitrate_agent::hooksconfig::Scope;
+    use arbitrate_tools::cancel::CancelSource;
+    use std::path::Path;
+
+    #[test]
+    fn cancelled_input_and_approve_return_immediately() {
+        let (source, signal) = CancelSource::new();
+        source.cancel();
+        let err = input(&signal, true).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        for scope in [Scope::Hooks, Scope::Mcp] {
+            assert!(!approve(
+                TrustPreview {
+                    scope,
+                    project: Path::new("/proj"),
+                    path: Path::new("/proj/.arbitrate/config"),
+                    sha256: "0123456789abcdef",
+                    hooks: None,
+                },
+                &signal,
+            ));
+        }
+    }
+}

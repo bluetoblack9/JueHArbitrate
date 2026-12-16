@@ -427,9 +427,10 @@ mod tests {
                     .unwrap();
                 let chunk = vec![0; 64 * 1024];
                 for _ in 0..513 {
-                    stream.write_all(b"10000\r\n").unwrap();
-                    stream.write_all(&chunk).unwrap();
-                    if stream.write_all(b"\r\n").is_err() {
+                    if stream.write_all(b"10000\r\n").is_err()
+                        || stream.write_all(&chunk).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                    {
                         return;
                     }
                 }

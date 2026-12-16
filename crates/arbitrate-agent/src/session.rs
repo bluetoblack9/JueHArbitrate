@@ -230,7 +230,14 @@ impl<'a> SessionBuilder<'a> {
         let (mut writer, history, create) = match storage {
             Storage::Save(writer) => (Some(writer), None, None),
             Storage::Memory(history) => (None, history, None),
-            Storage::Create { store, session } => (None, None, Some((store, session))),
+            Storage::Create { store, session } => {
+                if !session.messages.is_empty() || session.committed_message_count != 0 {
+                    return Err(SessionStartError::Other(
+                        "new session storage must start with no messages".into(),
+                    ));
+                }
+                (None, None, Some((store, session)))
+            }
         };
         let save = writer.is_some() || create.is_some();
         let prior = writer

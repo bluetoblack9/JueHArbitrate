@@ -6,6 +6,7 @@ use arbitrate_deepseek::{
     Client,
     wire::{ChatRequest, MODEL_V41_FLASH},
 };
+use arbitrate_tools::cancel::CancelSignal;
 use std::{io::Write, path::Path, time::Duration};
 
 const MENU: [(&str, &str, &str); 6] = [
@@ -26,7 +27,10 @@ pub fn needed(cfg: &Config, env: EnvLookup<'_>) -> bool {
         .all(|(id, _, _)| config::key_for_with(cfg, id, env).is_empty())
 }
 
-pub async fn ping(key: String) -> Result<(), String> {
+pub async fn ping(key: String, cancel: CancelSignal) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
     let client = Client::new(key).map_err(|e| e.to_string())?;
     let request = ChatRequest {
         model: MODEL_V41_FLASH.into(),
@@ -38,12 +42,18 @@ pub async fn ping(key: String) -> Result<(), String> {
         max_tokens: 1,
         ..Default::default()
     };
-    let (_tx, mut rx) = tokio::sync::watch::channel(false);
-    tokio::time::timeout(Duration::from_secs(10), client.chat(&request, &mut rx))
+    let (tx, mut rx) = tokio::sync::watch::channel(false);
+    let forward = tokio::spawn(async move {
+        cancel.cancelled().await;
+        tx.send_replace(true);
+    });
+    let result = tokio::time::timeout(Duration::from_secs(10), client.chat(&request, &mut rx))
         .await
         .map_err(|_| "verification timed out")?
         .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    forward.abort();
+    result
 }
 
 pub async fn wizard<F: Future<Output = Result<(), String>>>(
@@ -190,4 +200,32 @@ async fn successful_probe_saves_configuration_and_invalid_files_are_never_overwr
     assert!(err.contains("load existing config"));
     assert_eq!(std::fs::read(&path).unwrap(), b"{");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn wizard_propagates_save_error_and_ping_respects_cancel() {
+    let root = std::env::temp_dir().join(format!("arbitrate-setup-err-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let blocker = root.join("not-a-dir");
+    std::fs::write(&blocker, b"file").unwrap();
+    let unwritable = blocker.join("config.json");
+    let mut input = ["6", "glm-key"].into_iter();
+    let err = wizard(
+        &unwritable,
+        || input.next().map(str::to_owned),
+        &mut Vec::new(),
+        |_| async { panic!("GLM must not probe") },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("setup: save config") || err.contains("setup: load existing config"),
+        "unexpected error: {err}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+
+    let (source, signal) = arbitrate_tools::cancel::CancelSource::new();
+    source.cancel();
+    let err = ping("sk-test".into(), signal).await.unwrap_err();
+    assert_eq!(err, "cancelled");
 }

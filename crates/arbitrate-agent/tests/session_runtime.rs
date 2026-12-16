@@ -630,3 +630,145 @@ async fn cancelled_hook_approval_stops_before_mcp_approval() {
     assert!(matches!(result, Err(SessionStartError::Cancelled)));
     assert!(!paths.sessions().exists());
 }
+
+#[tokio::test]
+async fn create_storage_rejects_non_empty_messages_and_nonzero_committed_count() {
+    use arbitrate_agent::session::SessionStartError;
+    use arbitrate_core::paths::canonical_project_root;
+
+    let dir = Dir::new();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    let paths = Paths::from_root(cwd.join("home"));
+    let (_, cancel) = CancelSource::new();
+
+    let store = Store::at(paths.sessions()).unwrap();
+    let mut with_messages = Session::new("model", "", "", false, false).unwrap();
+    with_messages.messages.push(arbitrate_core::types::Message {
+        role: "user".into(),
+        content: "hi".into(),
+        ..Default::default()
+    });
+    let builder = SessionBuilder::new(
+        &paths,
+        &cwd,
+        Script::new(vec![]).config(),
+        Preference::Deny,
+        "date",
+    )
+    .unwrap();
+    let err = builder
+        .start_detailed(
+            Storage::Create {
+                store,
+                session: with_messages,
+            },
+            &cancel,
+        )
+        .await
+        .err()
+        .expect("non-empty create storage must fail");
+    assert!(matches!(err, SessionStartError::Other(_)));
+    assert!(!paths.sessions().exists());
+
+    let store = Store::at(paths.sessions()).unwrap();
+    let mut with_count = Session::new("model", "", "", false, false).unwrap();
+    with_count.committed_message_count = 1;
+    let builder = SessionBuilder::new(
+        &paths,
+        &cwd,
+        Script::new(vec![]).config(),
+        Preference::Deny,
+        "date",
+    )
+    .unwrap();
+    let err = builder
+        .start_detailed(
+            Storage::Create {
+                store,
+                session: with_count,
+            },
+            &cancel,
+        )
+        .await
+        .err()
+        .expect("nonzero committed_message_count create storage must fail");
+    assert!(matches!(err, SessionStartError::Other(_)));
+    assert!(!paths.sessions().exists());
+}
+
+#[tokio::test]
+async fn cancelled_during_mcp_approval_stops_before_create_and_store_collision_shuts_down() {
+    use arbitrate_agent::{hooksconfig::TrustPreview, session::SessionStartError};
+    use arbitrate_core::paths::{canonical_project_root, project_mcp_json};
+
+    let dir = Dir::new();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    let paths = Paths::from_root(cwd.join("home"));
+    let mcp_path = project_mcp_json(&cwd);
+    std::fs::create_dir_all(mcp_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mcp_path,
+        r#"{"mcpServers":{"fixture":{"command":"unused"}}}"#,
+    )
+    .unwrap();
+
+    // Guard 3: cancel inside MCP approval before assemble_session finishes.
+    let store = Store::at(paths.sessions()).unwrap();
+    let session = Session::new("model", "", "", false, false).unwrap();
+    let (source, cancel) = CancelSource::new();
+    let mut approve = |preview: TrustPreview<'_>| {
+        assert_eq!(preview.path, mcp_path);
+        source.cancel();
+        true
+    };
+    let mut builder = SessionBuilder::new(
+        &paths,
+        &cwd,
+        Script::new(vec![]).config(),
+        Preference::Deny,
+        "date",
+    )
+    .unwrap();
+    builder.approve = Some(&mut approve);
+    let result = builder
+        .start_detailed(Storage::Create { store, session }, &cancel)
+        .await;
+    assert!(matches!(result, Err(SessionStartError::Cancelled)));
+    assert!(!paths.sessions().exists());
+
+    // Store::create collision (AlreadyExists) shuts down acquired resources and preserves original bytes.
+    std::fs::remove_file(&mcp_path).unwrap();
+    let store = Store::at(paths.sessions()).unwrap();
+    let existing = Session::new("model", "", "", false, false).unwrap();
+    let id = existing.id.clone();
+    let existing_writer = store.create(existing).unwrap();
+    drop(existing_writer);
+    let jsonl = paths.sessions().join(format!("{id}.jsonl"));
+    let before = std::fs::read(&jsonl).unwrap();
+
+    let mut duplicate = Session::new("model", "", "", false, false).unwrap();
+    duplicate.id = id.clone();
+    let (_, live_cancel) = CancelSource::new();
+    let builder = SessionBuilder::new(
+        &paths,
+        &cwd,
+        Script::new(vec![]).config(),
+        Preference::Deny,
+        "date",
+    )
+    .unwrap();
+    let err = builder
+        .start_detailed(
+            Storage::Create {
+                store: store.clone(),
+                session: duplicate,
+            },
+            &live_cancel,
+        )
+        .await
+        .err()
+        .expect("duplicate id create must fail");
+    assert!(matches!(err, SessionStartError::Other(_)));
+    assert_eq!(std::fs::read(&jsonl).unwrap(), before);
+    assert!(store.open_for_resume(&id).is_ok());
+}
