@@ -449,7 +449,7 @@ impl<'a> SessionBuilder<'a> {
                 .into_iter()
                 .map(|w| w.message),
         );
-        let session = SessionRuntime {
+        let mut session = SessionRuntime {
             agent,
             tracker,
             id,
@@ -462,6 +462,8 @@ impl<'a> SessionBuilder<'a> {
             ledger,
         };
         if cancel.is_cancelled() {
+            // Startup never completed; do not delete pre-existing checkpoints or create lock files.
+            session.agent.cfg.checkpoint = None;
             session.shutdown().await;
             return Err(SessionStartError::Cancelled);
         }
@@ -470,6 +472,8 @@ impl<'a> SessionBuilder<'a> {
             match store.create(new_session) {
                 Ok(writer) => session.ledger.state.lock().unwrap().writer = Some(writer),
                 Err(error) => {
+                    // Never owned this session ID; do not touch another session's checkpoints.
+                    session.agent.cfg.checkpoint = None;
                     session.shutdown().await;
                     return Err(SessionStartError::Other(error.to_string()));
                 }
@@ -514,6 +518,9 @@ impl SessionRuntime {
         {
             warnings.push(format!("checkpoint shutdown task failed: {error}"));
         }
+        // Deterministically release the session writer lock before returning even if
+        // another thread is still dropping an Arc<Ledger> clone from Run::drop.
+        drop(self.ledger.state.lock().unwrap().writer.take());
         warnings
     }
 }

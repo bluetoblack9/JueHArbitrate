@@ -772,3 +772,129 @@ async fn cancelled_during_mcp_approval_stops_before_create_and_store_collision_s
     assert_eq!(std::fs::read(&jsonl).unwrap(), before);
     assert!(store.open_for_resume(&id).is_ok());
 }
+
+#[tokio::test]
+async fn failed_create_and_cancelled_startup_preserve_existing_checkpoints_and_avoid_lock_file() {
+    use arbitrate_agent::{
+        hooks::{HookFuture, ProcessCommand, ProcessExecutor, ProcessOutput},
+        session::SessionStartError,
+    };
+    use arbitrate_core::paths::{canonical_project_root, project_id};
+    use arbitrate_state::checkpoint::{CheckpointConfig, CheckpointManager};
+    use arbitrate_tools::{bgjob::CaptureStatus, cancel::CancelSignal};
+    use std::sync::Arc;
+
+    let dir = Dir::new();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    let paths = Paths::from_root(cwd.join("home"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let existing = Session::new("model", "", "", false, false).unwrap();
+    let id = existing.id.clone();
+    drop(store.create(existing).unwrap());
+
+    let project_dir = paths.root().join("projects").join(project_id(&cwd));
+    let checkpoints_dir = project_dir.join("sessions").join(&id).join("checkpoints");
+    std::fs::create_dir_all(&checkpoints_dir).unwrap();
+    let sentinel = checkpoints_dir.join("keep.txt");
+    std::fs::write(&sentinel, b"preserved").unwrap();
+    let lock_file = project_dir.join(".checkpoint.lock");
+    assert!(!lock_file.exists());
+
+    // 1. Storage::Create collision (AlreadyExists) must NOT delete existing checkpoints or create .checkpoint.lock.
+    let mut duplicate = Session::new("model", "", "", false, false).unwrap();
+    duplicate.id = id.clone();
+    let (_, live_cancel) = CancelSource::new();
+    let mut builder = SessionBuilder::new(
+        &paths,
+        &cwd,
+        Script::new(vec![]).config(),
+        Preference::Deny,
+        "date",
+    )
+    .unwrap();
+    builder.config.checkpoint = Some(Arc::new(CheckpointManager::new(CheckpointConfig {
+        root: paths.root().to_owned(),
+        session_id: id.clone(),
+        project_abs: cwd.clone(),
+        cwd: cwd.clone(),
+        keep_on_exit: false,
+        sink: None,
+        git: None,
+        clock: None,
+    })));
+    let err = builder
+        .start_detailed(
+            Storage::Create {
+                store: store.clone(),
+                session: duplicate,
+            },
+            &live_cancel,
+        )
+        .await
+        .err()
+        .expect("collision must fail");
+    assert!(matches!(err, SessionStartError::Other(_)));
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserved");
+    assert!(!lock_file.exists());
+
+    // 2. Cancellation during SessionStart hook on Storage::Save must NOT delete preserved checkpoints or create .checkpoint.lock.
+    let user_hooks = paths.user_hooks_toml();
+    std::fs::create_dir_all(user_hooks.parent().unwrap()).unwrap();
+    std::fs::write(
+        &user_hooks,
+        "[[session_start]]\nname = 'cancel-me'\ncommand = 'true'\n",
+    )
+    .unwrap();
+    struct CancellingExec(CancelSource);
+    impl ProcessExecutor for CancellingExec {
+        fn run<'a>(
+            &'a self,
+            request: ProcessCommand,
+            _: Option<&'a CancelSignal>,
+        ) -> HookFuture<'a, ProcessOutput> {
+            let is_syntax = request.args.first().is_some_and(|a| a == "-n");
+            Box::pin(async move {
+                if !is_syntax {
+                    self.0.cancel();
+                }
+                ProcessOutput {
+                    status: CaptureStatus::Exited(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    cleanup_error: None,
+                }
+            })
+        }
+    }
+    let (source, cancel) = CancelSource::new();
+    let writer = store.open_for_resume(&id).unwrap().writer;
+    let mut builder = SessionBuilder::new(
+        &paths,
+        &cwd,
+        Script::new(vec![]).config(),
+        Preference::Deny,
+        "date",
+    )
+    .unwrap();
+    builder.executor = Arc::new(CancellingExec(source));
+    builder.config.checkpoint = Some(Arc::new(CheckpointManager::new(CheckpointConfig {
+        root: paths.root().to_owned(),
+        session_id: id.clone(),
+        project_abs: cwd.clone(),
+        cwd: cwd.clone(),
+        keep_on_exit: false,
+        sink: None,
+        git: None,
+        clock: None,
+    })));
+    let err = builder
+        .start_detailed(Storage::Save(writer), &cancel)
+        .await
+        .err()
+        .expect("cancelled startup must fail");
+    assert!(matches!(err, SessionStartError::Cancelled));
+    assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserved");
+    assert!(!lock_file.exists());
+    // Writer lock must also be released cleanly after cancelled startup.
+    assert!(store.open_for_resume(&id).is_ok());
+}

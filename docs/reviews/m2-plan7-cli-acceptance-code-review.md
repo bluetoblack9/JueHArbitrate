@@ -1,16 +1,15 @@
 # Code Review Status
 
-- 状态：已通过（本地完整评审与三平台原生 CI 均已通过，待 PR 合并签收），2026-12-16。
+- 状态：已通过（本地首次增量评审与全量本地门禁已通过；本次增量修复位于工作区，待获准提交推送并通过三平台原生 CI 后刷新归档与签收记录），2026-12-16。
 - 目标计划及冻结基线：[2026-12-14-m2-plan7-cli-acceptance.md](../superpowers/plans/2026-12-14-m2-plan7-cli-acceptance.md)（`r3`，2026-12-15 冻结；原冻结正文 SHA-256 `75dde7186744e129d4b44ead1a99613c32e4140dee36783849a36d5ba71e8556`；D0 仅按授权将 §1.1 表格等义移入 [M2 测试矩阵表 3](../m2-test-matrix.md) 并追加实施覆盖记录，当前正文 SHA-256 `db8fee1c7627ba5ce347e3264522d377e4bcbd202a2602e0901a87e49fed050c`，未修改冻结计划要求或计划评审状态）。
 - 实施前基线及当前代码基线：
   - 实施前 `main` 基线：`92c167e23c2d4f898b01349c3d677aee489d58ec`（PR #17 合入 Plan 6）。
   - 评审前分支基线：`feat/m2-plan7-cli-acceptance` @ `de3c92e`（基于实现 `ebaa5fd`，相对 `main` 变更 61 个文件）。
-  - 本次完整评审最终实现提交：`ba592db0c1eebb07c726d06a28c0cd16ca4decb6`（代码摘要 `8f805823d84fd0819f43eced1edcf3e8f3171253225aabc10710c91e697a0cf6`，核查命令 `git ls-files --cached --others --exclude-standard -- Cargo.toml Cargo.lock src crates tests .github/workflows/ci.yml | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256`）。
-  - 三平台原生 CI（`ba592db`）：Push CI `49688438928`（`ubuntu-latest` `153055697807`、`macos-latest` `153055697793`、`windows-latest` `153055697324`）与 PR CI `49688445120`（`ubuntu-latest` `153055719109`、`macos-latest` `153055719025`、`windows-latest` `153055718673`）全部通过。
-  - 本次评审修复变更范围（17 个 `.rs` 文件，`+800/-67` 行）：`crates/arbitrate-agent/src/session.rs`、`crates/arbitrate-agent/tests/session_runtime.rs`、`crates/arbitrate-state/tests/{assets.rs,session.rs}`、`crates/arbitrate-tools/tests/plan_snapshot.rs`、`src/cli/{fetchers.rs,headless.rs,provider.rs,setup.rs,trust.rs,vision.rs}`、`src/cli/subcommands/{checkpoint.rs,mod.rs,skill.rs}`、`tests/{cli_checkpoint.rs,cli_skill.rs,m2_headless.rs}`。
-- 本次阶段：完整评审。
-- 常规预算：完整评审 2/3，首次增量评审 0/2。
-- 后续阶段及本次实际轮次：无后续阶段。第 1 轮由三位独立只读子代理全维度核查 D0–D4 全部 61 个变更文件并集中修复 6 项 P1 与 6 项关联 P2；第 2 轮独立复核全部修复项、跨平台语义及边界条件，确认零新增 P0/P1 并完成全量本地门禁验证。
+  - 完整评审实现提交：`ba592db0c1eebb07c726d06a28c0cd16ca4decb6`（代码摘要 `8f805823d84fd0819f43eced1edcf3e8f3171253225aabc10710c91e697a0cf6`），Push CI `49688438928` 与 PR CI `49688445120` 三平台通过；归档提交 `07f8d17`。
+  - 本次首次增量评审当前验收基线：`HEAD` `07f8d17` + 工作区未暂存修复（5 个 `.rs` 文件，`+283/-30` 行：`crates/arbitrate-agent/src/session.rs`、`crates/arbitrate-agent/tests/session_runtime.rs`、`crates/arbitrate-tools/src/mcptool/bridge.rs`、`src/cli/fetchers.rs`、`src/cli/headless.rs`），排除文档后的代码与 CI 摘要为 `75dc5c35cb447b32b8b97437349459a52ddcdeeefb49f31c8c5bb5a4e5d297dd`（核查命令 `git ls-files --cached --others --exclude-standard -- Cargo.toml Cargo.lock src crates tests .github/workflows/ci.yml | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256`）。
+- 本次阶段：首次增量评审。
+- 常规预算：完整评审 2/3，首次增量评审 2/2。
+- 后续阶段及本次实际轮次：无后续阶段。本次首次增量评审共 2 轮：第 1 轮在 `07f8d17` 基线上对并发、信号、生命周期、安全边界与 CLI/子命令等价性做对抗深查，发现并集中修复 2 项 P1（`CR7-07`–`CR7-08`）与 4 项 P2（`CR7-09`–`CR7-12`）；第 2 轮复核全部 5 个文件的最终改动、边界条件与全量本地门禁，确认零新增 P0/P1。
 - 完整评审覆盖及复核：已完成。全量核对 Plan 7 D0–D4、跨 crate 修改（`core`/`state`/`llm`/`tools`/`agent`）、`.github/workflows/ci.yml`、`Cargo.toml`/`Cargo.lock`、`src/cli/**`、`tests/**`、CLI 审计 `J1`–`J17`、两份 CLI fixture、M2 测试矩阵表 1–3 与上游只读参考 `cb27b90d`，并在集中修复后完成第 2 轮全维度回归复核。
 - 任务与验收覆盖：
   - 上游静态参考：本地 Seek 只读锁定提交 `cb27b90d2979f5f840526100b28ade586d034df9`（`cmd/seek/{main,pathprompt,setup,visioninput,hooks_trust}.go`、`cmd/seek/*_test.go`、`internal/{sessioncli,memorycli,checkpointcli,skillcli,hookscli}/`、`internal/skillmgr/git.go`），仅静态核对，零运行/编译 Go。
@@ -45,6 +44,14 @@
     - 依据：`src/cli/subcommands/skill.rs:616-640` 在 `FlagParser::parse` 之后仅校验最后一个值，导致 `skill stats --since=1d --since=1h` 与 `--idle=bogus --idle=1h` 误返回 exit 0，违背上游 `fs.Duration` 解析期校验契约。
     - 修复位置：[skill.rs](../../src/cli/subcommands/skill.rs)（改用 `parse_leaf_with` 在解析阶段逐次校验 `--since`/`--idle`）。
     - 验证结果：`cli_skill::skill_stats_rejects_invalid_earlier_repeated_durations`（[cli_skill.rs](../../tests/cli_skill.rs)）通过。
+  - **CR7-07（P1）`SessionBuilder::start_detailed` 在 `store.create` 冲突或启动取消路径调用 `session.shutdown()`，误触发 `checkpoint.on_session_end()` 删除既有/活跃会话的文件检查点并创建 `.checkpoint.lock`**。
+    - 依据：`crates/arbitrate-agent/src/session.rs:464-476` 调 `session.shutdown().await` 时未清空未生效会话的 `checkpoint`；`cleanup_file_checkpoints()`（`snapshot.rs:308-322`）在 `keep_on_exit == false` 下会获取 `.checkpoint.lock` 并 `remove_dir_all_force` 删除同 ID 检查点目录，导致 `AlreadyExists`/`Locked` 碰撞或 `SessionStart` 取消误删他人或历史检查点。
+    - 修复位置：[session.rs](../../crates/arbitrate-agent/src/session.rs)（在 `cancel.is_cancelled()` 与 `store.create` 失败分支调用 `session.shutdown().await` 前均置 `session.agent.cfg.checkpoint = None`）。
+    - 验证结果：`session_runtime::failed_create_and_cancelled_startup_preserve_existing_checkpoints_and_avoid_lock_file`（[session_runtime.rs](../../crates/arbitrate-agent/tests/session_runtime.rs)）验证碰撞与启动取消均保留既有检查点、零 `.checkpoint.lock` 创建且释放写者锁，通过。
+  - **CR7-08（P1）首次 `SIGINT`/`SIGTERM` 后信号监听线程即退出，而 `tokio::signal` 已永久接管进程信号处理，导致关停期间二次 Ctrl+C / `SIGTERM` 被永久吞掉**。
+    - 依据：`src/cli/headless.rs:88-115` 在首次信号调用 `watcher.cancel()` 后直接结束监听线程；若关停卡在慢速 `skill_fetch`/hook/锁等待中，二次信号无法中断进程。
+    - 修复位置：[headless.rs](../../src/cli/headless.rs)（抽取 `drive_signals`，首次信号触发优雅取消后保持监听，若关停未完成即收到二次信号则按 `130`/`143` 立即退出）。
+    - 验证结果：`cli::headless::tests::signal_driver_cancels_on_first_and_forces_exit_on_second`（[headless.rs](../../src/cli/headless.rs)）覆盖正常退出、单次优雅取消与二次强制退出三条路径，通过。
 - 未解决 P0/P1：无。
 - 本次已解决 P2：
   - **P2-A**：[setup.rs](../../src/cli/setup.rs) 与 [headless.rs](../../src/cli/headless.rs) 将 `CancelSignal` 透传至 `setup::ping`，避免 Ctrl+C 等待 10 秒超时；单测验证预取消立即返回 `"cancelled"`。
@@ -52,12 +59,16 @@
   - **P2-D**：[subcommands/mod.rs](../../src/cli/subcommands/mod.rs) 将 `duration()` 改为 `u128` 精确整数纳秒累积与上取整除法，消除 `1.1m`/`1.1h`/`0.1m0.2m` 的 IEEE-754 浮点 +1s 漂移并补测。
   - **P2-E**：[fetchers.rs](../../src/cli/fetchers.rs) 消除 `rejects_oversized_stream_without_a_content_length` 替身服务端 chunk 写循环中的 `.unwrap()` 竞态 panic。
   - **P2-F**：补齐 `assets::read_image_source`（[assets.rs](../../crates/arbitrate-state/tests/assets.rs)）、`plan::repair_final_plan_batch`（[plan_snapshot.rs](../../crates/arbitrate-tools/tests/plan_snapshot.rs)）、`provider` 端点脱敏校验（[provider.rs](../../src/cli/provider.rs)）、`vision` 标记/降级/字节格式化（[vision.rs](../../src/cli/vision.rs)）、`trust` 预取消双域拒批（[trust.rs](../../src/cli/trust.rs)）及 `headless::enabled_value`（[headless.rs](../../src/cli/headless.rs)）单测。
-- 延后 P2：无（`docs/MIGRATION.md` 与 `docs/archive/m2-plan7-cli-acceptance/README.md` 已在三平台 CI 通过后同步刷新至 `ba592db` 并补链本记录）。
-- 本次未完成改动与清理情况：无。
-- 验证结果（macOS arm64，固定工具链 `rust-toolchain.toml`）：
+  - **CR7-09（P2）**：[fetchers.rs](../../src/cli/fetchers.rs) `GitSubprocessFetcher` 调用 `git --git-dir=.git rev-parse HEAD` 避免继承外层 `GIT_DIR` 记录错误 commit SHA，`run_git` 取首个非 `-` 参数作为操作名。
+  - **CR7-10（P2）**：[fetchers.rs](../../src/cli/fetchers.rs) `split_git_source` 改为 `split_once('#')` 并拒绝首尾空白，与 `skillmgr::split_ref_fragment` 一致；补测 `split_git_source_uses_first_hash_and_rejects_surrounding_whitespace` 通过。
+  - **CR7-11（P2）**：[session.rs](../../crates/arbitrate-agent/src/session.rs) `SessionRuntime::shutdown` 在检查点清理后显式 `drop(self.ledger.state.lock().unwrap().writer.take())`，消除多线程运行时下 `Run::drop` 释放 `<id>.lock` 竞态。
+  - **CR7-12（P2）**：[bridge.rs](../../crates/arbitrate-tools/src/mcptool/bridge.rs) `mcptool::load_servers` 在三处 `DiscoveryError::Cancelled` 返回前均先 `let _ = discovery.session.close().await;` 回收已启动 MCP 子进程。
+- 延后 P2：无（待本次增量修复提交推送并通过三平台原生 CI 后，按 `AGENTS.md` 同步刷新 `docs/MIGRATION.md` 与 `docs/archive/m2-plan7-cli-acceptance/README.md` 中的最终实现 SHA 与 CI 编号）。
+- 本次未完成改动与清理情况：无（全部 5 个 `.rs` 修复文件与本记录均已本地验证通过，未擅自提交/推送，待用户确认）。
+- 验证结果（macOS arm64，固定工具链 `rust-toolchain.toml`，对应最新工作区摘要 `75dc5c35...`）：
   - `cargo fmt --check --all`：通过（exit 0）。
   - `cargo clippy --workspace --locked -- -D warnings`：通过（exit 0，0 warnings）。
   - `cargo test --workspace --all-features --locked --test dependency_graph -- -q`：通过（8 passed, 0 failed）。
-  - `cargo test --workspace --locked -- -q`：通过（1,304 passed, 0 failed, 6 ignored；其中 `live_deepseek_smoke` 等手工在线/门控用例按 D20 保持 `#[ignore]`）。
-  - Linux / macOS / Windows 三平台原生 CI（`ba592db`）：Push CI `49688438928` 与 PR CI `49688445120` 三平台 6/6 全绿（含 Linux Landlock `tests/sandbox_trampoline.rs`、musl 工作区检查 + 产品静态二进制构建 + ELF 无 `PT_INTERP`/无 `DT_NEEDED` + `-version` 冒烟 + `cargo-deny`、Windows 原生构建与测试）。
-- 本地代码评审结论：**通过**（本地门禁与 `ba592db` 三平台原生 CI 均已通过，待 PR 评审合入 `main` 并同步签收）。
+  - `cargo test --workspace --locked -- -q`：通过（1,307 passed, 0 failed, 6 ignored；其中 `live_deepseek_smoke` 等手工在线/门控用例按 D20 保持 `#[ignore]`）。
+  - 三平台原生 CI：前序实现 `ba592db` 已通过 Push CI `49688438928` 与 PR CI `49688445120`；本次增量修复（`CR7-07`–`CR7-12`）待用户授权提交推送后在 Linux / macOS / Windows 原生 runner 上复验。
+- 本地代码评审结论：**通过**（本地门禁全绿，零未解决 P0/P1）。待完成事项：获用户授权后提交并推送本次增量修复至 `origin/feat/m2-plan7-cli-acceptance`，等待三平台原生 CI 全绿并同步刷新 `docs/MIGRATION.md` 与 `docs/archive/m2-plan7-cli-acceptance/README.md`，再合并 PR 至 `main`。

@@ -156,18 +156,7 @@ pub struct GitSubprocessFetcher;
 
 impl GitFetcher for GitSubprocessFetcher {
     fn fetch_repo(&self, request: &GitFetchRequest) -> Result<GitFetchResult, FetchError> {
-        let (url, reference) = request
-            .url
-            .rsplit_once('#')
-            .map_or((request.url.as_str(), None), |(url, reference)| {
-                (url, Some(reference))
-            });
-        let invalid_argument = |value: &str| {
-            value.trim().is_empty() || value.trim_start().starts_with('-') || value.contains('\0')
-        };
-        if invalid_argument(url) || reference.is_some_and(invalid_argument) {
-            return Err(FetchError::new("invalid git source or ref"));
-        }
+        let (url, reference) = split_git_source(&request.url)?;
         let checkout_dir = request.dest_dir.clone();
         let destination = checkout_dir
             .to_str()
@@ -180,7 +169,7 @@ impl GitFetcher for GitSubprocessFetcher {
         on_fetch_thread(move || async move {
             run_git(args, None, GIT_CLONE_TIMEOUT).await?;
             let output = run_git(
-                vec!["rev-parse".into(), "HEAD".into()],
+                vec!["--git-dir=.git".into(), "rev-parse".into(), "HEAD".into()],
                 Some(&checkout_dir),
                 GIT_REV_PARSE_TIMEOUT,
             )
@@ -202,12 +191,29 @@ impl GitFetcher for GitSubprocessFetcher {
     }
 }
 
+fn split_git_source(source: &str) -> Result<(&str, Option<&str>), FetchError> {
+    let (url, reference) = source
+        .split_once('#')
+        .map_or((source, None), |(url, reference)| (url, Some(reference)));
+    let invalid_argument = |value: &str| {
+        value.is_empty() || value.trim() != value || value.starts_with('-') || value.contains('\0')
+    };
+    if invalid_argument(url) || reference.is_some_and(invalid_argument) {
+        return Err(FetchError::new("invalid git source or ref"));
+    }
+    Ok((url, reference))
+}
+
 async fn run_git(
     args: Vec<String>,
     cwd: Option<&Path>,
     timeout: Duration,
 ) -> Result<Vec<u8>, FetchError> {
-    let operation = args[0].clone();
+    let operation = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .cloned()
+        .unwrap_or_else(|| args[0].clone());
     let output = capture_process(
         SpawnSpec {
             program: PathBuf::from("git"),
@@ -550,6 +556,28 @@ mod tests {
             assert_eq!(result.resolved_commit, expected);
             assert_eq!(result.checkout_dir, dest);
             assert_eq!(fs::read(dest.join("SKILL.md")).unwrap(), content);
+        }
+    }
+
+    #[test]
+    fn split_git_source_uses_first_hash_and_rejects_surrounding_whitespace() {
+        assert_eq!(
+            split_git_source("https://example.com/repo.git#feat#1").unwrap(),
+            ("https://example.com/repo.git", Some("feat#1"))
+        );
+        assert_eq!(
+            split_git_source("https://example.com/repo.git").unwrap(),
+            ("https://example.com/repo.git", None)
+        );
+        for bad in [
+            "https://example.com/repo.git#",
+            "https://example.com/repo.git# v1",
+            "https://example.com/repo.git#v1 ",
+            " https://example.com/repo.git",
+            "--upload-pack=x",
+            "https://example.com/repo.git#--flag",
+        ] {
+            assert!(split_git_source(bad).is_err(), "{bad:?} must fail");
         }
     }
 

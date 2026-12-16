@@ -77,6 +77,31 @@ pub struct Host {
     pub hook_executor: Option<Arc<dyn ProcessExecutor>>,
 }
 
+async fn drive_signals(
+    done: tokio::sync::oneshot::Receiver<()>,
+    mut wait_signal: impl AsyncFnMut() -> Option<i32>,
+    on_first: impl FnOnce(),
+    on_second: impl FnOnce(i32),
+) {
+    tokio::pin!(done);
+    let first = tokio::select! {
+        code = wait_signal() => code,
+        _ = &mut done => return,
+    };
+    if first.is_none() {
+        return;
+    }
+    on_first();
+    tokio::select! {
+        code = wait_signal() => {
+            if let Some(code) = code {
+                on_second(code);
+            }
+        }
+        _ = &mut done => {}
+    }
+}
+
 pub async fn run(flags: Flags) -> i32 {
     // The synchronous project approval callback may be waiting for stdin.
     // Run the signal driver independently of the current-thread agent runtime.
@@ -91,25 +116,34 @@ pub async fn run(flags: Flags) -> i32 {
             .build()?;
         rt.block_on(async move {
             #[cfg(unix)]
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-            #[cfg(unix)]
-            let mut interrupt =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+            let (mut interrupt, mut term) = (
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?,
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
+            );
             #[cfg(windows)]
             let mut interrupt = tokio::signal::windows::ctrl_c()?;
             let _ = ready.send(());
             #[cfg(unix)]
-            tokio::select! {
-                _ = interrupt.recv() => watcher.cancel(),
-                _ = term.recv() => watcher.cancel(),
-                _ = done => {}
-            }
+            drive_signals(
+                done,
+                async || {
+                    tokio::select! {
+                        r = interrupt.recv() => r.map(|()| 130),
+                        r = term.recv() => r.map(|()| 143),
+                    }
+                },
+                || watcher.cancel(),
+                |code| std::process::exit(code),
+            )
+            .await;
             #[cfg(windows)]
-            tokio::select! {
-                _ = interrupt.recv() => watcher.cancel(),
-                _ = done => {}
-            }
+            drive_signals(
+                done,
+                async || interrupt.recv().await.map(|()| 130),
+                || watcher.cancel(),
+                |code| std::process::exit(code),
+            )
+            .await;
             Ok(())
         })
     });
@@ -574,6 +608,59 @@ mod tests {
             assert!(!enabled_value(Some(falsy)), "{falsy:?} must be false");
         }
         assert!(!enabled_value(None));
+    }
+
+    #[tokio::test]
+    async fn signal_driver_cancels_on_first_and_forces_exit_on_second() {
+        // 1. Normal completion invokes neither handler.
+        let (stop, done) = tokio::sync::oneshot::channel();
+        let (_tx, mut rx) = tokio::sync::mpsc::channel::<i32>(2);
+        let mut first = false;
+        let mut second = None;
+        stop.send(()).unwrap();
+        drive_signals(
+            done,
+            async || rx.recv().await,
+            || first = true,
+            |code| second = Some(code),
+        )
+        .await;
+        assert!(!first && second.is_none());
+
+        // 2. First signal cancels, then graceful shutdown completes without forcing exit.
+        let (stop, done) = tokio::sync::oneshot::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<i32>(2);
+        tx.send(130).await.unwrap();
+        let mut stop = Some(stop);
+        let mut first = false;
+        let mut second = None;
+        drive_signals(
+            done,
+            async || rx.recv().await,
+            || {
+                first = true;
+                stop.take().unwrap().send(()).unwrap();
+            },
+            |code| second = Some(code),
+        )
+        .await;
+        assert!(first && second.is_none());
+
+        // 3. Second signal during shutdown triggers immediate forced exit with its code.
+        let (_stop, done) = tokio::sync::oneshot::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<i32>(2);
+        tx.send(130).await.unwrap();
+        tx.send(143).await.unwrap();
+        let mut first = false;
+        let mut second = None;
+        drive_signals(
+            done,
+            async || rx.recv().await,
+            || first = true,
+            |code| second = Some(code),
+        )
+        .await;
+        assert!(first && second == Some(143));
     }
 }
 
