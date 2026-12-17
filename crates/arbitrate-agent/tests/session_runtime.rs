@@ -953,6 +953,73 @@ fn make_checkpoint(
 }
 
 #[tokio::test]
+async fn cancellation_during_checkpoint_preparation_preserves_the_active_session() {
+    use arbitrate_state::session::SessionError;
+
+    for saving in [true, false] {
+        let dir = Dir::new();
+        let paths = Paths::from_root(dir.0.join("home"));
+        let store = Store::at(paths.sessions()).unwrap();
+        let storage = if saving {
+            Storage::Create {
+                store: store.clone(),
+                session: Session::new("model", "", "", false, false).unwrap(),
+            }
+        } else {
+            Storage::Memory(None)
+        };
+        let (_source, cancel) = CancelSource::new();
+        let mut rt = SessionBuilder::new(
+            &paths,
+            &dir.0,
+            Script::new(vec![answer("original reply"), answer("summary")]).config(),
+            Preference::Ask,
+            "date",
+        )
+        .unwrap()
+        .start(storage, &cancel)
+        .await
+        .unwrap();
+        run(&rt.agent, "original").await;
+        let id = rt.id.clone();
+        let history = rt.agent.messages();
+        let usage = rt.tracker.cumulative();
+        let last = rt.tracker.last();
+        let disk = snapshot_tree(&paths.sessions());
+
+        let (source, signal) = CancelSource::new();
+        let compact = rt
+            .compact_session(&signal, |_| {
+                source.cancel();
+                None
+            })
+            .await;
+        assert!(compact.unwrap_err().contains("cancel"));
+        let (source, signal) = CancelSource::new();
+        let new = rt
+            .reset_for_new(&signal, None, None, |_| {
+                source.cancel();
+                None
+            })
+            .await;
+        assert!(new.unwrap_err().contains("cancel"));
+
+        assert_eq!(rt.id, id);
+        assert_eq!(rt.agent.messages(), history);
+        assert_eq!(rt.tracker.cumulative(), usage);
+        assert_eq!(rt.tracker.last(), last);
+        assert_eq!(snapshot_tree(&paths.sessions()), disk);
+        if saving {
+            assert!(matches!(
+                store.open_for_resume(&id),
+                Err(SessionError::Locked { .. })
+            ));
+        }
+        rt.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn compact_session_preserves_snapshot_forks_child_and_seals_tracker() {
     use arbitrate_core::paths::canonical_project_root;
     use arbitrate_core::pricing::{self, current_tier};
@@ -1478,6 +1545,70 @@ async fn fork_session_publishes_child_before_releasing_parent_lock_and_updates_s
 }
 
 #[tokio::test]
+async fn cancellation_after_publication_cannot_interrupt_new_session_start() {
+    use arbitrate_agent::hooks::{HookFuture, Observer, SessionEndEvent, SessionStartEvent};
+    use arbitrate_tools::cancel::CancelSignal;
+
+    #[derive(Default)]
+    struct Lifecycle {
+        starts: Mutex<Vec<String>>,
+        cancel_on_end: Mutex<Option<CancelSource>>,
+    }
+    impl Observer<SessionEndEvent> for Lifecycle {
+        fn observe<'a>(
+            &'a self,
+            _: &'a SessionEndEvent,
+            _: Option<&'a CancelSignal>,
+        ) -> HookFuture<'a, ()> {
+            if let Some(source) = self.cancel_on_end.lock().unwrap().take() {
+                source.cancel();
+            }
+            Box::pin(async {})
+        }
+    }
+    impl Observer<SessionStartEvent> for Lifecycle {
+        fn observe<'a>(
+            &'a self,
+            event: &'a SessionStartEvent,
+            cancel: Option<&'a CancelSignal>,
+        ) -> HookFuture<'a, ()> {
+            if !cancel.is_some_and(CancelSignal::is_cancelled) {
+                self.starts.lock().unwrap().push(event.id.clone());
+            }
+            Box::pin(async {})
+        }
+    }
+
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("home"));
+    let (source, signal) = CancelSource::new();
+    let lifecycle = Arc::new(Lifecycle::default());
+    *lifecycle.cancel_on_end.lock().unwrap() = Some(source);
+    let mut cfg = Script::new(vec![]).config();
+    cfg.hooks.register_session_start("start", lifecycle.clone());
+    cfg.hooks.register_session_end("end", lifecycle.clone());
+    let mut rt = SessionBuilder::new(&paths, &dir.0, cfg, Preference::Ask, "date")
+        .unwrap()
+        .start(
+            Storage::Create {
+                store: Store::at(paths.sessions()).unwrap(),
+                session: Session::new("model", "", "", false, false).unwrap(),
+            },
+            &signal,
+        )
+        .await
+        .unwrap();
+    let first = rt.id.clone();
+    rt.reset_for_new(&signal, None, None, |_| None)
+        .await
+        .unwrap();
+    assert!(signal.is_cancelled());
+    assert_ne!(rt.id, first);
+    assert_eq!(*lifecycle.starts.lock().unwrap(), [first, rt.id.clone()]);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn reset_for_new_preserves_session_on_failure_and_reloads_skills() {
     use arbitrate_agent::hooks::{HookFuture, Observer, SessionEndEvent, SessionStartEvent};
     use arbitrate_core::paths::canonical_project_root;
@@ -1729,6 +1860,60 @@ async fn reset_for_new_preserves_session_on_failure_and_reloads_skills() {
             "D10 violation (pre_populated={pre_populated}): --no-save touched protected directories"
         );
     }
+}
+
+#[test]
+fn cancellation_while_prediction_waits_for_writer_discards_the_result() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let dir = Dir::new();
+            let paths = Paths::from_root(dir.0.join("home"));
+            let (source, cancel) = CancelSource::new();
+            let server = http::MockHttp::start(vec![http::response(
+                "Turn one finished cleanly. Shall I run cargo test?",
+                "stop",
+            )]);
+            let mut rt =
+                SessionBuilder::new(&paths, &dir.0, http::deep(&server), Preference::Ask, "date")
+                    .unwrap()
+                    .start(
+                        Storage::Create {
+                            store: Store::at(paths.sessions()).unwrap(),
+                            session: Session::new("deepseek-v4.1-flash", "", "", false, false)
+                                .unwrap(),
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .unwrap();
+            run(&rt.agent, "first turn").await;
+            let snap = rt.history_snapshot().unwrap().unwrap();
+            let disk = snapshot_tree(&paths.sessions());
+
+            // Occupy the sole blocking worker until the write has been polled and queued.
+            let (release, wait) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || wait.recv());
+            let saved = {
+                let write = rt.record_prediction(&snap.token, "run cargo test", &cancel);
+                tokio::pin!(write);
+                tokio::select! {
+                    biased;
+                    result = &mut write => panic!("unexpected early result: {result:?}"),
+                    () = std::future::ready(()) => source.cancel(),
+                }
+                release.send(()).unwrap();
+                write.await.unwrap()
+            };
+            worker.await.unwrap().unwrap();
+            assert!(!saved);
+            assert_eq!(rt.agent.messages(), snap.history);
+            assert_eq!(snapshot_tree(&paths.sessions()), disk);
+            rt.shutdown().await;
+        });
 }
 
 #[tokio::test]

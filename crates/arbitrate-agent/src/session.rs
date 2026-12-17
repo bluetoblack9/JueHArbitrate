@@ -140,6 +140,9 @@ pub struct NewSessionOutcome {
     pub diagnostics: Vec<String>,
 }
 
+/// Serializes interactive session changes. Always await a switch or prediction write to
+/// completion, including during shutdown. Request cancellation through `CancelSignal`:
+/// dropping the future cannot stop an in-flight blocking write or finish its handoff.
 pub struct SessionRuntime {
     pub agent: Agent,
     pub tracker: Arc<Tracker>,
@@ -680,14 +683,23 @@ impl SessionRuntime {
         }
 
         if self.is_saving() {
-            if cancel.is_cancelled() {
-                return Ok(false);
-            }
             let ledger = self.ledger.clone();
             let text = prediction.to_owned();
-            tokio::task::spawn_blocking(move || ledger.prediction(&text))
-                .await
-                .map_err(|e| format!("prediction save task failed: {e}"))??;
+            let cancel = cancel.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                // Cancellation can arrive while this write waits for a blocking worker.
+                if cancel.is_cancelled() {
+                    return Ok(false);
+                }
+                ledger.prediction(&text).map(|()| true)
+            })
+            .await
+            .map_err(|e| format!("prediction save task failed: {e}"))??;
+            if !saved {
+                return Ok(false);
+            }
+        } else if cancel.is_cancelled() {
+            return Ok(false);
         }
         self.agent.attach_predicted_next(prediction)?;
         Ok(true)
@@ -764,6 +776,9 @@ impl SessionRuntime {
             if next_cp.is_some() {
                 return Err("checkpoints cannot be attached when --no-save is active".into());
             }
+            if cancel.is_cancelled() {
+                return Err("compact cancelled".into());
+            }
             self.tracker.record(usage, &model, tier);
             self.tracker.seal();
             self.agent.reset(bootstrap)?;
@@ -810,11 +825,17 @@ impl SessionRuntime {
             messages: bootstrap.clone(),
         };
 
-        let child_writer =
-            tokio::task::spawn_blocking(move || store.create_committed_at(child, now))
-                .await
-                .map_err(|e| format!("compact child publish task failed: {e}"))?
-                .map_err(|e| e.to_string())?;
+        let cancel = cancel.clone();
+        let child_writer = tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err("compact cancelled".into());
+            }
+            store
+                .create_committed_at(child, now)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("compact child publish task failed: {e}"))??;
 
         // Point of no return: child session is atomically published and locked.
         self.tracker.record(usage, &model, tier);
@@ -1005,12 +1026,20 @@ impl SessionRuntime {
                 tools: self.tools.registry().names(),
                 messages: Vec::new(),
             };
-            let writer = tokio::task::spawn_blocking(move || store.create(new_session))
-                .await
-                .map_err(|e| format!("new session create task failed: {e}"))?
-                .map_err(|e| e.to_string())?;
+            let cancel = cancel.clone();
+            let writer = tokio::task::spawn_blocking(move || {
+                if cancel.is_cancelled() {
+                    return Err("new session cancelled".into());
+                }
+                store.create(new_session).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| format!("new session create task failed: {e}"))??;
             Some(writer)
         } else {
+            if cancel.is_cancelled() {
+                return Err("new session cancelled".into());
+            }
             None
         };
 
@@ -1048,7 +1077,7 @@ impl SessionRuntime {
         diagnostics.extend(Self::cleanup_old_checkpoint(old_cp).await);
         drop(old_writer);
 
-        // Fire new SessionStart ONCE with the new active ID (also triggers MemoryHook::session_start).
+        // As with SessionEnd, cancellation must not interrupt hooks after publication.
         let start_event = hooks::SessionStartEvent {
             id: new_id.clone(),
             model: self.agent.model().into(),
@@ -1059,7 +1088,7 @@ impl SessionRuntime {
             self.agent
                 .cfg
                 .hooks
-                .notify_session_start(&start_event, Some(cancel))
+                .notify_session_start(&start_event, None)
                 .await
                 .into_iter()
                 .map(|w| w.message),
