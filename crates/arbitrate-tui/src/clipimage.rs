@@ -468,13 +468,14 @@ fn secure_temp_leaf(root: &Path, dir: &Path) -> io::Result<()> {
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(root)?;
-            let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let created = {
                 use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(dir) {
+                fs::DirBuilder::new().mode(0o700).create(dir)
+            };
+            #[cfg(not(unix))]
+            let created = fs::create_dir(dir);
+            match created {
                 Ok(()) => {}
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(err) => return Err(err),
