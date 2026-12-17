@@ -3,7 +3,7 @@ use arbitrate_core::types::{FilePart, ImagePart, Message, Usage};
 use arbitrate_state::checkpoint::CheckpointManager;
 use arbitrate_tools::{
     cancel::{CancelSignal, CancelSource},
-    tools::{SessionTools, think},
+    tools::{CheckpointSlot, SessionTools, think},
 };
 use std::{
     sync::{Arc, Mutex, RwLock},
@@ -157,6 +157,7 @@ struct Transcript {
 struct Shared {
     commit_failed: std::sync::atomic::AtomicBool,
     predictable: std::sync::atomic::AtomicBool,
+    turn_version: std::sync::atomic::AtomicU64,
     idle: tokio::sync::Notify,
     transcript: Mutex<Transcript>,
     active: Mutex<Option<Active>>,
@@ -183,16 +184,29 @@ impl Output {
         }
     }
 }
+/// Owned snapshot prepared for lock-free background prediction outside `Agent`.
+pub struct PredictionPrep {
+    pub client: Arc<arbitrate_deepseek::Client>,
+    pub history: Vec<Message>,
+    pub turn_version: u64,
+}
+
 pub struct Agent {
     pub(crate) cfg: AgentConfig,
     shared: Arc<Shared>,
+    checkpoint_slot: Option<CheckpointSlot>,
+    live_model: Option<Arc<RwLock<String>>>,
 }
 impl Agent {
-    /// Run only after consuming the terminal event and waiting for the prompt to close.
-    pub async fn predict_next(&mut self, cancel: &CancelSignal) -> Result<String, String> {
+    /// Checks prediction eligibility and prepares an owned history snapshot without holding
+    /// `&mut Agent` across the remote prediction request.
+    pub fn prepare_prediction(&self) -> Result<Option<PredictionPrep>, String> {
         self.idle()?;
+        if self.is_commit_failed() {
+            return Ok(None);
+        }
         let Lane::DeepSeek(client) = &self.cfg.lane else {
-            return Ok(String::new());
+            return Ok(None);
         };
         if !self.cfg.suggest
             || !self
@@ -200,18 +214,38 @@ impl Agent {
                 .predictable
                 .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
-            return Ok(String::new());
+            return Ok(None);
         }
-        let history = self.messages();
+        let (history, turn_version) = {
+            let t = self.shared.transcript.lock().unwrap();
+            (
+                t.messages.clone(),
+                self.shared
+                    .turn_version
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
+        };
         if !history.last().is_some_and(|m| {
             m.role == "assistant"
                 && m.tool_calls.is_empty()
                 && crate::suggester::should_predict(&m.content)
         }) {
-            return Ok(String::new());
+            return Ok(None);
         }
-        let prediction = crate::suggester::Predictor::new(client.as_ref().clone())
-            .suggest(cancel, &history)
+        Ok(Some(PredictionPrep {
+            client: client.clone(),
+            history,
+            turn_version,
+        }))
+    }
+
+    /// Run only after consuming the terminal event and waiting for the prompt to close.
+    pub async fn predict_next(&mut self, cancel: &CancelSignal) -> Result<String, String> {
+        let Some(prep) = self.prepare_prediction()? else {
+            return Ok(String::new());
+        };
+        let prediction = crate::suggester::Predictor::new(prep.client.as_ref().clone())
+            .suggest(cancel, &prep.history)
             .await;
         if !prediction.is_empty() && !cancel.is_cancelled() {
             if let Some(sink) = self.cfg.sink.clone() {
@@ -247,7 +281,56 @@ impl Agent {
             }),
             ..Shared::default()
         });
-        Self { cfg, shared }
+        Self {
+            cfg,
+            shared,
+            checkpoint_slot: None,
+            live_model: None,
+        }
+    }
+    pub(crate) fn set_checkpoint_slot(&mut self, slot: CheckpointSlot) {
+        self.cfg.checkpoint = None;
+        self.checkpoint_slot = Some(slot);
+    }
+    pub(crate) fn set_live_model_slot(&mut self, slot: Arc<RwLock<String>>) {
+        *slot.write().unwrap() = self.cfg.model.clone();
+        self.live_model = Some(slot);
+    }
+    pub fn is_commit_failed(&self) -> bool {
+        self.shared
+            .commit_failed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn turn_version(&self) -> u64 {
+        self.shared
+            .turn_version
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(crate) fn bump_turn_version(&self) {
+        self.shared
+            .turn_version
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    /// Updates the system prompt while idle and rebuilds the leading system message
+    /// without shifting the committed message boundary.
+    pub fn set_system_prompt(&mut self, prompt: String) -> Result<(), String> {
+        self.idle()?;
+        self.cfg.system_prompt = prompt;
+        let mut t = self.shared.transcript.lock().unwrap();
+        let has_system = t.messages.first().is_some_and(|m| m.role == "system");
+        if self.cfg.system_prompt.is_empty() {
+            if has_system {
+                t.messages.remove(0);
+                t.committed = t.committed.saturating_sub(1);
+            }
+        } else if has_system {
+            t.messages[0].content.clone_from(&self.cfg.system_prompt);
+        } else {
+            t.messages
+                .insert(0, message("system", self.cfg.system_prompt.clone()));
+            t.committed += 1;
+        }
+        Ok(())
     }
     pub fn messages(&self) -> Vec<Message> {
         self.shared.transcript.lock().unwrap().messages.clone()
@@ -303,6 +386,7 @@ impl Agent {
             messages,
             committed,
         };
+        self.bump_turn_version();
         Ok(())
     }
     pub fn set_mode_label(&mut self, label: &str) -> Result<(), String> {
@@ -330,6 +414,9 @@ impl Agent {
         self.cfg.lane = lane;
         self.cfg.model = model.into();
         self.cfg.sync_settings();
+        if let Some(slot) = &self.live_model {
+            *slot.write().unwrap() = self.cfg.model.clone();
+        }
         Ok(())
     }
     pub async fn emit_event(&self, event: Event) {
@@ -376,6 +463,9 @@ impl Agent {
             self.shared
                 .predictable
                 .store(false, std::sync::atomic::Ordering::Release);
+            self.shared
+                .turn_version
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             *slot = Some(Active {
                 events: tx.downgrade(),
                 detach,
@@ -385,6 +475,7 @@ impl Agent {
         let run = Run {
             cfg: self.cfg.clone(),
             shared: self.shared.clone(),
+            checkpoint_slot: self.checkpoint_slot.clone(),
             tx: Output {
                 sender: tx,
                 detached,
@@ -410,6 +501,7 @@ impl Agent {
 struct Run {
     cfg: AgentConfig,
     shared: Arc<Shared>,
+    checkpoint_slot: Option<CheckpointSlot>,
     tx: Output,
     cancel: CancelSignal,
 }
@@ -510,7 +602,11 @@ impl Run {
                 break;
             }
             self.send(Event::TurnStart { index }).await;
-            if let Some(cp) = &self.cfg.checkpoint {
+            let active_cp = match &self.checkpoint_slot {
+                Some(slot) => slot.read().unwrap().clone(),
+                None => self.cfg.checkpoint.clone(),
+            };
+            if let Some(cp) = active_cp {
                 cp.on_pre_turn();
             }
             let pre = hooks::PreTurnEvent {
@@ -576,6 +672,9 @@ impl Run {
                 }
             }
             self.shared.transcript.lock().unwrap().committed = next_committed;
+            self.shared
+                .turn_version
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             usage += turn.usage;
             tool_calls += count;
             stop.turns += 1;

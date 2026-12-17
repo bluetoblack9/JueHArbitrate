@@ -1,0 +1,223 @@
+//! Cross-layer port traits shared by M3 Plans 2–5 and M4 placeholder slots.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use arbitrate_agent::Event;
+use arbitrate_agent::agent::SummaryError;
+use arbitrate_core::types::{FilePart, ImagePart, Message, Usage};
+use arbitrate_tools::cancel::CancelSignal;
+use tokio::sync::mpsc;
+
+/// Local boxed future alias for object-safe async port traits.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Release metadata returned by [`UpgradeService::check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    pub version: String,
+    pub notes: String,
+}
+
+/// Options controlling an explicit upgrade run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpgradeRunOpts {
+    pub allow_dev: bool,
+    pub dry_run: bool,
+}
+
+/// Result of a completed upgrade run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeOutcome {
+    AlreadyLatest { current: String },
+    DryRunVerified { from: String, to: String },
+    Upgraded { from: String, to: String },
+}
+
+/// Structured error surfaced by [`UpgradeService`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradeError {
+    Unconfigured,
+    ForbiddenChannel(String),
+    DevBuildBlocked(String),
+    Cancelled,
+    Network(String),
+    Verification(String),
+    PermissionDenied(String),
+    Other(String),
+}
+
+impl fmt::Display for UpgradeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unconfigured => f.write_str("upgrade channel is not configured"),
+            Self::ForbiddenChannel(msg) => write!(f, "forbidden upgrade channel: {msg}"),
+            Self::DevBuildBlocked(msg) => write!(f, "dev build upgrade blocked: {msg}"),
+            Self::Cancelled => f.write_str("upgrade cancelled"),
+            Self::Network(msg) => write!(f, "upgrade network error: {msg}"),
+            Self::Verification(msg) => write!(f, "upgrade verification error: {msg}"),
+            Self::PermissionDenied(msg) => write!(f, "upgrade permission denied: {msg}"),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for UpgradeError {}
+
+/// Cached 24h upgrade check state bound to a release channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckCacheEntry {
+    pub schema_version: u32,
+    pub channel_owner: String,
+    pub channel_repo: String,
+    pub checked_at: i64,
+    pub latest_tag: String,
+}
+
+/// Self-upgrade port shared between CLI and TUI (implemented by root `src/upgrade/` in Plan 2).
+pub trait UpgradeService: Send + Sync {
+    fn channel_configured(&self) -> bool;
+    fn is_dev_build(&self) -> bool;
+    fn check(
+        &self,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<Option<ReleaseInfo>, UpgradeError>>;
+    fn run(
+        &self,
+        opts: UpgradeRunOpts,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<UpgradeOutcome, UpgradeError>>;
+    fn load_check_cache(&self) -> Option<CheckCacheEntry>;
+    fn save_check_cache(&self, entry: &CheckCacheEntry) -> Result<(), String>;
+}
+
+/// Session and turn version token used to discard stale background predictions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredictionToken {
+    pub session_id: String,
+    pub turn_version: u64,
+}
+
+/// Minimal consumer-facing abstraction over the session agent runtime.
+pub trait AgentHandle: Send + Sync {
+    fn prompt(&self, text: &str, cancel: CancelSignal) -> Result<mpsc::Receiver<Event>, String>;
+    fn prompt_files(
+        &self,
+        text: &str,
+        images: Vec<ImagePart>,
+        files: Vec<FilePart>,
+        cancel: CancelSignal,
+    ) -> Result<mpsc::Receiver<Event>, String>;
+    fn messages(&self) -> Vec<Message>;
+    fn reset(&self, history: Vec<Message>) -> Result<(), String>;
+    fn summarise(
+        &self,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<(String, Usage), SummaryError>>;
+    fn set_model(&self, model: &str) -> Result<(), String>;
+    fn set_effort(&self, effort: &str) -> Result<(), String>;
+    fn set_mode_label(&self, label: &str) -> Result<(), String>;
+    fn attach_predicted_next(&self, text: &str) -> Result<(), String>;
+    fn record_prediction(
+        &self,
+        token: PredictionToken,
+        prediction: String,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<bool, String>>;
+    fn cancel(&self);
+    fn wait_idle(&self) -> BoxFuture<'_, ()>;
+}
+
+/// Captured stdout, stderr, and optional error from a buffered subcommand run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CapturedOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub error: Option<String>,
+}
+
+/// Buffered runner for CLI leaf subcommands (`skill`, `memory`, `hooks`) safe under raw mode.
+pub trait SubcommandRunner: Send + Sync {
+    fn run_captured<'a>(
+        &'a self,
+        verb: &'a str,
+        args: &'a [String],
+    ) -> BoxFuture<'a, CapturedOutput>;
+}
+
+/// M4 placeholder for `/goal` status and control.
+pub trait GoalPanelProvider: Send + Sync {
+    fn status_badge(&self) -> Option<String>;
+    fn render_summary(&self) -> String;
+}
+
+/// M4 placeholder for `/agents` subagent panel and status badge.
+pub trait SubagentPanelProvider: Send + Sync {
+    fn active_count(&self) -> usize;
+    fn render_panel(&self, include_all: bool) -> String;
+}
+
+/// M4 placeholder for `/worktrees` panel.
+pub trait WorktreePanelProvider: Send + Sync {
+    fn active_count(&self) -> usize;
+    fn render_panel(&self) -> String;
+}
+
+/// M4 placeholder for scheduled routines / cron badge.
+pub trait CronBadgeProvider: Send + Sync {
+    fn badge_text(&self) -> Option<String>;
+}
+
+/// M4 placeholder for session-completion notifications (e.g. webhook).
+pub trait SessionNotifier: Send + Sync {
+    fn notify_turn_complete<'a>(
+        &'a self,
+        session_id: &'a str,
+        summary: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>>;
+}
+
+/// Optional M4 extension slots; all default to `None` throughout M3.
+#[derive(Clone, Default)]
+pub struct M4Slots {
+    pub goal: Option<Arc<dyn GoalPanelProvider>>,
+    pub subagents: Option<Arc<dyn SubagentPanelProvider>>,
+    pub worktrees: Option<Arc<dyn WorktreePanelProvider>>,
+    pub cron: Option<Arc<dyn CronBadgeProvider>>,
+    pub notifier: Option<Arc<dyn SessionNotifier>>,
+}
+
+impl M4Slots {
+    pub fn is_empty(&self) -> bool {
+        self.goal.is_none()
+            && self.subagents.is_none()
+            && self.worktrees.is_none()
+            && self.cron.is_none()
+            && self.notifier.is_none()
+    }
+}
+
+/// Top-level dependency bundle passed into the TUI runtime.
+#[derive(Clone)]
+pub struct TuiOptions {
+    pub agent: Arc<dyn AgentHandle>,
+    pub upgrade: Option<Arc<dyn UpgradeService>>,
+    pub subcommands: Option<Arc<dyn SubcommandRunner>>,
+    pub m4_slots: M4Slots,
+    pub no_save: bool,
+}
+
+impl TuiOptions {
+    pub fn new(agent: Arc<dyn AgentHandle>) -> Self {
+        Self {
+            agent,
+            upgrade: None,
+            subcommands: None,
+            m4_slots: M4Slots::default(),
+            no_save: false,
+        }
+    }
+}

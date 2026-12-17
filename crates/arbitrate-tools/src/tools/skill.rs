@@ -1,6 +1,6 @@
 //! On-demand delivery of a session's loaded skills.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use arbitrate_state::skill::SkillSet;
 use arbitrate_state::skillstats::{SCHEMA_VERSION, StatsEntry, StatsWriter};
@@ -27,22 +27,53 @@ pub struct Env {
 /// Reads telemetry metadata at call time, including the current session and clock.
 pub type EnvFn = Arc<dyn Fn() -> Env + Send + Sync>;
 
+/// Dynamically replaceable handle to the active skill set.
+pub type SkillSetSlot = Arc<RwLock<Arc<SkillSet>>>;
+
+enum SkillSource {
+    Static(Arc<SkillSet>),
+    Dynamic(SkillSetSlot),
+}
+
+impl SkillSource {
+    fn current(&self) -> Arc<SkillSet> {
+        match self {
+            Self::Static(skills) => Arc::clone(skills),
+            Self::Dynamic(slot) => slot.read().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+}
+
 pub struct Skill {
-    skills: Arc<SkillSet>,
+    skills: SkillSource,
     stats: Option<(Arc<StatsWriter>, EnvFn)>,
 }
 
 impl Skill {
     pub fn new(skills: Arc<SkillSet>) -> Self {
         Self {
-            skills,
+            skills: SkillSource::Static(skills),
             stats: None,
         }
     }
 
     pub fn with_stats(skills: Arc<SkillSet>, writer: Arc<StatsWriter>, env: EnvFn) -> Self {
         Self {
-            skills,
+            skills: SkillSource::Static(skills),
+            stats: Some((writer, env)),
+        }
+    }
+
+    pub fn new_dynamic(skills: SkillSetSlot) -> Self {
+        Self {
+            skills: SkillSource::Dynamic(skills),
+            stats: None,
+        }
+    }
+
+    pub fn with_stats_dynamic(skills: SkillSetSlot, writer: Arc<StatsWriter>, env: EnvFn) -> Self {
+        Self {
+            skills: SkillSource::Dynamic(skills),
             stats: Some((writer, env)),
         }
     }
@@ -79,9 +110,9 @@ impl Tool for Skill {
             if args.name.trim().is_empty() {
                 return Err(missing_field(self.name(), "name", raw, FIELDS));
             }
-            let skill = self.skills.get(&args.name).ok_or_else(|| {
-                let names = self
-                    .skills
+            let skills = self.skills.current();
+            let skill = skills.get(&args.name).ok_or_else(|| {
+                let names = skills
                     .list()
                     .into_iter()
                     .map(|skill| skill.name.as_str())

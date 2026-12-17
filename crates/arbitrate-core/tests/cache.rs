@@ -540,3 +540,59 @@ fn adopt_concurrent_cumulative_no_deadlock() {
         }
     }
 }
+
+#[test]
+fn tracker_reset_clears_totals_and_last_across_shared_arc_clones() {
+    let parent = Arc::new(Tracker::new());
+    let observer = Arc::clone(&parent);
+
+    parent.set_base_locked(usage(500, 50, 550, 400, 100), 1.25);
+    parent.record(usage(100, 20, 120, 80, 20), MODEL_V41_FLASH, Tier::Standard);
+    parent.record_flat_cost(0.5);
+
+    let child = Arc::new(Tracker::new());
+    parent.adopt_child(&child);
+    child.record(
+        usage(200, 30, 230, 150, 50),
+        MODEL_V41_FLASH,
+        Tier::Standard,
+    );
+
+    assert!(observer.cumulative().prompt_tokens > 0);
+    assert!(observer.cumulative_cost() > 0.0);
+    assert!(observer.last().prompt_tokens > 0);
+    assert!(observer.last_cost() > 0.0);
+    assert!(!observer.turns().is_empty());
+
+    parent.reset();
+
+    assert_eq!(observer.cumulative(), Usage::default());
+    assert_eq!(observer.cumulative_cost(), 0.0);
+    assert_eq!(observer.last(), Usage::default());
+    assert_eq!(observer.last_cost(), 0.0);
+    assert!(observer.turns().is_empty());
+
+    // Subsequent record accumulates cleanly from zero
+    parent.record(usage(40, 10, 50, 30, 10), MODEL_V41_FLASH, Tier::Standard);
+    assert_eq!(observer.cumulative().prompt_tokens, 40);
+    assert_eq!(observer.last().prompt_tokens, 40);
+    assert!(observer.cumulative_cost() > 0.0);
+    assert_eq!(observer.turns().len(), 1);
+
+    // has_base was cleared by reset(), so adopting a non-empty child does not panic
+    let non_empty_child = tracker_with(usage(10, 5, 15, 0, 10));
+    parent.adopt_child(&non_empty_child);
+    assert_eq!(observer.cumulative().prompt_tokens, 50);
+
+    // Adopted child's reset() preserves has_parent ownership marker
+    child.reset();
+    assert_eq!(child.cumulative(), Usage::default());
+    let second_parent = Arc::new(Tracker::new());
+    let re_adopt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        second_parent.adopt_child(&child);
+    }));
+    assert!(
+        re_adopt.is_err(),
+        "reset() must preserve child's has_parent marker"
+    );
+}

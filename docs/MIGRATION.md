@@ -16,12 +16,12 @@
 | **M2.2（Plan 4 / Plan 5）** | 批 B：Plan 4（B1 权限与底座）+ Plan 5（B2 24 工具 + B3 MCP） | **已签收** | PR #15 `efbdf41` · PR #16 `d5add6f` · [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §M2.2 |
 | **M2.3（Plan 6）** | 批 C：`arbitrate-agent`（循环/hooks/suggester/fileroute/distill/friction） | **已签收（PR #17，合并 SHA `92c167e`）** | [Plan 6 执行计划](superpowers/plans/2026-12-12-m2-plan6-agent.md) · [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §M2.3 · [归档](archive/m2-plan6-agent/README.md) |
 | **M2.4–M2.5（Plan 7）** | 批 D：Headless CLI、7 子命令、`-install`、Stub 与 M2 全量阶段验收 | **已签收（PR #18，合并 SHA `db266c2`）** | 冻结实现 `8e458e3`（`live_deepseek_smoke` 手工在线门控未验证）· [Plan 7 执行计划](superpowers/plans/2026-12-14-m2-plan7-cli-acceptance.md) · [M2 全阶段覆盖汇总](m2-test-matrix.md#m2-全阶段覆盖核对与签收汇总) · [代码评审](reviews/m2-plan7-cli-acceptance-code-review.md) · [归档](archive/m2-plan7-cli-acceptance/README.md) |
-| **M3** | TUI + `clipimage` + `skilldistill` + `upgrade` | 阶段拆分评审通过，待编写 Plan 1 | [M3 阶段文档](plans/m3-tui.md) |
+| **M3** | TUI + `clipimage` + `skilldistill` + `upgrade` | 进行中 | [M3 阶段文档](plans/m3-tui.md) · [子计划进度](#32-m3) |
 | **M4** | 编排（`subagent`/`worktree`/`goal`/`autopilot`/`routines` + 4 工具 + CLI） | 占位概要 | [plans/m4-orchestration.md](plans/m4-orchestration.md) |
 | **M5** | 表面与运维（`rpc`/`acp`/`controlplane`/`servecli`/`keyscli`/`dream`/`benchmark`） | 占位概要 | [plans/m5-surfaces.md](plans/m5-surfaces.md) |
 | **M6** | Rust 全量验收、缓存正对照与三平台发布构建 | 占位概要 | [plans/m6-acceptance-release.md](plans/m6-acceptance-release.md) |
 
-**当前开工入口**：按 [M3 执行计划拆分与推进顺序](plans/m3-tui.md#7-后续执行计划拆分与推进顺序) 编写 Plan 1（M3.0 前置与 Spike）。M3 的后续计划以该节的依赖顺序推进。
+**当前开工入口**按 [M3 推进顺序](plans/m3-tui.md#7-后续执行计划拆分与推进顺序) 确定。Plan 1 合入后编写 Plan 2（M3.1，独立升级、剪贴板和 Windows PATH 提示）。Plan 3（M3.2，技能蒸馏）可与 Plan 2 并行。
 
 ## 2. 已签收模块映射（M0 + M1 + M2.0）
 
@@ -32,9 +32,11 @@
 | `pkg/llm` + `internal/opencatalog` | `crates/arbitrate-llm/src/*`（M2.0 补空 key 省略与默认 `Authorization` 隔离） | M1 / M2.0 | 已签收 |
 | 跨层解耦契约 + 测试底座 | `arbitrate-state::{checkpoint,skillmgr}`、`arbitrate-tools::{callbacks,spawner}`、`tests/support/`、`src/bin/mcp-mock.rs` | M2.0 | 已签收 |
 
-## 3. M2 模块精确映射（Plan 2 – Plan 7）
+## 3. 子计划进度与模块映射
 
 > 下表列出各子计划的**上游起读入口**（含关键同包测试文件）；实施中遇到跨包调用、配置解析、fixture 或上游 `docs/prd/` 时沿引用核对。
+
+### 3.1 M2（Plan 2 – Plan 7）
 
 | 子计划 | 上游 Go 起读入口（位于 `UPSTREAM-REFERENCE.txt` `local_reference`） | 目标 Rust 路径 | 状态 | 规范与测试锚点 |
 | --- | --- | --- | --- | --- |
@@ -44,6 +46,12 @@
 | **Plan 5**（M2.2 下） | `internal/tools/{read,grep,listdir,write,edit,bash,git,webfetch,websearch,think,fimcomplete,askuser,monitor,propose,plan,references,skilltool,skillinstall,memorytool,mcptool}`、`internal/mcpconfig`、`pkg/mcp`（含 `docs/prd/feature-mcp-client.md` 提示优先级） | `crates/arbitrate-tools/src/{tools/*,mcpconfig,mcp,mcptool}.rs` | **已签收（PR #16，合并 SHA `d5add6f`）** | [Plan 5 执行计划](superpowers/plans/2026-12-10-m2-plan5-tools-mcp.md)、[plans/m2-headless-agent.md](plans/m2-headless-agent.md) §B2–§B3、[m2-state-schema.md](m2-state-schema.md) §6/§8、[m2-test-matrix.md](m2-test-matrix.md) `#2`/`#4`/`#5`/`#9`/`#10`、[代码评审](reviews/m2-plan5-tools-mcp-code-review.md)、[归档](archive/m2-plan5-tools-mcp/README.md) |
 | **Plan 6**（M2.3） | `internal/hooksconfig`、`internal/hooks`、`internal/sysprompt`、`internal/suggester`、`internal/fileroute`、`internal/memory/{hook,distill}.go`、`pkg/agent`、`internal/friction` | `crates/arbitrate-agent/src/{hooksconfig,hooks,sysprompt,suggester,fileroute,memory_hook,distill,agent,events,translate,friction,plan_bridge,session}.rs` | **已签收（PR #17，合并 SHA `92c167e`）** | [Plan 6 执行计划](superpowers/plans/2026-12-12-m2-plan6-agent.md)、[plans/m2-headless-agent.md](plans/m2-headless-agent.md) §M2.3、[m2-state-schema.md](m2-state-schema.md) §6、[m2-test-matrix.md](m2-test-matrix.md) 表 2 / `#5`/`#11`、[代码评审](reviews/m2-plan6-agent-code-review.md)、[归档](archive/m2-plan6-agent/README.md) |
 | **Plan 7**（M2.4 + M2.5） | `cmd/seek/{main,setup,visioninput,pathprompt,hooks_trust}.go` 及同包 CLI 测试（`cmd/seek/{main,envgate,fileresolve,hooks_trust,json,pathprompt,setup,tools_flag,visioninput}_test.go`）、`internal/{sessioncli,memorycli,checkpointcli,skillcli,hookscli}` | `src/{main.rs,lib.rs,cli/*}`、`tests/{cli_*,m2_*,sandbox_trampoline}.rs` | **已签收（PR #18，合并 SHA `db266c2`）** | [覆盖记录](superpowers/plans/2026-12-14-m2-plan7-cli-acceptance.md#实施覆盖记录)、[代码评审](reviews/m2-plan7-cli-acceptance-code-review.md)、[归档](archive/m2-plan7-cli-acceptance/README.md)、[cli-source-audit.md](cli-source-audit.md)、[plans/m2-headless-agent.md](plans/m2-headless-agent.md) §D–§M2.5、[m2-test-matrix.md](m2-test-matrix.md) 表 1–3 / `#1`–`#12` |
+
+### 3.2 M3
+
+| 子计划 | 本地 Seek 起读入口 | 目标 Rust 路径 | 状态 | 规范与测试锚点 |
+| --- | --- | --- | --- | --- |
+| **Plan 1**（M3.0） | `internal/tui/{run,view,update_agent,commands}.go`、`internal/tui/{chunk,approval,render,commands,mode}_test.go`、`internal/pathop/{pathop_common,pathop_test}.go`、`cmd/seek/main.go` | `crates/arbitrate-tui/`、`arbitrate-core::{pathop,cache}`、`arbitrate-agent::session`、`arbitrate-state::session`、`arbitrate-tools`、`src/cli/{args,install,subcommands}` | **CI 已通过（待合并，实现 SHA `ff800f5`）** | [执行计划](superpowers/plans/2026-12-16-m3-plan1-spike-foundation.md) · [行为覆盖](superpowers/plans/2026-12-16-m3-plan1-spike-foundation.md#实施覆盖与本地验收记录) · [代码评审](reviews/m3-plan1-spike-foundation-code-review.md) · [归档](archive/m3-plan1-spike-foundation/README.md) |
 
 ## 4. 后续阶段目录索引（M3 – M6，已核对上游实际路径）
 

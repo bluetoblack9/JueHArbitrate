@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::PathBuf;
 
 use arbitrate_core::paths::{Paths, canonical_project_root};
@@ -6,7 +7,7 @@ use arbitrate_state::{
     memory::{Entry, ProjectMemory, half_life_from_env, score},
 };
 
-use super::super::args::{FlagKind, parse_leaf};
+use super::super::args::{FlagKind, parse_leaf_to};
 
 const HELP: &str = "Usage: arbitrate memory <verb> [args]
 
@@ -24,23 +25,27 @@ const ADD_USAGE: &str =
     "usage: arbitrate memory add <name> -tagline '...' -content '...' [-tags 'a,b,c']";
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    run_with_io(args, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+pub fn run_with_io(
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), String> {
     let Some((verb, args)) = args.split_first() else {
-        print!("{HELP}");
-        return Ok(());
+        return write!(out, "{HELP}").map_err(|error| error.to_string());
     };
     match verb.as_str() {
-        "list" | "ls" => list(args),
-        "show" | "get" => show(args),
-        "search" | "find" => search(args),
-        "archive" | "forget" => archive(args),
-        "add" | "remember" => add(args),
-        "help" | "-h" | "--help" => {
-            print!("{HELP}");
-            Ok(())
-        }
+        "list" | "ls" => list(args, out, err),
+        "show" | "get" => show(args, out, err),
+        "search" | "find" => search(args, out, err),
+        "archive" | "forget" => archive(args, out, err),
+        "add" | "remember" => add(args, out, err),
+        "help" | "-h" | "--help" => write!(out, "{HELP}").map_err(|error| error.to_string()),
         _ => {
-            eprintln!("memory: unknown verb {verb:?}");
-            print!("{HELP}");
+            let _ = writeln!(err, "memory: unknown verb {verb:?}");
+            write!(out, "{HELP}").map_err(|error| error.to_string())?;
             Err(format!("unknown verb {verb:?}"))
         }
     }
@@ -58,20 +63,21 @@ fn load() -> Result<Option<ProjectMemory>, String> {
     ProjectMemory::load_read_only(&paths, &cwd).map_err(|error| error.to_string())
 }
 
-fn ux_error(error: impl std::fmt::Display) -> Result<(), String> {
-    eprintln!("memory: {error}");
+fn ux_error(err: &mut dyn Write, error: impl std::fmt::Display) -> Result<(), String> {
+    let _ = writeln!(err, "memory: {error}");
     Ok(())
 }
 
-fn list(args: &[String]) -> Result<(), String> {
-    let flags = parse_leaf(
+fn list(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
+    let flags = parse_leaf_to(
         args,
         &[("all", FlagKind::Bool), ("archived", FlagKind::Bool)],
         "Usage of memory list:\n  -all\n      include stale entries\n  -archived\n      list archived entries instead of active ones\n",
+        err,
     )?;
     let project = match load() {
         Ok(project) => project,
-        Err(error) => return ux_error(error),
+        Err(error) => return ux_error(err, error),
     };
     if flags.bool("archived").unwrap_or(false) {
         let archived = project
@@ -80,22 +86,23 @@ fn list(args: &[String]) -> Result<(), String> {
             .map_err(|error| error.to_string())?
             .unwrap_or_default();
         if archived.is_empty() {
-            println!("no archived entries");
+            writeln!(out, "no archived entries").map_err(|error| error.to_string())?;
         }
         for e in archived {
-            println!("  {:<30}  {}", e.name, e.tagline);
+            writeln!(out, "  {:<30}  {}", e.name, e.tagline).map_err(|error| error.to_string())?;
         }
         return Ok(());
     }
     let mut entries = project.map(|project| project.entries()).unwrap_or_default();
     if entries.is_empty() {
-        println!("no memory entries");
+        writeln!(out, "no memory entries").map_err(|error| error.to_string())?;
         return Ok(());
     }
     let all = flags.bool("all").unwrap_or(false);
     entries.retain(|entry| all || entry.stale_since.is_none());
     if entries.is_empty() {
-        println!("no active memory entries (use --all to include stale)");
+        writeln!(out, "no active memory entries (use --all to include stale)")
+            .map_err(|error| error.to_string())?;
         return Ok(());
     }
     entries.sort_by(|left, right| left.name.cmp(&right.name));
@@ -103,67 +110,82 @@ fn list(args: &[String]) -> Result<(), String> {
     let half_life = half_life_from_env();
     for entry in entries {
         let score = score(&entry, now, half_life);
-        println!(
+        writeln!(
+            out,
             "{:<30}  score={score:.2}{}\n  {}",
             entry.name,
             stale_label(&entry),
             entry.tagline
-        );
+        )
+        .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
 
-fn show(args: &[String]) -> Result<(), String> {
-    let flags = parse_leaf(args, &[], "Usage of memory show:\n")?;
+fn show(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
+    let flags = parse_leaf_to(args, &[], "Usage of memory show:\n", err)?;
     let name = flags.positional.first().map_or("", |value| value.trim());
     if name.is_empty() {
-        eprintln!("usage: arbitrate memory show <name>");
+        let _ = writeln!(err, "usage: arbitrate memory show <name>");
         return Ok(());
     }
     let entry = match load() {
         Ok(project) => project.and_then(|project| project.get(name)),
-        Err(error) => return ux_error(error),
+        Err(error) => return ux_error(err, error),
     };
     let Some(entry) = entry else {
-        return ux_error(format_args!("entry {name:?} not found"));
+        return ux_error(err, format_args!("entry {name:?} not found"));
     };
-    println!("Name:      {}\nTagline:   {}", entry.name, entry.tagline);
+    writeln!(
+        out,
+        "Name:      {}\nTagline:   {}",
+        entry.name, entry.tagline
+    )
+    .map_err(|error| error.to_string())?;
     if !entry.tags.is_empty() {
-        println!("Tags:      {}", entry.tags.join(", "));
+        writeln!(out, "Tags:      {}", entry.tags.join(", ")).map_err(|error| error.to_string())?;
     }
-    println!("Created:   {}", format_rfc3339_utc(entry.created_at));
-    println!("Updated:   {}", format_rfc3339_utc(entry.updated_at));
+    writeln!(out, "Created:   {}", format_rfc3339_utc(entry.created_at))
+        .map_err(|error| error.to_string())?;
+    writeln!(out, "Updated:   {}", format_rfc3339_utc(entry.updated_at))
+        .map_err(|error| error.to_string())?;
     let recalled = if entry.last_recalled_at == 0 {
         "never".into()
     } else {
         format_rfc3339_utc(entry.last_recalled_at)
     };
-    println!("Recalled:  {} times (last: {recalled})", entry.recall_count);
+    writeln!(
+        out,
+        "Recalled:  {} times (last: {recalled})",
+        entry.recall_count
+    )
+    .map_err(|error| error.to_string())?;
     if let Some(since) = entry.stale_since {
-        println!("Stale:     true (since {})", format_rfc3339_utc(since));
+        writeln!(out, "Stale:     true (since {})", format_rfc3339_utc(since))
+            .map_err(|error| error.to_string())?;
     }
     if entry.pinned {
-        println!("Pinned:    true");
+        writeln!(out, "Pinned:    true").map_err(|error| error.to_string())?;
     }
     if entry.auto_sourced {
-        println!("Auto:      true");
+        writeln!(out, "Auto:      true").map_err(|error| error.to_string())?;
     }
-    println!("\n{}", entry.content);
+    writeln!(out, "\n{}", entry.content).map_err(|error| error.to_string())?;
     Ok(())
 }
 
-fn search(args: &[String]) -> Result<(), String> {
-    let flags = parse_leaf(args, &[], "Usage of memory search:\n")?;
+fn search(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
+    let flags = parse_leaf_to(args, &[], "Usage of memory search:\n", err)?;
     let words = flags.positional.join(" ");
     let query = words.trim();
     if query.is_empty() {
-        eprintln!("usage: arbitrate memory search <query>");
+        let _ = writeln!(err, "usage: arbitrate memory search <query>");
         return Ok(());
     }
     let query_lower = query.to_lowercase();
     let mut matches = match load() {
         Ok(project) => project.map(|project| project.entries()).unwrap_or_default(),
-        Err(error) => return ux_error(error),
+        Err(error) => return ux_error(err, error),
     };
     matches.retain(|entry| {
         entry.tagline.to_lowercase().contains(&query_lower)
@@ -173,16 +195,18 @@ fn search(args: &[String]) -> Result<(), String> {
                 .any(|tag| tag.to_lowercase().contains(&query_lower))
     });
     if matches.is_empty() {
-        println!("no entries matching {query:?}");
+        writeln!(out, "no entries matching {query:?}").map_err(|error| error.to_string())?;
     }
     matches.sort_by(|left, right| left.name.cmp(&right.name));
     for entry in matches {
-        println!(
+        writeln!(
+            out,
             "{:<30}{}\n  {}",
             entry.name,
             stale_label(&entry),
             entry.tagline
-        );
+        )
+        .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -195,43 +219,44 @@ fn stale_label(entry: &Entry) -> &'static str {
     }
 }
 
-fn archive(args: &[String]) -> Result<(), String> {
-    let flags = parse_leaf(
+fn archive(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
+    let flags = parse_leaf_to(
         args,
         &[("reason", FlagKind::String)],
         "Usage of memory archive:\n  -reason string\n      archive reason (default \"manual archive\")\n",
+        err,
     );
     let Ok(flags) = flags else {
-        eprintln!("{ARCHIVE_USAGE}");
+        let _ = writeln!(err, "{ARCHIVE_USAGE}");
         return Ok(());
     };
     let name = flags.positional.first().map_or("", String::as_str);
     if name.is_empty() || name.starts_with('-') {
-        eprintln!("{ARCHIVE_USAGE}");
+        let _ = writeln!(err, "{ARCHIVE_USAGE}");
         return Ok(());
     }
     let project = match load() {
         Ok(Some(project)) if project.get(name).is_some() => project,
-        Ok(_) => return ux_error(format_args!("entry {name:?} not found")),
-        Err(error) => return ux_error(error),
+        Ok(_) => return ux_error(err, format_args!("entry {name:?} not found")),
+        Err(error) => return ux_error(err, error),
     };
     let reason = flags.string("reason").unwrap_or("manual archive");
     if let Err(error) = project.archive(name, Some(reason), unix_now_secs()) {
-        return ux_error(format_args!("archive {name:?}: {error}"));
+        return ux_error(err, format_args!("archive {name:?}: {error}"));
     }
-    println!("archived {name:?} (reason: {reason})");
+    writeln!(out, "archived {name:?} (reason: {reason})").map_err(|error| error.to_string())?;
     Ok(())
 }
 
-fn add(args: &[String]) -> Result<(), String> {
+fn add(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
     let Some((name, rest)) = args
         .split_first()
         .filter(|(name, _)| !name.starts_with('-'))
     else {
-        eprintln!("{ADD_USAGE}");
+        let _ = writeln!(err, "{ADD_USAGE}");
         return Ok(());
     };
-    let flags = parse_leaf(
+    let flags = parse_leaf_to(
         rest,
         &[
             ("tagline", FlagKind::String),
@@ -239,21 +264,22 @@ fn add(args: &[String]) -> Result<(), String> {
             ("tags", FlagKind::String),
         ],
         "Usage of memory add:\n  -content string\n      Full rationale (required)\n  -tagline string\n      One-line summary (required)\n  -tags string\n      Comma-separated tags (optional)\n",
+        err,
     )?;
     let tagline = flags.string("tagline").unwrap_or("");
     let content = flags.string("content").unwrap_or("");
     if tagline.is_empty() || content.is_empty() {
-        eprintln!("{ADD_USAGE}");
+        let _ = writeln!(err, "{ADD_USAGE}");
         return Ok(());
     }
     let (paths, cwd) = match project_location() {
         Ok(location) => location,
-        Err(error) => return ux_error(error),
+        Err(error) => return ux_error(err, error),
     };
     let now = unix_now_secs();
     let project = match ProjectMemory::load_or_create(&paths, &cwd, now) {
         Ok(project) => project,
-        Err(error) => return ux_error(error),
+        Err(error) => return ux_error(err, error),
     };
     let mut entry = Entry::new(name, tagline, content);
     entry.tags = flags
@@ -265,8 +291,8 @@ fn add(args: &[String]) -> Result<(), String> {
         .map(str::to_owned)
         .collect();
     if let Err(error) = project.add(entry, now) {
-        return ux_error(format_args!("add {name:?}: {error}"));
+        return ux_error(err, format_args!("add {name:?}: {error}"));
     }
-    println!("added {name:?} to project memory");
+    writeln!(out, "added {name:?} to project memory").map_err(|error| error.to_string())?;
     Ok(())
 }

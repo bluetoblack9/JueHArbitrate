@@ -279,24 +279,44 @@ pub(super) fn parse_leaf(
     specs: &[(&str, FlagKind)],
     usage: &str,
 ) -> Result<FlagParser, String> {
-    parse_leaf_with(args, specs, usage, |_, _| Ok(()))
+    parse_leaf_to(args, specs, usage, &mut std::io::stderr())
 }
 
+#[allow(dead_code)]
 pub(super) fn parse_leaf_with(
     args: &[String],
     specs: &[(&str, FlagKind)],
     usage: &str,
     validate_string: impl FnMut(&str, &str) -> Result<(), String>,
 ) -> Result<FlagParser, String> {
+    parse_leaf_with_to(args, specs, usage, &mut std::io::stderr(), validate_string)
+}
+
+pub(super) fn parse_leaf_to(
+    args: &[String],
+    specs: &[(&str, FlagKind)],
+    usage: &str,
+    stderr: &mut dyn std::io::Write,
+) -> Result<FlagParser, String> {
+    parse_leaf_with_to(args, specs, usage, stderr, |_, _| Ok(()))
+}
+
+pub(super) fn parse_leaf_with_to(
+    args: &[String],
+    specs: &[(&str, FlagKind)],
+    usage: &str,
+    stderr: &mut dyn std::io::Write,
+    validate_string: impl FnMut(&str, &str) -> Result<(), String>,
+) -> Result<FlagParser, String> {
     FlagParser::parse_with(args, specs, validate_string).map_err(|error| {
         let message = match error {
             FlagError::Help => "flag: help requested".to_owned(),
             FlagError::Invalid(message) => {
-                eprintln!("{message}");
+                let _ = writeln!(stderr, "{message}");
                 message
             }
         };
-        eprint!("{usage}");
+        let _ = write!(stderr, "{usage}");
         message
     })
 }

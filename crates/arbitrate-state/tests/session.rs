@@ -120,6 +120,16 @@ fn lock_helper_attempt_open_or_create() {
             let err = store.create(s).expect_err("second create must fail");
             assert!(matches!(err, SessionError::Locked { .. }), "got {err:?}");
         }
+        "create_committed_locked" => {
+            let mut s =
+                Session::new_at("deepseek-flash", "/tmp", "", false, false, 1_768_991_445).unwrap();
+            s.id = id.clone();
+            s.messages.push(user_msg("prefilled"));
+            let err = store
+                .create_committed_at(s, 1_768_991_500)
+                .expect_err("locked create_committed_at must fail");
+            assert!(matches!(err, SessionError::Locked { .. }), "got {err:?}");
+        }
         "save_to_reserved" => {
             let mut s =
                 Session::new_at("deepseek-flash", "/tmp", "", false, false, 1_768_991_445).unwrap();
@@ -1322,4 +1332,111 @@ fn replace_committed_messages_guards_dirty_writers_and_preserves_commit_boundary
     assert_eq!(reloaded.messages.len(), 2);
     assert_eq!(reloaded.messages[0].content, "repaired only");
     assert_eq!(reloaded.messages[1].content, "after rewrite");
+}
+
+#[test]
+fn create_committed_at_publishes_full_child_allows_immediate_append_and_guards_lock_and_exists() {
+    let tmp = TempRoot::new("session-create-committed");
+    let store = Store::at(tmp.path.as_path()).unwrap();
+
+    let parent =
+        Session::new_at("deepseek-chat", "/repo", "sys", false, false, 1_768_991_445).unwrap();
+    let parent_id = parent.id.clone();
+    drop(store.create(parent).unwrap());
+
+    let mut child = Session::new_at(
+        "deepseek-reasoner",
+        "/repo",
+        "child sys",
+        true,
+        false,
+        1_768_991_600,
+    )
+    .unwrap();
+    child.parent_id = parent_id.clone();
+    child.effort = "high".into();
+    child.tools = vec!["bash".into(), "read".into()];
+    child.turns = 2;
+    child.tool_calls = 4;
+    child.usage = Usage {
+        prompt_tokens: 200,
+        completion_tokens: 80,
+        total_tokens: 280,
+        prompt_cache_hit_tokens: 150,
+        prompt_cache_miss_tokens: 50,
+    };
+    child.cumulative_cost_usd = 0.0875;
+    child.messages = vec![user_msg("branched q1"), assistant_msg("branched a1")];
+    let child_id = child.id.clone();
+
+    let mut writer = store.create_committed_at(child, 1_768_991_610).unwrap();
+    assert_eq!(writer.id(), child_id);
+    assert_eq!(writer.session().updated_at, 1_768_991_610);
+    assert_eq!(writer.session().committed_message_count, 2);
+    assert_eq!(writer.session().messages.len(), 2);
+
+    // 首次发布后，无锁读取即可见完整首行与全部预置消息
+    let pre_append_loaded = store.load(&child_id).unwrap();
+    assert!(pre_append_loaded.warnings.is_empty());
+    assert_eq!(pre_append_loaded.session.committed_message_count, 2);
+    assert_eq!(pre_append_loaded.session.messages.len(), 2);
+    assert_eq!(pre_append_loaded.session.parent_id, parent_id);
+    assert_eq!(pre_append_loaded.session.effort, "high");
+    assert_eq!(pre_append_loaded.session.tools, vec!["bash", "read"]);
+    assert_eq!(pre_append_loaded.session.usage.total_tokens, 280);
+    assert!((pre_append_loaded.session.cumulative_cost_usd - 0.0875).abs() < 1e-12);
+
+    // 锁争用：另一句柄持锁期间调用 create_committed_at 返回 Locked
+    let jsonl_path = tmp.path.join(format!("{child_id}.jsonl"));
+    let bytes_before_locked = std::fs::read(&jsonl_path).unwrap();
+    let out = run_lock_helper(
+        tmp.path.as_path(),
+        &child_id,
+        "create_committed_locked",
+        std::time::Duration::from_secs(5),
+    );
+    assert!(out.status.success());
+    assert_eq!(std::fs::read(&jsonl_path).unwrap(), bytes_before_locked);
+
+    // 返回的 SessionWriter 可立即 append_message + save_atomic_at
+    writer.append_message(user_msg("follow-up q2")).unwrap();
+    let page = store.read_messages_page(&child_id, 0, 10).unwrap();
+    assert_eq!(page.raw_messages.len(), 3);
+    assert!(page.raw_messages[2].contains("follow-up q2"));
+
+    writer.save_atomic_at(1_768_991_620).unwrap();
+    let committed_bytes = std::fs::read(&jsonl_path).unwrap();
+    drop(writer);
+
+    let loaded = store.load(&child_id).unwrap();
+    assert!(loaded.warnings.is_empty());
+    let s = &loaded.session;
+    assert_eq!(s.parent_id, parent_id);
+    assert_eq!(s.effort, "high");
+    assert_eq!(s.tools, vec!["bash", "read"]);
+    assert_eq!(s.turns, 2);
+    assert_eq!(s.tool_calls, 4);
+    assert_eq!(s.usage.prompt_tokens, 200);
+    assert_eq!(s.usage.completion_tokens, 80);
+    assert_eq!(s.usage.total_tokens, 280);
+    assert_eq!(s.usage.prompt_cache_hit_tokens, 150);
+    assert_eq!(s.usage.prompt_cache_miss_tokens, 50);
+    assert!((s.cumulative_cost_usd - 0.0875).abs() < 1e-12);
+    assert_eq!(s.updated_at, 1_768_991_620);
+    assert_eq!(s.committed_message_count, 3);
+    assert_eq!(s.messages.len(), 3);
+    assert_eq!(s.messages[0].content, "branched q1");
+    assert_eq!(s.messages[1].content, "branched a1");
+    assert_eq!(s.messages[2].content, "follow-up q2");
+
+    // 锁释放后同 ID 再次调用 create_committed_at 返回 AlreadyExists，且原文件字节完全未受损
+    let mut duplicate =
+        Session::new_at("other-model", "/other", "", false, true, 1_768_991_999).unwrap();
+    duplicate.id = child_id.clone();
+    duplicate.messages.push(user_msg("intruder"));
+    assert!(matches!(
+        store.create_committed_at(duplicate, 1_768_992_000),
+        Err(SessionError::AlreadyExists { id }) if id == child_id
+    ));
+    assert_eq!(std::fs::read(&jsonl_path).unwrap(), committed_bytes);
 }

@@ -1,0 +1,24 @@
+---
+source: crates/arbitrate-tui/tests/markdown_spike.rs
+expression: view
+---
+• Outer bullet item with enough words to
+  wrap cleanly
+  • Nested bullet item
+    1. Ordered leaf one
+    2. Ordered leaf two
+
+Reference: https://example.invalid/very/
+long/unbroken/path/segment/alpha/beta/ga
+mma/delta/epsilon?token=1234567890abcdef
+
+Module: core
+Status: ready
+Notes: pure std
+────────────────
+Module: tui
+Status: spike
+Notes: inline viewport and markdown
+
+中文全角与ASCII混排，标点测试！组合字符 
+café 与家庭表情 👨‍👩‍👧‍👦 结束。

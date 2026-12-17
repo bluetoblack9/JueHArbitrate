@@ -1,7 +1,7 @@
 //! The skill package manager and its read-only reports.
 
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::duration;
-use crate::cli::args::{FlagError, FlagKind, FlagParser, parse_leaf_with};
+use crate::cli::args::{FlagError, FlagKind, FlagParser, parse_leaf_with_to};
 use crate::cli::fetchers::{GitSubprocessFetcher, HttpTarballFetcher};
 
 const HELP: &str = "arbitrate skill — manage installed skill packages
@@ -91,51 +91,66 @@ const DRAFT_REJECT: &str = "Usage: arbitrate skill drafts reject <name>
 Deletes a draft from ~/.arbitrate/skills/.drafts/. rm is an alias.";
 
 pub(super) fn run(args: &[String]) -> Result<(), String> {
+    run_with_io(args, &mut std::io::stdout(), &mut std::io::stderr())
+}
+
+pub(super) fn run_with_io(
+    args: &[String],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), String> {
     let (verb, rest) = args
         .split_first()
         .map_or(("", &[][..]), |(verb, rest)| (verb.as_str(), rest));
     match verb {
-        "" | "help" | "-h" | "--help" => {
-            println!("{HELP}");
-            Ok(())
-        }
-        "install" => install(rest),
-        "uninstall" | "remove" | "rm" => uninstall(rest),
-        "update" => update(rest),
-        "list" | "ls" => list(rest),
-        "status" => status(rest),
-        "stats" => stats(rest),
-        "create" | "new" => create(rest),
-        "drafts" => drafts(rest),
+        "" | "help" | "-h" | "--help" => writeln!(out, "{HELP}").map_err(|error| error.to_string()),
+        "install" => install(rest, out, err),
+        "uninstall" | "remove" | "rm" => uninstall(rest, out, err),
+        "update" => update(rest, out, err),
+        "list" | "ls" => list(rest, out, err),
+        "status" => status(rest, out, err),
+        "stats" => stats(rest, out, err),
+        "create" | "new" => create(rest, out, err),
+        "drafts" => drafts(rest, out, err),
         _ => Err(format!(
             "unknown skill subcommand {verb:?} (try `arbitrate skill help`)"
         )),
     }
 }
 
-fn parse(args: &[String], flags: &[(&str, FlagKind)], usage: &str) -> Result<FlagParser, String> {
+fn parse(
+    args: &[String],
+    flags: &[(&str, FlagKind)],
+    usage: &str,
+    err: &mut dyn Write,
+) -> Result<FlagParser, String> {
     FlagParser::parse(args, flags).map_err(|error| {
         let message = match error {
             FlagError::Help => "flag: help requested".into(),
             FlagError::Invalid(message) => {
-                eprintln!("{message}");
+                let _ = writeln!(err, "{message}");
                 message
             }
         };
-        eprintln!("{usage}");
+        let _ = writeln!(err, "{usage}");
         message
     })
 }
 
-fn usage_error(usage: &str, message: impl Into<String>) -> String {
-    eprintln!("{usage}");
+fn usage_error(err: &mut dyn Write, usage: &str, message: impl Into<String>) -> String {
+    let _ = writeln!(err, "{usage}");
     message.into()
 }
 
-fn require_one<'a>(flags: &'a FlagParser, usage: &str, error: &str) -> Result<&'a str, String> {
+fn require_one<'a>(
+    flags: &'a FlagParser,
+    usage: &str,
+    error: &str,
+    err: &mut dyn Write,
+) -> Result<&'a str, String> {
     match flags.positional.as_slice() {
         [value] => Ok(value),
-        _ => Err(usage_error(usage, error)),
+        _ => Err(usage_error(err, usage, error)),
     }
 }
 
@@ -150,7 +165,7 @@ fn cwd() -> Result<PathBuf, String> {
     std::env::current_dir().map_err(|error| format!("could not get working directory: {error}"))
 }
 
-fn install(args: &[String]) -> Result<(), String> {
+fn install(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
     use FlagKind::{Bool, String};
     let flags = parse(
         args,
@@ -163,8 +178,14 @@ fn install(args: &[String]) -> Result<(), String> {
             ("project", Bool),
         ],
         INSTALL,
+        err,
     )?;
-    let source = require_one(&flags, INSTALL, "install: exactly one <source> is required")?;
+    let source = require_one(
+        &flags,
+        INSTALL,
+        "install: exactly one <source> is required",
+        err,
+    )?;
     let source_type = flags.string("type").unwrap_or_default();
     let source_type = match source_type.to_ascii_lowercase().as_str() {
         "" => SourceType::Auto,
@@ -195,21 +216,24 @@ fn install(args: &[String]) -> Result<(), String> {
         preserve_installed_at: None,
     })
     .map_err(|error| error.to_string())?;
-    print_warnings(&installed.warnings);
-    println!(
+    print_warnings(err, &installed.warnings);
+    writeln!(
+        out,
         "installed {} -> {}",
         installed.name,
         installed.dir.display()
-    );
+    )
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 
-fn uninstall(args: &[String]) -> Result<(), String> {
-    let flags = parse(args, &[("keep-stats", FlagKind::Bool)], UNINSTALL)?;
+fn uninstall(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
+    let flags = parse(args, &[("keep-stats", FlagKind::Bool)], UNINSTALL, err)?;
     let name = require_one(
         &flags,
         UNINSTALL,
         "uninstall: exactly one <name> is required",
+        err,
     )?;
     let removed = skillmgr::uninstall(&skillmgr::UninstallOptions {
         name: name.to_owned(),
@@ -217,16 +241,18 @@ fn uninstall(args: &[String]) -> Result<(), String> {
         builtins: None,
     })
     .map_err(|error| error.to_string())?;
-    println!(
+    writeln!(
+        out,
         "uninstalled {} (removed {})",
         removed.name,
         removed.path.display()
-    );
+    )
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 
-fn update(args: &[String]) -> Result<(), String> {
-    let flags = parse(args, &[("all", FlagKind::Bool)], UPDATE)?;
+fn update(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
+    let flags = parse(args, &[("all", FlagKind::Bool)], UPDATE, err)?;
     if flags.bool("all") == Some(true) {
         if !flags.positional.is_empty() {
             return Err("update: --all conflicts with a positional <name>".into());
@@ -239,16 +265,17 @@ fn update(args: &[String]) -> Result<(), String> {
         })
         .map_err(|error| error.to_string())?;
         if results.is_empty() {
-            println!("no managed skills to update");
+            writeln!(out, "no managed skills to update").map_err(|error| error.to_string())?;
         }
         let mut failures = 0;
         for result in &results {
             if let Some(error) = &result.error {
-                eprintln!("  {}: {error}", result.name);
+                let _ = writeln!(err, "  {}: {error}", result.name);
                 failures += 1;
             } else if let Some(path) = &result.path {
-                print_warnings(&result.warnings);
-                println!("  {} -> {}", result.name, path.display());
+                print_warnings(err, &result.warnings);
+                writeln!(out, "  {} -> {}", result.name, path.display())
+                    .map_err(|error| error.to_string())?;
             }
         }
         if failures > 0 {
@@ -262,6 +289,7 @@ fn update(args: &[String]) -> Result<(), String> {
             &flags,
             UPDATE,
             "update: exactly one <name> is required (or use --all)",
+            err,
         )?;
         let updated = skillmgr::update(&skillmgr::UpdateOptions {
             name: name.to_owned(),
@@ -277,18 +305,20 @@ fn update(args: &[String]) -> Result<(), String> {
         let path = updated
             .path
             .ok_or_else(|| "update: missing installed path".to_owned())?;
-        print_warnings(&updated.warnings);
-        println!("updated {} -> {}", updated.name, path.display());
+        print_warnings(err, &updated.warnings);
+        writeln!(out, "updated {} -> {}", updated.name, path.display())
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
 
-fn create(args: &[String]) -> Result<(), String> {
+fn create(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
     let Some((name, rest)) = args
         .split_first()
         .filter(|(name, _)| !name.starts_with('-'))
     else {
         return Err(usage_error(
+            err,
             CREATE,
             "create: <name> must be the first argument (e.g. `arbitrate skill create my-skill --description ...`)",
         ));
@@ -301,9 +331,11 @@ fn create(args: &[String]) -> Result<(), String> {
             ("into", FlagKind::String),
         ],
         CREATE,
+        err,
     )?;
     if !flags.positional.is_empty() {
         return Err(usage_error(
+            err,
             CREATE,
             format!(
                 "create: unexpected extra positional argument(s): {:?}",
@@ -313,6 +345,7 @@ fn create(args: &[String]) -> Result<(), String> {
     }
     let description = nonempty_flag(&flags, "description").ok_or_else(|| {
         usage_error(
+            err,
             CREATE,
             "create: --description is required (a skill without a description won't load)",
         )
@@ -325,16 +358,24 @@ fn create(args: &[String]) -> Result<(), String> {
         ..Default::default()
     })
     .map_err(|error| error.to_string())?;
-    println!("scaffolded {} -> {}", created.name, created.dir.display());
-    println!(
+    writeln!(
+        out,
+        "scaffolded {} -> {}",
+        created.name,
+        created.dir.display()
+    )
+    .map_err(|error| error.to_string())?;
+    writeln!(
+        out,
         "next: edit SKILL.md to fill the TODO sections, then `arbitrate skill install` to test it elsewhere"
-    );
+    )
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 
-fn print_warnings(warnings: &[String]) {
+fn print_warnings(err: &mut dyn Write, warnings: &[String]) {
     for warning in warnings {
-        eprintln!("warning: {warning}");
+        let _ = writeln!(err, "warning: {warning}");
     }
 }
 
@@ -424,11 +465,12 @@ impl<'a> SkillRow<'a> {
     }
 }
 
-fn list(args: &[String]) -> Result<(), String> {
+fn list(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
     let flags = parse(
         args,
         &[("source", FlagKind::String), ("json", FlagKind::Bool)],
         LIST,
+        err,
     )?;
     let loaded = LoadedSkills::read()?;
     let calls =
@@ -452,12 +494,13 @@ fn list(args: &[String]) -> Result<(), String> {
         .collect();
     rows.sort_by_key(|row| row.name);
     if flags.bool("json") == Some(true) {
-        return write_json(&rows);
+        return write_json(out, &rows);
     }
     if rows.is_empty() {
-        println!("no skills loaded");
+        writeln!(out, "no skills loaded").map_err(|error| error.to_string())?;
     } else {
         print_table(
+            out,
             ["NAME", "SOURCE", "TYPE", "CALLS", "LAST_USED"],
             rows.iter().map(|row| {
                 [
@@ -468,14 +511,19 @@ fn list(args: &[String]) -> Result<(), String> {
                     row.last_used.clone(),
                 ]
             }),
-        );
+        )?;
     }
     Ok(())
 }
 
-fn status(args: &[String]) -> Result<(), String> {
-    let flags = parse(args, &[("json", FlagKind::Bool)], STATUS)?;
-    let name = require_one(&flags, STATUS, "status: exactly one <name> is required")?;
+fn status(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
+    let flags = parse(args, &[("json", FlagKind::Bool)], STATUS, err)?;
+    let name = require_one(
+        &flags,
+        STATUS,
+        "status: exactly one <name> is required",
+        err,
+    )?;
     let loaded = LoadedSkills::read()?;
     let skill = loaded
         .skills
@@ -533,47 +581,52 @@ fn status(args: &[String]) -> Result<(), String> {
                 }
             }
         }
-        return write_json(&report);
+        return write_json(out, &report);
     }
 
-    println!(
+    writeln!(
+        out,
         "{name}\n  type          {kind}\n  source_tier   {source_tier}\n  source        {}",
         skill.source
-    );
+    )
+    .map_err(|error| error.to_string())?;
     for (label, value) in [
         ("version", &skill.version),
         ("license", &skill.license),
         ("author", &skill.author),
     ] {
         if !value.is_empty() {
-            println!("  {label:<14}{value}");
+            writeln!(out, "  {label:<14}{value}").map_err(|error| error.to_string())?;
         }
     }
     if !skill.allowed_tools.is_empty() {
-        println!(
+        writeln!(
+            out,
             "  allowed_tools {} (recorded only — not enforced in v2)",
             skill.allowed_tools.join(", ")
-        );
+        )
+        .map_err(|error| error.to_string())?;
     }
-    println!("  body_bytes    {body_bytes}\n  calls         {count}");
+    writeln!(out, "  body_bytes    {body_bytes}\n  calls         {count}")
+        .map_err(|error| error.to_string())?;
     if let Some(last_used) = last_used {
-        println!("  last_used     {last_used}");
+        writeln!(out, "  last_used     {last_used}").map_err(|error| error.to_string())?;
     }
     if !shadowed.is_empty() {
-        println!("  shadowed_by_priority:");
+        writeln!(out, "  shadowed_by_priority:").map_err(|error| error.to_string())?;
         for path in shadowed {
-            println!("    - {path}");
+            writeln!(out, "    - {path}").map_err(|error| error.to_string())?;
         }
     }
     if !install.is_empty() {
-        println!("  install_source:");
+        writeln!(out, "  install_source:").map_err(|error| error.to_string())?;
         for (key, value) in install {
-            println!("    {key:<13} {value}");
+            writeln!(out, "    {key:<13} {value}").map_err(|error| error.to_string())?;
         }
     }
     if let Some(call) = call {
-        print_histogram("models", &call.models);
-        print_histogram("providers", &call.providers);
+        print_histogram(out, "models", &call.models)?;
+        print_histogram(out, "providers", &call.providers)?;
     }
     Ok(())
 }
@@ -602,23 +655,28 @@ fn install_source(record: &InstallRecord) -> BTreeMap<&'static str, String> {
     fields
 }
 
-fn print_histogram(label: &str, histogram: &BTreeMap<String, u64>) {
+fn print_histogram(
+    out: &mut dyn Write,
+    label: &str,
+    histogram: &BTreeMap<String, u64>,
+) -> Result<(), String> {
     if !histogram.is_empty() {
         let mut rows: Vec<_> = histogram.iter().collect();
         rows.sort_by_key(|&(name, count)| (std::cmp::Reverse(count), name));
-        println!("  {label}:");
+        writeln!(out, "  {label}:").map_err(|error| error.to_string())?;
         for (name, count) in rows {
-            println!("    {name:<30} {count}");
+            writeln!(out, "    {name:<30} {count}").map_err(|error| error.to_string())?;
         }
     }
+    Ok(())
 }
 
-fn stats(args: &[String]) -> Result<(), String> {
+fn stats(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
     use FlagKind::{Bool, Int, String};
     let mut since = 720 * 3600;
     let mut idle = None;
     let usage = format!("{STATS}\n");
-    let flags = parse_leaf_with(
+    let flags = parse_leaf_with_to(
         args,
         &[
             ("top", Int),
@@ -628,6 +686,7 @@ fn stats(args: &[String]) -> Result<(), String> {
             ("json", Bool),
         ],
         &usage,
+        err,
         |name, value| {
             match name {
                 "since" => since = duration(value)?,
@@ -651,10 +710,11 @@ fn stats(args: &[String]) -> Result<(), String> {
     let entries = read_stats()?;
     let now = unix_now_secs();
     if distill {
-        return report_funnel(&entries, since, now, as_json);
+        return report_funnel(out, &entries, since, now, as_json);
     }
     if let Some(window) = idle {
         return report_idle(
+            out,
             &entries,
             window,
             flags.string("idle").unwrap_or_default(),
@@ -675,12 +735,14 @@ fn stats(args: &[String]) -> Result<(), String> {
         rows.truncate(top);
     }
     if as_json {
-        return write_json(&rows);
+        return write_json(out, &rows);
     }
     if rows.is_empty() {
-        println!("no skill calls recorded in the selected window");
+        writeln!(out, "no skill calls recorded in the selected window")
+            .map_err(|error| error.to_string())?;
     } else {
         print_table(
+            out,
             ["NAME", "CALLS", "LAST_USED", "TOP_MODEL", "TOP_PROVIDER"],
             rows.into_iter().map(|row| {
                 [
@@ -691,12 +753,13 @@ fn stats(args: &[String]) -> Result<(), String> {
                     row.top_provider.into(),
                 ]
             }),
-        );
+        )?;
     }
     Ok(())
 }
 
 fn report_funnel(
+    out: &mut dyn Write,
     entries: &[StatsEntry],
     since: i64,
     now: i64,
@@ -704,11 +767,13 @@ fn report_funnel(
 ) -> Result<(), String> {
     let funnel = skillstats::aggregate_funnel(entries, Some(since), now);
     if funnel.is_empty() {
-        println!(
+        writeln!(
+            out,
             "no distillation telemetry recorded (rows appear after the auto path runs; $SEEK_AUTO_SKILL_DISTILL=1)"
-        );
+        )
+        .map_err(|error| error.to_string())?;
     } else if as_json {
-        return write_json(&funnel);
+        return write_json(out, &funnel);
     } else {
         let order = skillstats::FUNNEL_STAGE_ORDER;
         let mut stages: Vec<_> = funnel.iter().collect();
@@ -722,13 +787,14 @@ fn report_funnel(
             )
         });
         print_table(
+            out,
             ["STAGE", "VERDICT", "COUNT"],
             stages.into_iter().flat_map(|(stage, verdicts)| {
                 verdicts.iter().map(move |(verdict, count)| {
                     [stage.clone(), verdict.clone(), count.to_string()]
                 })
             }),
-        );
+        )?;
     }
     Ok(())
 }
@@ -742,6 +808,7 @@ struct IdleRow {
 }
 
 fn report_idle(
+    out: &mut dyn Write,
     entries: &[StatsEntry],
     window: i64,
     display_window: &str,
@@ -761,12 +828,17 @@ fn report_idle(
         })
         .collect();
     if as_json {
-        return write_json(&rows);
+        return write_json(out, &rows);
     }
     if rows.is_empty() {
-        println!("no idle skills — every loaded skill was called within {display_window}");
+        writeln!(
+            out,
+            "no idle skills — every loaded skill was called within {display_window}"
+        )
+        .map_err(|error| error.to_string())?;
     } else {
         print_table(
+            out,
             ["NAME", "LAST_USED", "SOURCE"],
             rows.into_iter().map(|row| {
                 [
@@ -775,20 +847,20 @@ fn report_idle(
                     row.source.into(),
                 ]
             }),
-        );
+        )?;
     }
     Ok(())
 }
 
-fn drafts(args: &[String]) -> Result<(), String> {
+fn drafts(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
     let (verb, rest) = args
         .split_first()
         .map_or(("", &[][..]), |(verb, rest)| (verb.as_str(), rest));
     match verb {
-        "show" => draft_show(rest),
-        "approve" => draft_approve(rest),
-        "reject" | "rm" => draft_reject(rest),
-        _ => draft_list(args),
+        "show" => draft_show(rest, out, err),
+        "approve" => draft_approve(rest, out, err),
+        "reject" | "rm" => draft_reject(rest, out, err),
+        _ => draft_list(args, out, err),
     }
 }
 
@@ -798,30 +870,36 @@ fn draft_store() -> Result<DraftStore, String> {
         .map_err(|error| error.to_string())
 }
 
-fn draft_list(args: &[String]) -> Result<(), String> {
-    let flags = parse(args, &[("json", FlagKind::Bool)], DRAFTS)?;
+fn draft_list(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
+    let flags = parse(args, &[("json", FlagKind::Bool)], DRAFTS, err)?;
     let drafts = draft_store()?
         .list_drafts()
         .map_err(|error| error.to_string())?;
     if flags.bool("json") == Some(true) {
         let rows: Vec<_> = drafts.iter().map(draft_json).collect();
-        return write_json(&rows);
+        return write_json(out, &rows);
     }
     if drafts.is_empty() {
-        println!(
+        writeln!(
+            out,
             "no skill drafts (drafts appear here after /distill extracts a reusable procedure)"
-        );
+        )
+        .map_err(|error| error.to_string())?;
     }
     for draft in drafts {
         let (date, sessions, funnel) = draft_provenance(&draft);
         let name = draft.name;
-        println!(
+        writeln!(
+            out,
             "{name}  [{}]  recurrence {}  scope {}  created {date}  from {sessions}  funnel {funnel}",
             draft.status, draft.recurrence, draft.suggested_scope
-        );
-        println!(
+        )
+        .map_err(|error| error.to_string())?;
+        writeln!(
+            out,
             "    show: arbitrate skill drafts show {name} · approve: arbitrate skill drafts approve {name} · reject: arbitrate skill drafts reject {name}"
-        );
+        )
+        .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -894,35 +972,41 @@ fn draft_provenance(draft: &DraftInfo) -> (String, String, String) {
     (date, sessions, funnel)
 }
 
-fn draft_show(args: &[String]) -> Result<(), String> {
-    let flags = parse(args, &[], DRAFT_SHOW)?;
+fn draft_show(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
+    let flags = parse(args, &[], DRAFT_SHOW, err)?;
     let name = require_one(
         &flags,
         DRAFT_SHOW,
         "drafts show: exactly one <name> is required",
+        err,
     )?;
     let detail = draft_store()?
         .read_draft(name)
         .map_err(|error| error.to_string())?;
     let (date, sessions, funnel) = draft_provenance(&detail.info);
     let draft = detail.info;
-    println!(
+    writeln!(
+        out,
         "{name}  [{}]  recurrence {}  suggested scope {}",
         draft.status, draft.recurrence, draft.suggested_scope
-    );
-    println!("  from {sessions}  created {date}  funnel {funnel}");
-    println!("\n--- SKILL.md {}", "-".repeat(60));
-    println!(
+    )
+    .map_err(|error| error.to_string())?;
+    writeln!(out, "  from {sessions}  created {date}  funnel {funnel}")
+        .map_err(|error| error.to_string())?;
+    writeln!(out, "\n--- SKILL.md {}", "-".repeat(60)).map_err(|error| error.to_string())?;
+    writeln!(
+        out,
         "{}",
         String::from_utf8_lossy(&detail.md).trim_end_matches('\n')
-    );
-    println!("--- end SKILL.md {}", "-".repeat(55));
+    )
+    .map_err(|error| error.to_string())?;
+    writeln!(out, "--- end SKILL.md {}", "-".repeat(55)).map_err(|error| error.to_string())?;
     skill::parse(&detail.md, "draft")
         .map_err(|error| format!("drafts show: draft SKILL.md no longer parses: {error}"))?;
     Ok(())
 }
 
-fn draft_approve(args: &[String]) -> Result<(), String> {
+fn draft_approve(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
     let flags = parse(
         args,
         &[
@@ -931,11 +1015,13 @@ fn draft_approve(args: &[String]) -> Result<(), String> {
             ("force", FlagKind::Bool),
         ],
         DRAFT_APPROVE,
+        err,
     )?;
     let name = require_one(
         &flags,
         DRAFT_APPROVE,
         "drafts approve: exactly one <name> is required",
+        err,
     )?;
     let project = flags.bool("project").unwrap_or_default();
     let user = flags.bool("user").unwrap_or_default();
@@ -975,7 +1061,7 @@ fn draft_approve(args: &[String]) -> Result<(), String> {
         preserve_installed_at: None,
     })
     .map_err(|error| format!("drafts approve: {error} (draft kept in the inbox)"))?;
-    print_warnings(&result.warnings);
+    print_warnings(err, &result.warnings);
     store.delete_draft(name).map_err(|error| {
         format!(
             "drafts approve: installed to {} but deleting the draft failed: {error}",
@@ -983,36 +1069,44 @@ fn draft_approve(args: &[String]) -> Result<(), String> {
         )
     })?;
     let scope = if project { "project" } else { "user" };
-    println!(
+    writeln!(
+        out,
         "approved {}: installed -> {} (scope: {scope}, {origin})",
         result.name,
         result.dir.display()
-    );
-    println!("restart the session for the manifest to pick it up");
+    )
+    .map_err(|error| error.to_string())?;
+    writeln!(out, "restart the session for the manifest to pick it up")
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
-fn draft_reject(args: &[String]) -> Result<(), String> {
-    let flags = parse(args, &[], DRAFT_REJECT)?;
+fn draft_reject(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
+    let flags = parse(args, &[], DRAFT_REJECT, err)?;
     let name = require_one(
         &flags,
         DRAFT_REJECT,
         "drafts reject: exactly one <name> is required",
+        err,
     )?;
     let path = draft_store()?
         .delete_draft(name)
         .map_err(|error| error.to_string())?;
-    println!("rejected draft {name} (deleted {})", path.display());
+    writeln!(out, "rejected draft {name} (deleted {})", path.display())
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
-fn write_json(value: &impl Serialize) -> Result<(), String> {
-    let mut stdout = io::stdout().lock();
-    serde_json::to_writer_pretty(&mut stdout, value).map_err(|error| error.to_string())?;
-    writeln!(stdout).map_err(|error| error.to_string())
+fn write_json(out: &mut dyn Write, value: &impl Serialize) -> Result<(), String> {
+    serde_json::to_writer_pretty(&mut *out, value).map_err(|error| error.to_string())?;
+    writeln!(out).map_err(|error| error.to_string())
 }
 
-fn print_table<const N: usize>(header: [&str; N], rows: impl Iterator<Item = [String; N]>) {
+fn print_table<const N: usize>(
+    out: &mut dyn Write,
+    header: [&str; N],
+    rows: impl Iterator<Item = [String; N]>,
+) -> Result<(), String> {
     let rows: Vec<_> = std::iter::once(header.map(str::to_owned))
         .chain(rows)
         .collect();
@@ -1025,10 +1119,12 @@ fn print_table<const N: usize>(header: [&str; N], rows: impl Iterator<Item = [St
     for row in rows {
         for (column, value) in row.iter().enumerate() {
             if column + 1 == N {
-                println!("{value}");
+                writeln!(out, "{value}").map_err(|error| error.to_string())?;
             } else {
-                print!("{value:<width$}  ", width = widths[column]);
+                write!(out, "{value:<width$}  ", width = widths[column])
+                    .map_err(|error| error.to_string())?;
             }
         }
     }
+    Ok(())
 }

@@ -20,7 +20,7 @@ use crate::registry::{
 use crate::sandbox;
 
 use super::session_tasks::SessionTasks;
-use super::snapshotter;
+use super::snapshotter::{self, CheckpointSlot, CheckpointSource};
 
 #[cfg(unix)]
 #[path = "bash/unix.rs"]
@@ -98,16 +98,25 @@ struct ShellArgv {
 pub struct Bash {
     manager: Arc<Manager>,
     options: BashOptions,
+    checkpoint: CheckpointSource,
     tasks: Arc<SessionTasks>,
 }
 
 impl Bash {
     pub fn new(manager: Arc<Manager>, options: BashOptions) -> Self {
+        let checkpoint = CheckpointSource::Static(options.checkpoint.clone());
         Self {
             manager,
             options,
+            checkpoint,
             tasks: Arc::default(),
         }
+    }
+
+    pub fn with_checkpoint_slot(mut self, slot: CheckpointSlot) -> Self {
+        self.options.checkpoint = None;
+        self.checkpoint = CheckpointSource::Dynamic(slot);
+        self
     }
 
     pub(super) fn with_session_tasks(mut self, tasks: Arc<SessionTasks>) -> Self {
@@ -162,6 +171,7 @@ impl Bash {
         };
         let manager = Arc::clone(&self.manager);
         let options = self.options.clone();
+        let checkpoint = self.checkpoint.current();
         let command = args.command.clone();
         let launch = self
             .tasks
@@ -171,6 +181,7 @@ impl Bash {
                 move |ctx| {
                     let launch = Launch {
                         options: &options,
+                        checkpoint: checkpoint.as_deref(),
                         ctx,
                         permit,
                         command,
@@ -282,6 +293,7 @@ fn check_cancelled(ctx: &ExecContext) -> Result<(), ToolError> {
 
 struct Launch<'a> {
     options: &'a BashOptions,
+    checkpoint: Option<&'a CheckpointManager>,
     ctx: &'a ExecContext,
     permit: EffectPermit,
     command: String,
@@ -339,7 +351,7 @@ fn start_process(
         };
         authorize()?;
         snapshotter::git_checkpoint(
-            launch.options.checkpoint.as_deref(),
+            launch.checkpoint,
             launch.ctx,
             &launch.permit,
             &ActionSummary {

@@ -65,6 +65,19 @@ impl PlanBridge {
     pub fn interrupt(&self) {
         self.policy.set_pre_approved(false);
     }
+    /// Reset session-scoped plan steps, batch mode, pending events, and temporary
+    /// pre-approvals while preserving the user's permission preference and workflow.
+    pub fn reset(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.batch = false;
+            state.events = None;
+        }
+        // Release the bridge lock before calling `plan.clear()` so `Steps::step_changed`
+        // cannot deadlock and emits no stale events.
+        self.plan.clear();
+        self.policy.set_pre_approved(false);
+    }
     pub(crate) fn begin(&self) {
         self.state.lock().unwrap().events = Some(Vec::with_capacity(2));
     }

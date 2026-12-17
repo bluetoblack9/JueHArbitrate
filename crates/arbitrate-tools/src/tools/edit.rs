@@ -10,7 +10,9 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::file_query::check_cancelled;
 use super::session_tasks::SessionTasks;
-use super::snapshotter::{ExistingFile, FileChange, approve_change};
+use super::snapshotter::{
+    CheckpointSlot, CheckpointSource, ExistingFile, FileChange, approve_change,
+};
 use crate::cancel::ExecContext;
 use crate::fsobserve::Store;
 use crate::permission::{Action, Display, Kind};
@@ -35,7 +37,7 @@ struct Args {
 
 pub struct EditFile {
     store: Arc<Store>,
-    checkpoint: Option<Arc<CheckpointManager>>,
+    checkpoint: CheckpointSource,
     tasks: Arc<SessionTasks>,
 }
 
@@ -43,9 +45,14 @@ impl EditFile {
     pub fn new(store: Arc<Store>, checkpoint: Option<Arc<CheckpointManager>>) -> Self {
         Self {
             store,
-            checkpoint,
+            checkpoint: CheckpointSource::Static(checkpoint),
             tasks: Arc::default(),
         }
+    }
+
+    pub fn with_checkpoint_slot(mut self, slot: CheckpointSlot) -> Self {
+        self.checkpoint = CheckpointSource::Dynamic(slot);
+        self
     }
 
     pub(super) fn with_session_tasks(mut self, tasks: Arc<SessionTasks>) -> Self {
@@ -136,7 +143,7 @@ impl EditFile {
             .perform(
                 ctx,
                 self.store.clone(),
-                self.checkpoint.clone(),
+                self.checkpoint.current(),
                 &self.tasks,
             )
             .await?

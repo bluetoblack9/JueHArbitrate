@@ -138,6 +138,18 @@ impl Tracker {
         }
     }
 
+    /// 重置会话级累计与轮历史。清空 turns、base_usage、base_cost、
+    /// extra_cost、children 与 has_base，保留 has_parent 归属标记。
+    pub fn reset(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.turns.clear();
+        g.base_usage = Usage::default();
+        g.base_cost = 0.0;
+        g.extra_cost = 0.0;
+        g.children.clear();
+        g.has_base = false;
+    }
+
     /// 追加一轮。cost 此刻用 (model, tier) 锁定；同 usage 日后在不同
     /// model/tier 重放**不**改价。
     ///

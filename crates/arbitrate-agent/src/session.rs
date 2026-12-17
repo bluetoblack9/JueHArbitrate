@@ -8,18 +8,22 @@ use crate::{
     hooksconfig::{ApproveProject, AuditLog, ProjectGate},
     memory_hook::{MemoryHook, MemoryHookOptions},
     plan_bridge::PlanBridge,
+    suggester::Predictor,
     sysprompt,
 };
 use arbitrate_core::{
     cache::Tracker,
     paths::{Paths, canonical_project_root, project_id},
-    pricing::current_tier,
+    pricing::{self, current_tier},
+    types::{Message, Usage},
 };
 use arbitrate_deepseek::{OwnedFileResolver, resolve::FileUploader};
 use arbitrate_state::{
     assets,
-    session::{Session, SessionWriter, Store, generate_id},
-    skill::SkillSet,
+    checkpoint::CheckpointManager,
+    memory::ProjectMemory,
+    session::{SCHEMA_VERSION, Session, SessionWriter, Store, generate_id, generate_id_at},
+    skill::{self as state_skill, SkillSet},
     skillstats::StatsWriter,
 };
 use arbitrate_tools::{
@@ -29,15 +33,15 @@ use arbitrate_tools::{
     permission::{Policy, Preference, Workflow},
     registry::Registry,
     tools::{
-        self, SessionOptions, SessionToolError, SessionTools, bash, plan, propose, skill,
-        skillinstall,
+        self, CheckpointSlot, DynamicSessionSlots, SessionOptions, SessionToolError, SessionTools,
+        SkillSetSlot, bash, plan, propose, skill, skillinstall,
     },
 };
 use std::{
     collections::BTreeSet,
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 /// A new managed session, an existing locked writer, or in-memory history.
@@ -94,6 +98,51 @@ pub struct SessionBuilder<'a> {
     pub fim_model: String,
     pub explicit_plan: bool,
 }
+/// Token binding an asynchronous operation (prediction or compaction) to a specific
+/// active session ID and turn version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PredictionToken {
+    pub session_id: String,
+    pub turn_version: u64,
+}
+
+/// Owned history snapshot and detached [`Predictor`] for lock-free background suggestions.
+pub struct PredictionSnapshot {
+    pub token: PredictionToken,
+    pub history: Vec<Message>,
+    pub predictor: Predictor,
+}
+
+/// Outcome of [`SessionRuntime::compact_session`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactOutcome {
+    pub snapshot_id: Option<String>,
+    pub active_id: String,
+    pub diagnostics: Vec<String>,
+}
+
+/// Outcome of [`SessionRuntime::fork_session`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkOutcome {
+    pub parent_id: String,
+    pub active_id: String,
+    pub diagnostics: Vec<String>,
+}
+
+/// Loader callback used to hot-reload skills during [`SessionRuntime::reset_for_new`].
+pub type SkillReloader = Box<dyn FnOnce() -> Result<Arc<SkillSet>, String> + Send>;
+
+/// Outcome of [`SessionRuntime::reset_for_new`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSessionOutcome {
+    pub previous_id: String,
+    pub active_id: String,
+    pub diagnostics: Vec<String>,
+}
+
+/// Serializes interactive session changes. Always await a switch or prediction write to
+/// completion, including during shutdown. Request cancellation through `CancelSignal`:
+/// dropping the future cannot stop an in-flight blocking write or finish its handoff.
 pub struct SessionRuntime {
     pub agent: Agent,
     pub tracker: Arc<Tracker>,
@@ -103,6 +152,16 @@ pub struct SessionRuntime {
     pub bridge: Arc<PlanBridge>,
     pub router: Router,
     memory: Arc<MemoryHook>,
+    memory_project: Option<Arc<ProjectMemory>>,
+    policy: Arc<Policy>,
+    user_skills_dir: PathBuf,
+    cwd: PathBuf,
+    date: String,
+    project_section: String,
+    store: Option<Store>,
+    active_id: Arc<RwLock<String>>,
+    checkpoint_slot: CheckpointSlot,
+    skills_slot: SkillSetSlot,
     warnings: Arc<Mutex<Vec<String>>>,
     ledger: Arc<Ledger>,
 }
@@ -110,6 +169,15 @@ struct Ledger {
     state: Mutex<CommitState>,
     tracker: Arc<Tracker>,
     clock: tools::memorytool::ClockFn,
+}
+impl Ledger {
+    fn is_failed(&self) -> bool {
+        self.state.lock().unwrap().failed
+    }
+
+    fn has_writer(&self) -> bool {
+        self.state.lock().unwrap().writer.is_some()
+    }
 }
 struct CommitState {
     writer: Option<SessionWriter>,
@@ -261,6 +329,11 @@ impl<'a> SessionBuilder<'a> {
         } else {
             vec![]
         };
+        let store_ref = match (&writer, &create) {
+            (Some(w), _) => w.path().parent().and_then(|dir| Store::at(dir).ok()),
+            (_, Some((store, _))) => Some(store.clone()),
+            _ => None,
+        };
         let clock = self.memory.clock.clone();
         let cfg = &mut self.config;
         let bridge = PlanBridge::new(self.policy.clone());
@@ -268,13 +341,21 @@ impl<'a> SessionBuilder<'a> {
         if self.explicit_plan {
             self.policy.set_workflow(Workflow::PlanAnalyze);
         }
-        let read_id = id.clone();
-        cfg.session_id = Some(Arc::new(move || read_id.clone()));
+        let active_id = Arc::new(RwLock::new(id.clone()));
+        let id_reader: Arc<dyn Fn() -> String + Send + Sync> = {
+            let slot = active_id.clone();
+            Arc::new(move || slot.read().unwrap().clone())
+        };
+        let live_model = Arc::new(RwLock::new(cfg.model.clone()));
+        cfg.session_id = Some(id_reader.clone());
         self.options.save = save;
         if !save {
             cfg.checkpoint = None;
         }
-        self.bash.checkpoint = cfg.checkpoint.clone();
+        let initial_checkpoint = cfg.checkpoint.clone();
+        let checkpoint_slot: CheckpointSlot = Arc::new(RwLock::new(initial_checkpoint.clone()));
+        let skills_slot: SkillSetSlot = Arc::new(RwLock::new(self.skills.clone()));
+        self.bash.checkpoint = initial_checkpoint;
         let client = match &cfg.lane {
             Lane::DeepSeek(c) => Some(c.clone()),
             Lane::Provider(_) => None,
@@ -320,7 +401,7 @@ impl<'a> SessionBuilder<'a> {
         if self.memory.distiller.is_none() {
             self.memory.distiller = client.clone().map(|c| Arc::new(Distiller::new(c)));
         }
-        let project = self.memory.project.clone();
+        let memory_project = self.memory.project.clone();
         let memory = Arc::new(MemoryHook::new(self.memory));
         memory.register(&mut cfg.hooks);
         let warnings = Arc::new(Mutex::new(Vec::new()));
@@ -336,10 +417,25 @@ impl<'a> SessionBuilder<'a> {
             AuditLog::for_session(self.paths, save),
             move |s| log.lock().unwrap().push(s.to_owned()),
         )
+        .with_session_id_source(id_reader.clone())
         .with_executor(self.executor);
         Arc::new(shell).register(&mut cfg.hooks);
         let settings = cfg.think_settings.clone();
         let path_dirs = self.bash.path_dirs.clone();
+        let wrapped_skill_stats = self.skill_stats.map(|(writer, inner_env)| {
+            let sid = active_id.clone();
+            let model_slot = live_model.clone();
+            let env_fn: skill::EnvFn = Arc::new(move || {
+                let mut env = inner_env();
+                env.session_id = sid.read().unwrap().clone();
+                let current_model = model_slot.read().unwrap().clone();
+                if !current_model.is_empty() {
+                    env.model = current_model;
+                }
+                env
+            });
+            (writer, env_fn)
+        });
         let deps = tools::BuiltinDependencies {
             ask_user: self.ask_user,
             proposal_sink: bridge.clone(),
@@ -347,7 +443,13 @@ impl<'a> SessionBuilder<'a> {
                 duplicate_checker: Some(bridge.clone()),
                 progress_reporter: Some(bridge.clone()),
                 artifact_writer: save.then(|| {
-                    plan::artifact::Writer::new(self.paths, &self.cwd, &id, true, clock.clone())
+                    plan::artifact::Writer::with_session_id_source(
+                        self.paths,
+                        &self.cwd,
+                        id_reader.clone(),
+                        true,
+                        clock.clone(),
+                    )
                 }),
                 ..Default::default()
             },
@@ -356,10 +458,10 @@ impl<'a> SessionBuilder<'a> {
             lsp: Arc::new(lspclient::Manager::new(&self.cwd)),
             bash: self.bash,
             skills: self.skills.clone(),
-            skill_stats: self.skill_stats,
+            skill_stats: wrapped_skill_stats,
             skill_install: self.skill_install,
             memory: tools::MemoryDependencies {
-                project,
+                project: memory_project.clone(),
                 clock: clock.clone(),
                 enqueue: memory.enqueue(),
             },
@@ -377,8 +479,20 @@ impl<'a> SessionBuilder<'a> {
             process_limits: Default::default(),
             discovery: Default::default(),
         };
+        let dynamic_slots = DynamicSessionSlots {
+            checkpoint: save.then(|| checkpoint_slot.clone()),
+            skills: Some(skills_slot.clone()),
+        };
         let tools = Arc::new(
-            tools::assemble_session(Registry::new(), deps, self.options, Some(mcp), cancel).await?,
+            tools::assemble_session_with_slots(
+                Registry::new(),
+                deps,
+                dynamic_slots,
+                self.options,
+                Some(mcp),
+                cancel,
+            )
+            .await?,
         );
         if cancel.is_cancelled() {
             tools.shutdown().await;
@@ -386,10 +500,12 @@ impl<'a> SessionBuilder<'a> {
         }
         diagnostics.extend(tools.startup_diagnostics().iter().map(ToString::to_string));
         memory.set_recall_registered(tools.registry().contains("memory_recall"));
+        let date = self.date;
+        let project_section = self.project_section;
         let header = sysprompt::Header {
             cwd: self.cwd.display().to_string(),
-            date: self.date,
-            project_section: self.project_section,
+            date: date.clone(),
+            project_section: project_section.clone(),
             skill_manifest: self.skills.manifest(),
             mcp_section: tools.mcp_section().into(),
         };
@@ -433,11 +549,13 @@ impl<'a> SessionBuilder<'a> {
             bridge: bridge.clone(),
         });
         let resumed = !history.is_empty();
-        let agent = Agent::new(self.config, history);
+        let mut agent = Agent::new(self.config, history);
+        agent.set_checkpoint_slot(checkpoint_slot.clone());
+        agent.set_live_model_slot(live_model);
         let started = hooks::SessionStartEvent {
             id: id.clone(),
             model: agent.model().into(),
-            cwd: self.cwd,
+            cwd: self.cwd.clone(),
             resumed,
         };
         diagnostics.extend(
@@ -449,7 +567,7 @@ impl<'a> SessionBuilder<'a> {
                 .into_iter()
                 .map(|w| w.message),
         );
-        let mut session = SessionRuntime {
+        let session = SessionRuntime {
             agent,
             tracker,
             id,
@@ -458,12 +576,22 @@ impl<'a> SessionBuilder<'a> {
             bridge,
             router,
             memory,
+            memory_project,
+            policy: self.policy,
+            user_skills_dir: self.paths.user_skills(),
+            cwd: self.cwd,
+            date,
+            project_section,
+            store: store_ref,
+            active_id,
+            checkpoint_slot,
+            skills_slot,
             warnings,
             ledger,
         };
         if cancel.is_cancelled() {
             // Startup never completed; do not delete pre-existing checkpoints or create lock files.
-            session.agent.cfg.checkpoint = None;
+            *session.checkpoint_slot.write().unwrap() = None;
             session.shutdown().await;
             return Err(SessionStartError::Cancelled);
         }
@@ -473,7 +601,7 @@ impl<'a> SessionBuilder<'a> {
                 Ok(writer) => session.ledger.state.lock().unwrap().writer = Some(writer),
                 Err(error) => {
                     // Never owned this session ID; do not touch another session's checkpoints.
-                    session.agent.cfg.checkpoint = None;
+                    *session.checkpoint_slot.write().unwrap() = None;
                     session.shutdown().await;
                     return Err(SessionStartError::Other(error.to_string()));
                 }
@@ -483,6 +611,626 @@ impl<'a> SessionBuilder<'a> {
     }
 }
 impl SessionRuntime {
+    pub fn policy(&self) -> &Arc<Policy> {
+        &self.policy
+    }
+
+    pub fn memory_project(&self) -> Option<&Arc<ProjectMemory>> {
+        self.memory_project.as_ref()
+    }
+
+    pub fn checkpoint(&self) -> Option<Arc<CheckpointManager>> {
+        self.checkpoint_slot.read().unwrap().clone()
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.ledger.has_writer()
+    }
+
+    pub fn skills(&self) -> Arc<SkillSet> {
+        self.skills_slot.read().unwrap().clone()
+    }
+
+    pub fn turn_version(&self) -> u64 {
+        self.agent.turn_version()
+    }
+
+    /// Captures a lock-free snapshot and detached [`Predictor`] for background next-turn suggestions.
+    pub fn history_snapshot(&self) -> Result<Option<PredictionSnapshot>, String> {
+        if self.ledger.is_failed() {
+            return Ok(None);
+        }
+        let Some(prep) = self.agent.prepare_prediction()? else {
+            return Ok(None);
+        };
+        Ok(Some(PredictionSnapshot {
+            token: PredictionToken {
+                session_id: self.id.clone(),
+                turn_version: prep.turn_version,
+            },
+            history: prep.history,
+            predictor: Predictor::new(prep.client.as_ref().clone()),
+        }))
+    }
+
+    /// Commits a background prediction if and only if the runtime is idle, the token still matches
+    /// the current session and turn version, the final message is a non-tool assistant message,
+    /// and cancellation has not fired.
+    pub async fn record_prediction(
+        &mut self,
+        token: &PredictionToken,
+        prediction: &str,
+        cancel: &CancelSignal,
+    ) -> Result<bool, String> {
+        if cancel.is_cancelled() || prediction.trim().is_empty() {
+            return Ok(false);
+        }
+        if self.agent.is_active() {
+            return Err("agent: prompt in progress".into());
+        }
+        if self.agent.is_commit_failed() || self.ledger.is_failed() {
+            return Err("session must be reopened after a failed commit".into());
+        }
+        if token.session_id != self.id || token.turn_version != self.agent.turn_version() {
+            return Ok(false);
+        }
+        let messages = self.agent.messages();
+        if !messages
+            .last()
+            .is_some_and(|m| m.role == "assistant" && m.tool_calls.is_empty())
+        {
+            return Ok(false);
+        }
+
+        if self.is_saving() {
+            let ledger = self.ledger.clone();
+            let text = prediction.to_owned();
+            let cancel = cancel.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                // Cancellation can arrive while this write waits for a blocking worker.
+                if cancel.is_cancelled() {
+                    return Ok(false);
+                }
+                ledger.prediction(&text).map(|()| true)
+            })
+            .await
+            .map_err(|e| format!("prediction save task failed: {e}"))??;
+            if !saved {
+                return Ok(false);
+            }
+        } else if cancel.is_cancelled() {
+            return Ok(false);
+        }
+        self.agent.attach_predicted_next(prediction)?;
+        Ok(true)
+    }
+
+    /// Captures the current session/version token before running a detached or direct compaction.
+    pub fn compact_token(&self) -> Result<PredictionToken, String> {
+        self.ensure_switch_ready()?;
+        Ok(PredictionToken {
+            session_id: self.id.clone(),
+            turn_version: self.agent.turn_version(),
+        })
+    }
+
+    /// Summarises the conversation and switches to a summary child session (preserving the parent
+    /// session intact when persistent, or updating in-memory history under `--no-save`).
+    pub async fn compact_session(
+        &mut self,
+        cancel: &CancelSignal,
+        make_checkpoint: impl FnOnce(&str) -> Option<Arc<CheckpointManager>>,
+    ) -> Result<CompactOutcome, String> {
+        let token = self.compact_token()?;
+        if self.is_saving() {
+            self.sync_parent_before_switch().await?;
+        }
+        let (summary, usage) = self
+            .agent
+            .summarise(cancel)
+            .await
+            .map_err(|err| err.message)?;
+        self.apply_compact_summary(&token, summary, usage, cancel, make_checkpoint)
+            .await
+    }
+
+    /// Applies an already computed summary if its `(session_id, turn_version)` token is still current.
+    pub async fn apply_compact_summary(
+        &mut self,
+        token: &PredictionToken,
+        summary: String,
+        usage: Usage,
+        cancel: &CancelSignal,
+        make_checkpoint: impl FnOnce(&str) -> Option<Arc<CheckpointManager>>,
+    ) -> Result<CompactOutcome, String> {
+        if cancel.is_cancelled() {
+            return Err("compact cancelled".into());
+        }
+        self.ensure_switch_ready()?;
+        if token.session_id != self.id || token.turn_version != self.agent.turn_version() {
+            return Err("compact summary is stale".into());
+        }
+
+        let bootstrap = vec![
+            Message {
+                role: "user".into(),
+                content: format!(
+                    "Here is a summary of our earlier conversation. Continue from this context:\n\n{summary}"
+                ),
+                ..Message::default()
+            },
+            Message {
+                role: "assistant".into(),
+                content: "Understood — I have the context. Ready to continue.".into(),
+                ..Message::default()
+            },
+        ];
+
+        let now = (self.ledger.clock)();
+        let tier = current_tier(now);
+        let model = self.agent.model().to_owned();
+        let summary_cost = pricing::cost(&model, tier, &usage);
+
+        if !self.is_saving() {
+            let next_cp = make_checkpoint(&self.id);
+            if next_cp.is_some() {
+                return Err("checkpoints cannot be attached when --no-save is active".into());
+            }
+            if cancel.is_cancelled() {
+                return Err("compact cancelled".into());
+            }
+            self.tracker.record(usage, &model, tier);
+            self.tracker.seal();
+            self.agent.reset(bootstrap)?;
+            return Ok(CompactOutcome {
+                snapshot_id: None,
+                active_id: self.id.clone(),
+                diagnostics: Vec::new(),
+            });
+        }
+
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| "persistent session missing backing store".to_owned())?;
+        self.sync_parent_before_switch().await?;
+
+        let parent_id = self.id.clone();
+        let child_id = generate_id_at(now).map_err(|e| e.to_string())?;
+        let next_cp = make_checkpoint(&child_id);
+        self.validate_checkpoint_target(&child_id, next_cp.as_ref())?;
+
+        let mut total_usage = self.tracker.cumulative();
+        total_usage += usage;
+        let total_cost = self.tracker.cumulative_cost() + summary_cost;
+        let child = Session {
+            schema_version: SCHEMA_VERSION,
+            id: child_id.clone(),
+            created_at: now,
+            updated_at: now,
+            model: model.clone(),
+            yolo: self.policy.pref() == Preference::Yolo,
+            plan: self.policy.workflow() != Workflow::None,
+            goal: String::new(),
+            cwd: self.cwd.display().to_string(),
+            system_prompt: self.agent.cfg.system_prompt.clone(),
+            turns: 0,
+            tool_calls: 0,
+            usage: total_usage,
+            cumulative_cost_usd: total_cost,
+            committed_message_count: 0,
+            parent_id: parent_id.clone(),
+            effort: self.agent.effort().to_owned(),
+            tools: self.tools.registry().names(),
+            messages: bootstrap.clone(),
+        };
+
+        let cancel = cancel.clone();
+        let child_writer = tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err("compact cancelled".into());
+            }
+            store
+                .create_committed_at(child, now)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("compact child publish task failed: {e}"))??;
+
+        // Point of no return: child session is atomically published and locked.
+        self.tracker.record(usage, &model, tier);
+        self.tracker.seal();
+        self.agent.reset(bootstrap)?;
+        let old_writer = self.swap_active_session(child_id.clone(), Some(child_writer));
+        let old_cp = self.swap_checkpoint(next_cp);
+        let diagnostics = Self::cleanup_old_checkpoint(old_cp).await;
+        drop(old_writer);
+
+        Ok(CompactOutcome {
+            snapshot_id: Some(parent_id),
+            active_id: child_id,
+            diagnostics,
+        })
+    }
+
+    /// Forks the current persistent session with its full committed history into a new child session.
+    /// Explicitly rejected under `--no-save`.
+    pub async fn fork_session(
+        &mut self,
+        make_checkpoint: impl FnOnce(&str) -> Option<Arc<CheckpointManager>>,
+    ) -> Result<ForkOutcome, String> {
+        self.ensure_switch_ready()?;
+        if !self.is_saving() {
+            return Err("/branch is unavailable when --no-save is active".into());
+        }
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| "persistent session missing backing store".to_owned())?;
+        self.sync_parent_before_switch().await?;
+
+        let now = (self.ledger.clock)();
+        let parent_snapshot = {
+            let state = self.ledger.state.lock().unwrap();
+            let writer = state
+                .writer
+                .as_ref()
+                .ok_or_else(|| "/branch is unavailable when --no-save is active".to_owned())?;
+            if writer.id() != self.id {
+                return Err("active writer id mismatch".into());
+            }
+            if writer.session().committed_message_count != writer.session().messages.len() {
+                return Err("parent session has uncommitted messages".into());
+            }
+            writer.session().clone()
+        };
+
+        let parent_id = parent_snapshot.id.clone();
+        let mut child = parent_snapshot.fork_at(now).map_err(|e| e.to_string())?;
+        // Session::fork_at clears effort, tools, usage, and cumulative_cost_usd; backfill
+        // from active runtime state while keeping turns = 0 and tool_calls = 0.
+        child.model = self.agent.model().to_owned();
+        child.effort = self.agent.effort().to_owned();
+        child.tools = self.tools.registry().names();
+        child.cwd = self.cwd.display().to_string();
+        child.system_prompt = self.agent.cfg.system_prompt.clone();
+        child.plan = self.policy.workflow() != Workflow::None;
+        child.yolo = self.policy.pref() == Preference::Yolo;
+        child.usage = self.tracker.cumulative();
+        child.cumulative_cost_usd = self.tracker.cumulative_cost();
+        child.turns = 0;
+        child.tool_calls = 0;
+
+        let child_id = child.id.clone();
+        let next_cp = make_checkpoint(&child_id);
+        self.validate_checkpoint_target(&child_id, next_cp.as_ref())?;
+
+        let child_writer =
+            tokio::task::spawn_blocking(move || store.create_committed_at(child, now))
+                .await
+                .map_err(|e| format!("fork child publish task failed: {e}"))?
+                .map_err(|e| e.to_string())?;
+
+        // Point of no return: retain full conversation history & shared tracker totals,
+        // bump turn version so parent-session predictions cannot commit onto child.
+        self.agent.bump_turn_version();
+        let old_writer = self.swap_active_session(child_id.clone(), Some(child_writer));
+        let old_cp = self.swap_checkpoint(next_cp);
+        let diagnostics = Self::cleanup_old_checkpoint(old_cp).await;
+        drop(old_writer);
+
+        Ok(ForkOutcome {
+            parent_id,
+            active_id: child_id,
+            diagnostics,
+        })
+    }
+
+    /// Starts a brand-new root session (`/clear` / `/new`), hot-reloading skills without
+    /// re-reading `AGENTS.md`, resetting shared tracker totals in place, and preserving the
+    /// old session untouched if creation fails.
+    pub async fn reset_for_new(
+        &mut self,
+        cancel: &CancelSignal,
+        target_workflow: Option<Workflow>,
+        reload_skills: Option<SkillReloader>,
+        make_checkpoint: impl FnOnce(&str) -> Option<Arc<CheckpointManager>>,
+    ) -> Result<NewSessionOutcome, String> {
+        if cancel.is_cancelled() {
+            return Err("new session cancelled".into());
+        }
+        self.ensure_switch_ready()?;
+
+        if self.is_saving() {
+            self.sync_parent_before_switch().await?;
+        }
+
+        let target_wf = target_workflow.unwrap_or_else(|| {
+            if self.policy.workflow() == Workflow::PlanExecute {
+                Workflow::PlanAnalyze
+            } else {
+                self.policy.workflow()
+            }
+        });
+        let pref = self.policy.pref();
+        let mode_label = sysprompt::mode_label(pref, target_wf);
+        let plan_flag = target_wf != Workflow::None;
+        let yolo_flag = pref == Preference::Yolo;
+
+        let mut diagnostics = Vec::new();
+        let current_skills = self.skills();
+        let user_skills_dir = self.user_skills_dir.clone();
+        let cwd = self.cwd.clone();
+        let reload_result = tokio::task::spawn_blocking(move || match reload_skills {
+            Some(loader) => loader(),
+            None => {
+                let (set, _stats) = state_skill::load(&state_skill::LoadOptions {
+                    project_dir: Some(cwd),
+                    user_skills_dir: Some(user_skills_dir),
+                });
+                Ok(Arc::new(set))
+            }
+        })
+        .await
+        .map_err(|e| format!("skill reload task failed: {e}"))?;
+
+        let new_skills = match reload_result {
+            Ok(set) => set,
+            Err(error) => {
+                diagnostics.push(format!("skills reload failed (kept previous): {error}"));
+                current_skills
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err("new session cancelled".into());
+        }
+
+        let header = sysprompt::Header {
+            cwd: self.cwd.display().to_string(),
+            date: self.date.clone(),
+            project_section: self.project_section.clone(),
+            skill_manifest: new_skills.manifest(),
+            mcp_section: self.tools.mcp_section().into(),
+        };
+        let new_prompt = sysprompt::compose(&header, mode_label);
+
+        let now = (self.ledger.clock)();
+        let new_id = generate_id_at(now).map_err(|e| e.to_string())?;
+        let next_cp = make_checkpoint(&new_id);
+        self.validate_checkpoint_target(&new_id, next_cp.as_ref())?;
+
+        // Create the new persistent session BEFORE firing old SessionEnd or touching old state.
+        let new_writer = if self.is_saving() {
+            let store = self
+                .store
+                .clone()
+                .ok_or_else(|| "persistent session missing backing store".to_owned())?;
+            let new_session = Session {
+                schema_version: SCHEMA_VERSION,
+                id: new_id.clone(),
+                created_at: now,
+                updated_at: now,
+                model: self.agent.model().to_owned(),
+                yolo: yolo_flag,
+                plan: plan_flag,
+                goal: String::new(),
+                cwd: self.cwd.display().to_string(),
+                system_prompt: new_prompt.clone(),
+                turns: 0,
+                tool_calls: 0,
+                usage: Usage::default(),
+                cumulative_cost_usd: 0.0,
+                committed_message_count: 0,
+                parent_id: String::new(),
+                effort: self.agent.effort().to_owned(),
+                tools: self.tools.registry().names(),
+                messages: Vec::new(),
+            };
+            let cancel = cancel.clone();
+            let writer = tokio::task::spawn_blocking(move || {
+                if cancel.is_cancelled() {
+                    return Err("new session cancelled".into());
+                }
+                store.create(new_session).map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| format!("new session create task failed: {e}"))??;
+            Some(writer)
+        } else {
+            if cancel.is_cancelled() {
+                return Err("new session cancelled".into());
+            }
+            None
+        };
+
+        // Point of no return: fire old SessionEnd ONCE with old identity & stats.
+        let previous_id = self.id.clone();
+        let end_event = {
+            let state = self.ledger.state.lock().unwrap();
+            hooks::SessionEndEvent {
+                id: previous_id.clone(),
+                turns: state.turns,
+                tool_calls: state.calls,
+                usage: self.tracker.cumulative(),
+            }
+        };
+        diagnostics.extend(
+            self.agent
+                .cfg
+                .hooks
+                .notify_session_end(&end_event, None)
+                .await
+                .into_iter()
+                .map(|w| w.message),
+        );
+
+        // Apply atomic state handoff.
+        self.policy.set_workflow(target_wf);
+        self.bridge.reset();
+        let old_writer = self.swap_active_session(new_id.clone(), new_writer);
+        *self.skills_slot.write().unwrap() = new_skills;
+        self.tracker.reset();
+        self.agent.set_system_prompt(new_prompt)?;
+        self.agent.reset(Vec::new())?;
+        let old_cp = self.swap_checkpoint(next_cp);
+
+        diagnostics.extend(Self::cleanup_old_checkpoint(old_cp).await);
+        drop(old_writer);
+
+        // As with SessionEnd, cancellation must not interrupt hooks after publication.
+        let start_event = hooks::SessionStartEvent {
+            id: new_id.clone(),
+            model: self.agent.model().into(),
+            cwd: self.cwd.clone(),
+            resumed: false,
+        };
+        diagnostics.extend(
+            self.agent
+                .cfg
+                .hooks
+                .notify_session_start(&start_event, None)
+                .await
+                .into_iter()
+                .map(|w| w.message),
+        );
+
+        Ok(NewSessionOutcome {
+            previous_id,
+            active_id: new_id,
+            diagnostics,
+        })
+    }
+
+    fn ensure_switch_ready(&self) -> Result<(), String> {
+        if self.agent.is_active() {
+            return Err("agent: prompt in progress".into());
+        }
+        if self.agent.is_commit_failed() || self.ledger.is_failed() {
+            return Err("session must be reopened after a failed commit".into());
+        }
+        Ok(())
+    }
+
+    fn validate_checkpoint_target(
+        &self,
+        target_id: &str,
+        cp: Option<&Arc<CheckpointManager>>,
+    ) -> Result<(), String> {
+        let Some(cp) = cp else {
+            return Ok(());
+        };
+        if !self.is_saving() {
+            return Err("checkpoints are disabled when --no-save is active".into());
+        }
+        if cp.session_id() != target_id {
+            return Err(format!(
+                "checkpoint session_id {:?} does not match target {:?}",
+                cp.session_id(),
+                target_id
+            ));
+        }
+        if cp.project_abs() != self.cwd {
+            return Err(format!(
+                "checkpoint project {:?} does not match session cwd {:?}",
+                cp.project_abs(),
+                self.cwd
+            ));
+        }
+        Ok(())
+    }
+
+    async fn sync_parent_before_switch(&self) -> Result<(), String> {
+        let ledger = self.ledger.clone();
+        let active_id = self.id.clone();
+        let model = self.agent.model().to_owned();
+        let effort = self.agent.effort().to_owned();
+        let plan_flag = self.policy.workflow() != Workflow::None;
+        let yolo_flag = self.policy.pref() == Preference::Yolo;
+        let system_prompt = self.agent.cfg.system_prompt.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut state = ledger.state.lock().unwrap();
+            if state.failed {
+                return Err("session must be reopened after a failed commit".into());
+            }
+            let Some(writer) = state.writer.as_mut() else {
+                return Ok(());
+            };
+            if writer.id() != active_id {
+                return Err("active session writer id mismatch".into());
+            }
+            if writer.session().committed_message_count != writer.session().messages.len() {
+                return Err("parent session has uncommitted messages".into());
+            }
+            let s = writer.session();
+            let dirty = s.model != model
+                || s.effort != effort
+                || s.plan != plan_flag
+                || s.yolo != yolo_flag
+                || s.system_prompt != system_prompt;
+            if dirty {
+                let prev_model = s.model.clone();
+                let prev_effort = s.effort.clone();
+                let prev_plan = s.plan;
+                let prev_yolo = s.yolo;
+                let prev_system_prompt = s.system_prompt.clone();
+                writer.update_metadata(|m| {
+                    *m.model = model;
+                    *m.effort = effort;
+                    *m.plan = plan_flag;
+                    *m.yolo = yolo_flag;
+                    *m.system_prompt = system_prompt;
+                });
+                let now = (ledger.clock)();
+                if let Err(err) = writer.save_atomic_at(now) {
+                    writer.update_metadata(|m| {
+                        *m.model = prev_model;
+                        *m.effort = prev_effort;
+                        *m.plan = prev_plan;
+                        *m.yolo = prev_yolo;
+                        *m.system_prompt = prev_system_prompt;
+                    });
+                    return Err(err.to_string());
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("parent sync task failed: {e}"))?
+    }
+
+    fn swap_active_session(
+        &mut self,
+        new_id: String,
+        new_writer: Option<SessionWriter>,
+    ) -> Option<SessionWriter> {
+        let mut state = self.ledger.state.lock().unwrap();
+        let old_writer = state.writer.take();
+        state.writer = new_writer;
+        state.turns = 0;
+        state.calls = 0;
+        drop(state);
+        self.id = new_id.clone();
+        *self.active_id.write().unwrap() = new_id;
+        old_writer
+    }
+
+    fn swap_checkpoint(
+        &self,
+        next: Option<Arc<CheckpointManager>>,
+    ) -> Option<Arc<CheckpointManager>> {
+        std::mem::replace(&mut *self.checkpoint_slot.write().unwrap(), next)
+    }
+
+    async fn cleanup_old_checkpoint(old_cp: Option<Arc<CheckpointManager>>) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(cp) = old_cp
+            && let Err(error) = tokio::task::spawn_blocking(move || cp.on_session_end()).await
+        {
+            warnings.push(format!("checkpoint cleanup task failed: {error}"));
+        }
+        warnings
+    }
+
     pub async fn shutdown(self) -> Vec<String> {
         self.agent.disconnect();
         self.agent.wait_idle().await;
@@ -512,7 +1260,8 @@ impl SessionRuntime {
         warnings.extend(self.agent.take_warnings().into_iter().map(|w| w.message));
         warnings.extend(self.warnings.lock().unwrap().drain(..));
         warnings.extend(self.tools.shutdown().await);
-        if let Some(checkpoint) = self.agent.cfg.checkpoint.clone()
+        let active_cp = self.checkpoint_slot.read().unwrap().clone();
+        if let Some(checkpoint) = active_cp
             && let Err(error) =
                 tokio::task::spawn_blocking(move || checkpoint.on_session_end()).await
         {

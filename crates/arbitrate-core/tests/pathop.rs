@@ -6,7 +6,8 @@ use std::ffi::OsString;
 
 use arbitrate_core::pathop::{
     PathopError, ValueKind, WindowsBackend, clean_posix, clean_windows, ensure_in_path_windows,
-    expand_env_with, is_in_user_path_windows, user_path_contains_with,
+    equal_fold_simple, expand_env_with, is_in_path_with, is_in_user_path_windows,
+    path_contains_dir, path_contains_dir_windows, user_path_contains_with,
 };
 
 #[test]
@@ -391,4 +392,137 @@ fn nonwindows_noops() {
     assert_eq!(is_in_user_path("/whatever").unwrap(), false);
     assert_eq!(ensure_in_path("/whatever").unwrap(), false);
     assert_eq!(ensure_in_path_with_broadcast("/whatever").unwrap(), false);
+}
+
+#[test]
+fn clean_windows_protects_unc_host_and_share_from_dotdot() {
+    for (input, want) in [
+        (r"\\server\share\a\..\b", r"\\server\share\b"),
+        (r"\\server\share\..\..\etc", r"\\server\share\etc"),
+        ("//server/share/dir/../../..", r"\\server\share"),
+        (r"\\server\share", r"\\server\share"),
+        (r"\\server\share\", r"\\server\share"),
+    ] {
+        assert_eq!(clean_windows(input), want, "clean_windows({input:?})");
+    }
+
+    for malformed in [r"\\", r"\\host", r"\\host\..\x", r"\\\host\share"] {
+        let cleaned = clean_windows(malformed);
+        assert!(!cleaned.is_empty(), "malformed UNC {malformed:?}");
+    }
+}
+
+#[test]
+fn windows_path_uses_unicode_simple_fold() {
+    // Simple case folding equivalences (Go strings.EqualFold semantics)
+    assert!(equal_fold_simple("\u{00C4}", "\u{00E4}")); // Ä / ä
+    assert!(equal_fold_simple("\u{03A3}", "\u{03C2}")); // Σ / ς
+    assert!(equal_fold_simple("\u{03A3}", "\u{03C3}")); // Σ / σ
+    assert!(equal_fold_simple("\u{03C2}", "\u{03C3}")); // ς / σ
+    assert!(equal_fold_simple("\u{212A}", "k")); // K / k
+    assert!(equal_fold_simple("k", "\u{212A}"));
+
+    // No full case expansion (ß != ss) and no NFC/NFD normalization (é != e + combining acute)
+    assert!(!equal_fold_simple("\u{00DF}", "ss"));
+    assert!(!equal_fold_simple("\u{00E9}", "e\u{0301}"));
+    assert!(!equal_fold_simple("Ä", "Äa"));
+
+    // path_contains_dir(..., true)
+    assert!(path_contains_dir(
+        "/tools/\u{00C4}",
+        "/tools/\u{00E4}",
+        true
+    ));
+    assert!(path_contains_dir(
+        "/tools/\u{03A3}",
+        "/tools/\u{03C2}",
+        true
+    ));
+    assert!(path_contains_dir("/tools/\u{212A}", "/tools/k", true));
+    assert!(!path_contains_dir("/tools/\u{00DF}", "/tools/ss", true));
+    assert!(!path_contains_dir(
+        "/tools/\u{00E9}",
+        "/tools/e\u{0301}",
+        true
+    ));
+
+    // path_contains_dir_windows
+    assert!(path_contains_dir_windows(
+        "C:\\Tools\\\u{00C4};C:\\Other",
+        "C:\\Tools\\\u{00E4}\\"
+    ));
+    assert!(path_contains_dir_windows(
+        "C:\\Tools\\\u{03A3}",
+        "C:\\Tools\\\u{03C2}"
+    ));
+    assert!(path_contains_dir_windows(
+        "C:\\Tools\\\u{212A}",
+        "C:\\Tools\\k"
+    ));
+    assert!(!path_contains_dir_windows(
+        "C:\\Tools\\\u{00DF}",
+        "C:\\Tools\\ss"
+    ));
+    assert!(!path_contains_dir_windows(
+        "C:\\Tools\\\u{00E9}",
+        "C:\\Tools\\e\u{0301}"
+    ));
+
+    // user_path_contains_with (literal + $VAR expansion + clean_windows on abs_dir)
+    let get = |n: &str| {
+        if n == "BASE" {
+            "C:\\Tools".to_string()
+        } else {
+            String::new()
+        }
+    };
+    assert!(user_path_contains_with(
+        "C:\\Tools\\\u{00C4}\\",
+        "C:\\Tools\\\u{00E4}\\",
+        get
+    ));
+    assert!(user_path_contains_with(
+        "$BASE\\\u{03A3}\\",
+        "C:\\Tools\\\u{03C2}\\",
+        get
+    ));
+    assert!(user_path_contains_with(
+        "$BASE\\\u{212A}",
+        "C:\\Tools\\k",
+        get
+    ));
+    assert!(!user_path_contains_with(
+        "C:\\Tools\\\u{00DF}",
+        "C:\\Tools\\ss",
+        get
+    ));
+    assert!(!user_path_contains_with(
+        "C:\\Tools\\\u{00E9}",
+        "C:\\Tools\\e\u{0301}",
+        get
+    ));
+
+    // WindowsBackend stub: is_in_user_path_windows and ensure_in_path_windows do not duplicate
+    for (existing, query) in [
+        ("Tools\\\u{00C4}", "Tools\\\u{00E4}"),
+        ("Tools\\\u{03A3}", "Tools\\\u{03C2}"),
+        ("Tools\\\u{212A}", "Tools\\k"),
+    ] {
+        let mut b = Stub::new();
+        b.user_path = Some((format!("C:\\{existing}"), ValueKind::Sz));
+        b.proc_path = Some(format!("C:\\{existing}").into());
+        assert!(is_in_user_path_windows(query, &b).unwrap());
+        assert!(!ensure_in_path_windows(query, false, &mut b).unwrap());
+        assert!(b.written.is_empty());
+        assert!(b.proc_set.is_empty());
+    }
+
+    // Non-Windows is_in_path_with stays case-sensitive
+    #[cfg(not(windows))]
+    {
+        assert!(!is_in_path_with("/tools/\u{00C4}", "/tools/\u{00E4}"));
+        assert!(is_in_path_with("/tools/\u{00C4}", "/tools/\u{00C4}"));
+    }
+    #[cfg(windows)]
+    let _ = is_in_path_with;
 }

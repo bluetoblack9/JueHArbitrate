@@ -109,7 +109,7 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
 ### 2.5 单写者生命周期独占锁、数据文件句柄生命周期与写入原语
 
 1. **全生命周期独占锁（`<sessions-dir>/<id>.lock`）**：
-   - 持久化会话通过写者句柄 `SessionWriter` 在 **`create()` 或 `open_for_resume()` 时获取独立稳定锁文件 `<sessions-dir>/<id>.lock`**（Rust 1.90 `std::fs::File::try_lock()`），并持续持锁覆盖整个写者生命周期——跨越所有 `append_message` → `TurnEnd` `save_atomic` → `AgentEnd` `predicted_next` `save_atomic` 直至句柄 drop 或进程退出。
+   - 持久化会话通过写者句柄 `SessionWriter` 在 **`create()`、`create_committed_at()` 或 `open_for_resume()` 时获取独立稳定锁文件 `<sessions-dir>/<id>.lock`**（Rust 1.90 `std::fs::File::try_lock()`），并持续持锁覆盖整个写者生命周期——跨越所有 `append_message` → `TurnEnd` `save_atomic` → `AgentEnd` `predicted_next` `save_atomic` 直至句柄 drop 或进程退出。
    - **严禁**按单次方法调用临时加解锁，防止两进程在追加与提交之间交替成为写者。
    - **锁错误语义精确区分**：**仅**当 `std::fs::File::try_lock()` 因锁争用返回 `std::fs::TryLockError::WouldBlock` 时，立即返回 `SessionError::Locked`；打开/创建 `<id>.lock` 失败或 `try_lock()` 返回 `TryLockError::Error(io_err)` 等底层 I/O 失败（如权限不足、只读文件系统等）**必须保留原始 `std::io::Error`（映射为 `SessionError::Io`）**，严禁误报为 `SessionError::Locked`。
    - 持锁守卫在 `drop` 时显式解锁，避免 Unix 子进程在 `fork` 与 `exec` 之间短暂继承描述符时延长持锁。进程异常退出由 OS 关闭其描述符。**稳定 `<id>.lock` 文件始终保留**，避免 unlink 造成新旧 inode 锁分裂竞争。
@@ -128,10 +128,11 @@ Lines 2..N 为每行一条消息记录的 JSON 对象。**注意：消息行不�
      3. **在持锁内**检查 `<sessions-dir>/<id>.jsonl` 是否已存在（若已存在则立即返回 `SessionError::AlreadyExists` 并释放锁，严禁覆写已有会话）；
      4. 仍持锁执行 §1 原子写流程（同目录排他 `.tmp` → 写入完整 Line 1 Header JSON + `\n` [`committed_message_count = 0`] → `sync_all` → `rename` 为 `<sessions-dir>/<id>.jsonl`）完成首次发布，杜绝进程在创建阶段中断后在 `sessions/` 目录留下空文件或半条首行（若崩溃仅留 `.tmp` 孤儿临时文件，不影响 `list`/`latest`/`load`）。
      M2.1 批 A 须使用同一会话 ID 覆盖两类测试：**① 持锁期间第二写者调用 `create()` 被 `SessionError::Locked` 拒绝**；**② 首位创建者发布并释放锁后，再用同一 ID 调用 `create()` 被 `SessionError::AlreadyExists` 拒绝且原有会话字节保持不变**；并验证 `create()` 后无锁 `load`/`load_header` 立即可读完整首行。
+   - `Store::create_committed_at()`：适用于预填充子会话（如 `/branch`、`/compact`）的首次完整原子发布入口。复用 D08 的 ID 校验、`<sessions-dir>/<id>.lock` 独占锁、锁内判重与 `SessionWriter::save_atomic_at` 同目录原子替换语义，一次性发布完整 Line 1 Header（含 `committed_message_count = messages.len()` 与 `updated_at`）及全部预置消息，返回后即可直接 `append_message`。若消息校验或原子发布失败，绝不发布空首行 `.jsonl` 且不删除稳定 `<id>.lock` 文件；原有 `create()` 行为与磁盘 JSONL 格式保持 100% 不变。
    - `append_message`：在已持锁的 `SessionWriter` 上向当前路径 `<id>.jsonl` 追加 1 条单行 JSON + `\n` + `flush()`，**不修改** Line 1 的 `committed_message_count`。对于经 `create()` 建盘但内存中已预置消息的会话（如 `fork()` 产出的预填充会话，磁盘首行 `committed_message_count = 0`），必须先执行一次 `save_atomic` 提交预置消息后才允许调用 `append_message`，否则返回 `SessionError::AppendRecoveryRequired`。
    - `save_atomic`：在 `TurnEnd`（更新 `committed_message_count`、`turns`、`tool_calls`、`usage`、`cumulative_cost_usd`、`updated_at`）、`AgentEnd` 后写入非空 `predicted_next`、以及分叉/预填充会话首次提交时，执行 §1 原子写流程重写 `<id>.jsonl`。
 4. **托管会话与独立 Transcript 写入分工及保留文件名规则**：
-   - **托管会话写入口**：托管会话 `<sessions-dir>/<id>.jsonl` 仅允许由绑定到该 `(id, path)` 的 `SessionWriter`（经 `Store::create()` 或 `Store::open_for_resume()` 获取 `<id>.lock`）通过 `append_message` / `save_atomic` 改写；`SessionWriter` 不暴露可篡改 `id` 或目标路径的可变借用。
+   - **托管会话写入口**：托管会话 `<sessions-dir>/<id>.jsonl` 仅允许由绑定到该 `(id, path)` 的 `SessionWriter`（经 `Store::create()`、`Store::create_committed_at()` 或 `Store::open_for_resume()` 获取 `<id>.lock`）通过 `append_message` / `save_atomic` 改写；`SessionWriter` 不暴露可篡改 `id` 或目标路径的可变借用。
    - **独立 Transcript 写入口（`save_to` / `save_to_at` 与 `load_from`）**：用于向自定义独立路径原子写入与读取会话副本。写入时在目标同目录获取相邻独占锁 `<filename>.lock`，遵循相同的锁争用与 I/O 错误语义，并保留锁文件。写入拒绝以 `.lock` 结尾的路径、带尾随路径分隔符的路径、规范托管会话文件名 `<id>.jsonl` 及其大小写和平台别名。既有目标须为普通文件且硬链接数恰为 `1`。符号链接、Windows 重解析点及多硬链接文件返回 `InvalidDestination`，防止通过别名绕过托管锁。
 
 ### 2.6 四类读取 / 恢复行为矩阵

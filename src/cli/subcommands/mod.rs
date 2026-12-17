@@ -16,6 +16,73 @@ pub async fn run(verb: &str, args: &[String]) -> i32 {
     result.map_or_else(super::fail, |()| 0)
 }
 
+pub async fn run_captured(verb: &str, args: &[String]) -> (String, String, Option<String>) {
+    match verb {
+        "skill" | "memory" => {
+            let verb = verb.to_owned();
+            let args = args.to_vec();
+            finish_blocking(tokio::task::spawn_blocking(move || {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let result = match verb.as_str() {
+                    "skill" => skill::run_with_io(&args, &mut out, &mut err),
+                    "memory" => memory::run_with_io(&args, &mut out, &mut err),
+                    _ => unreachable!(),
+                };
+                (out, err, result.err())
+            }))
+            .await
+        }
+        "hooks" => {
+            let is_async = matches!(
+                args.first().map(String::as_str),
+                Some("list" | "ls" | "check")
+            );
+            if is_async {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let result = hooks::run_with_io(args, &mut out, &mut err).await;
+                (
+                    String::from_utf8_lossy(&out).into_owned(),
+                    String::from_utf8_lossy(&err).into_owned(),
+                    result.err(),
+                )
+            } else {
+                let args = args.to_vec();
+                finish_blocking(tokio::task::spawn_blocking(move || {
+                    let mut out = Vec::new();
+                    let mut err = Vec::new();
+                    let result = hooks::run_sync_with_io(&args, &mut out, &mut err);
+                    (out, err, result.err())
+                }))
+                .await
+            }
+        }
+        _ => (
+            String::new(),
+            String::new(),
+            Some(format!("unsupported subcommand {verb:?}")),
+        ),
+    }
+}
+
+async fn finish_blocking(
+    handle: tokio::task::JoinHandle<(Vec<u8>, Vec<u8>, Option<String>)>,
+) -> (String, String, Option<String>) {
+    match handle.await {
+        Ok((out, err, error)) => (
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+            error,
+        ),
+        Err(error) => (
+            String::new(),
+            String::new(),
+            Some(format!("subcommand task failed: {error}")),
+        ),
+    }
+}
+
 /// Parse signed, compound flag durations using exact integer nanoseconds.
 /// The storage clock has second resolution, rounding sub-second totals away from zero.
 pub fn duration(value: &str) -> Result<i64, String> {
