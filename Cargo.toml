@@ -43,6 +43,12 @@ license.workspace = true
 default-run = "arbitrate"
 
 [dependencies]
+arbitrate-tui = { workspace = true }
+flate2 = { workspace = true }
+tar = { workspace = true }
+zip = { workspace = true }
+tempfile = "3.27"
+percent-encoding = "2.3"
 arbitrate-deepseek = { workspace = true }
 arbitrate-surfaces = { workspace = true }
 base64 = { workspace = true }

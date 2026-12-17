@@ -43,12 +43,18 @@ dependencies = [
  "arbitrate-state",
  "arbitrate-surfaces",
  "arbitrate-tools",
+ "arbitrate-tui",
  "base64 0.22.1",
+ "flate2",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",
  "sha2",
+ "tar",
+ "tempfile",
  "tokio",
+ "zip",
 ]
 
 [[package]]
@@ -160,6 +166,7 @@ dependencies = [
  "insta",
  "pulldown-cmark",
  "ratatui",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",

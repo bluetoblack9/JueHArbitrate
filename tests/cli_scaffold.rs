@@ -23,19 +23,19 @@ fn version_and_short_circuit_priority() {
             &["-upgrade-force", "-upgrade-check", "-install"],
             1,
             "",
-            "arbitrate: -upgrade: not yet implemented\n",
+            "arbitrate: -upgrade: upgrade channel is not configured\n",
         ),
         (
             &["-upgrade-dry-run"],
             1,
             "",
-            "arbitrate: -upgrade: not yet implemented\n",
+            "arbitrate: -upgrade: upgrade channel is not configured\n",
         ),
         (
             &["-upgrade-check", "-install"],
             1,
             "",
-            "arbitrate: -upgrade-check: not yet implemented\n",
+            "arbitrate: -upgrade-check: upgrade channel is not configured\n",
         ),
         (
             &["-theme=invalid", "-list"],
