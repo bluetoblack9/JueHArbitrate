@@ -952,17 +952,39 @@ fn make_checkpoint(
     }))
 }
 
-#[tokio::test]
-async fn cancellation_during_checkpoint_preparation_preserves_the_active_session() {
+fn snapshot_only_active_session(paths: &Paths, id: &str) -> Vec<u8> {
     use arbitrate_state::session::SessionError;
 
+    let dir = paths.sessions();
+    let entries = std::fs::read_dir(&dir)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        entries.len(),
+        2,
+        "expected only the transcript and its lock"
+    );
+    // Windows forbids reading a locked byte range. Check the empty lock file's
+    // metadata and verify ownership through a competing writer instead.
+    let lock = std::fs::metadata(dir.join(format!("{id}.lock"))).unwrap();
+    assert!(lock.is_file());
+    assert_eq!(lock.len(), 0);
+    assert!(matches!(
+        Store::at(&dir).unwrap().open_for_resume(id),
+        Err(SessionError::Locked { .. })
+    ));
+    std::fs::read(dir.join(format!("{id}.jsonl"))).unwrap()
+}
+
+#[tokio::test]
+async fn cancellation_during_checkpoint_preparation_preserves_the_active_session() {
     for saving in [true, false] {
         let dir = Dir::new();
         let paths = Paths::from_root(dir.0.join("home"));
-        let store = Store::at(paths.sessions()).unwrap();
         let storage = if saving {
             Storage::Create {
-                store: store.clone(),
+                store: Store::at(paths.sessions()).unwrap(),
                 session: Session::new("model", "", "", false, false).unwrap(),
             }
         } else {
@@ -985,7 +1007,7 @@ async fn cancellation_during_checkpoint_preparation_preserves_the_active_session
         let history = rt.agent.messages();
         let usage = rt.tracker.cumulative();
         let last = rt.tracker.last();
-        let disk = snapshot_tree(&paths.sessions());
+        let disk = saving.then(|| snapshot_only_active_session(&paths, &id));
 
         let (source, signal) = CancelSource::new();
         let compact = rt
@@ -1008,12 +1030,10 @@ async fn cancellation_during_checkpoint_preparation_preserves_the_active_session
         assert_eq!(rt.agent.messages(), history);
         assert_eq!(rt.tracker.cumulative(), usage);
         assert_eq!(rt.tracker.last(), last);
-        assert_eq!(snapshot_tree(&paths.sessions()), disk);
-        if saving {
-            assert!(matches!(
-                store.open_for_resume(&id),
-                Err(SessionError::Locked { .. })
-            ));
+        if let Some(bytes) = disk {
+            assert_eq!(snapshot_only_active_session(&paths, &id), bytes);
+        } else {
+            assert!(!paths.sessions().try_exists().unwrap());
         }
         rt.shutdown().await;
     }
@@ -1148,7 +1168,6 @@ async fn compact_session_preserves_snapshot_forks_child_and_seals_tracker() {
         prompt_cache_miss_tokens: 0,
         completion_tokens: 2,
         total_tokens: 7,
-        ..Usage::default()
     };
     let expected_cost = parent_cost_before
         + pricing::cost(
@@ -1892,7 +1911,7 @@ fn cancellation_while_prediction_waits_for_writer_discards_the_result() {
                     .unwrap();
             run(&rt.agent, "first turn").await;
             let snap = rt.history_snapshot().unwrap().unwrap();
-            let disk = snapshot_tree(&paths.sessions());
+            let disk = snapshot_only_active_session(&paths, &rt.id);
 
             // Occupy the sole blocking worker until the write has been polled and queued.
             let (release, wait) = std::sync::mpsc::channel();
@@ -1911,7 +1930,7 @@ fn cancellation_while_prediction_waits_for_writer_discards_the_result() {
             worker.await.unwrap().unwrap();
             assert!(!saved);
             assert_eq!(rt.agent.messages(), snap.history);
-            assert_eq!(snapshot_tree(&paths.sessions()), disk);
+            assert_eq!(snapshot_only_active_session(&paths, &rt.id), disk);
             rt.shutdown().await;
         });
 }
