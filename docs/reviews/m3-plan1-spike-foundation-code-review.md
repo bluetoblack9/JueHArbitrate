@@ -5,7 +5,7 @@
 - 实施前基线及当前代码基线：
   - 实施前基线：`main @ a372cffe8906bee1480bc2c952bc496da65063f2`
   - 完整评审基线为 `7ae0e0c25397ba09852f3cfb863979a5cf93aca6`。增量评审从 `feat/m3-plan1-spike-foundation @ a9216bfd0733a00c4ccd48742d1f733fd9c077f4` 的干净工作区开始，两者仅相差本记录。后者的 push CI `49953426625` 三平台通过。
-  - 最终验收代码基线为上述增量起点加 `crates/arbitrate-agent/src/session.rs` 和 `crates/arbitrate-agent/tests/session_runtime.rs`。以 `git diff --binary a9216bf -- crates/arbitrate-agent/src/session.rs crates/arbitrate-agent/tests/session_runtime.rs | shasum -a 256` 校验，结果为 `b55c76b230693c87e98b83c1a9c04824de89c4f9f1b455c0ab7e703eb3c0577d`。本记录不纳入代码基线。
+  - 最终验收代码基线为 `ff800f534ede340888f8681da5a49ff87117bb69`，相对增量起点仅修改了 `crates/arbitrate-agent/src/session.rs` 和 `crates/arbitrate-agent/tests/session_runtime.rs`。以 `git diff --binary a9216bf ff800f5 -- crates/arbitrate-agent/src/session.rs crates/arbitrate-agent/tests/session_runtime.rs | shasum -a 256` 校验，结果为 `b55c76b230693c87e98b83c1a9c04824de89c4f9f1b455c0ab7e703eb3c0577d`。本记录不纳入代码基线。
 - 本次阶段：增量评审
 - 常规预算：完整评审 3/3，首次增量评审 2/2
 - 本次实际轮次：第 1 轮依据新增的取消时序用例复现并修复 Task 5 的三个 P1。第 2 轮复核持久化与内存路径、发布前后回调、预测落盘和终端退出，执行最终门禁。其余范围继承完整评审证据。 推送后按 CI 证据修正新增测试的 Windows 文件锁检查。
@@ -40,7 +40,7 @@
   - **I1-P1-1（Task 5）**：准备检查点期间取消 `/compact` 或 `/new`，旧实现仍会切换会话。`SessionRuntime::{apply_compact_summary,reset_for_new}` 在存储线程开始发布或内存交接之前复查取消。用例 `cancellation_during_checkpoint_preparation_preserves_the_active_session` 验证两种存储模式中的身份、历史、用量、文件及持久模式旧锁。
   - **I1-P1-2（Task 5）**：新会话发布后，旧 SessionEnd 触发的取消会传给新 SessionStart，导致响应取消的启动钩子跳过工作。`reset_for_new` 在交接阶段对两个钩子均不传入取消信号。用例 `cancellation_after_publication_cannot_interrupt_new_session_start` 验证新身份恰好启动一次。
   - **I1-P1-3（Task 5）**：预测提交排队时取消仍会更新文件及内存。`record_prediction` 在阻塞线程开始保存前复查取消，保存成功后才附加预测。用例 `cancellation_while_prediction_waits_for_writer_discards_the_result` 通过占用唯一的阻塞线程验证文件和历史均无变化。
-  - **CI-P1-1（Task 5 测试）**：`0319f8c` 的 CI `49972136926` 在 Linux 和 macOS 通过，Windows job `154032729879` 中两个新增用例在 `snapshot_tree` 读取活动 `.lock` 时遇到系统错误 33。`session_runtime.rs` 的 `snapshot_only_active_session` 逐字节比较 `.jsonl`，核验目录项、空锁文件元数据和竞争写入者被拒绝。内存模式断言未创建会话目录。原有 D10 全目录快照保持不变。本地 24 项通过，Windows 由修正提交的原生 CI 单独验证。
+  - **CI-P1-1（Task 5 测试）**：`0319f8c` 的 CI `49972136926` 在 Linux 和 macOS 通过，Windows job `154032729879` 中两个新增用例在 `snapshot_tree` 读取活动 `.lock` 时遇到系统错误 33。`session_runtime.rs` 的 `snapshot_only_active_session` 逐字节比较 `.jsonl`，核验目录项、空锁文件元数据和竞争写入者被拒绝。内存模式断言未创建会话目录。原有 D10 全目录快照保持不变。本地 24 项通过，修正提交的 Windows 原生 CI 已通过。
 - 未解决 P0/P1：无
 - 延后 P2：无（仅保留 1 项非阻塞 P3 观察项：`R2-P3-2` `RestoreCoordinator::enter_raw_mode` 仅在启动阶段单线程调用，无需改动）
 - 本次未完成改动与清理情况（如适用）：无
@@ -56,9 +56,7 @@
 | 会话事务与回调验收 | `cargo test -p arbitrate-agent --test session_runtime --locked -- -q` 及 `cargo test --workspace --locked --test session_runtime -- -q` | macOS `aarch64-apple-darwin` | **通过** | 24 passed, 0 failed。三个新增回归用例均先在修复前失败，修复后通过 |
 | 全工作区测试门禁 | `cargo test --workspace --locked -- -q` | macOS `aarch64-apple-darwin` | **通过** | exit 0。主测试汇总 1342 通过、0 失败，未重复计入子进程。6 项显式忽略为 fixture 清单与 Unicode 表生成器及 4 项手动在线测试 |
 | 冻结正文与资产校验 | `sed -n '1,328p' ... \| shasum -a 256`；`git diff --exit-code a372cff -- assets/... tests/fixtures/events src/cli/{mod,headless}.rs` | macOS `aarch64-apple-darwin` | **通过** | SHA-256 一致；冻结资产与 M2 CLI 零变更 |
-| 修复提交的三平台 CI | Linux 依赖审计、musl 静态构建、`readelf`、`--smoke` 及三平台原生测试 | GitHub Actions | **未执行（最终测试修正推送前）** | 按推送后的实现 SHA 单独核实，前次 CI 仅证明增量起点 |
+| 修复提交的三平台 CI | Linux 依赖审计、musl 静态构建、`readelf`、`--smoke`、Windows 原生构建及三平台工作区测试 | GitHub Actions | **通过** | `ff800f5` 的 push CI `49977542766`，详见[归档](../archive/m3-plan1-spike-foundation/README.md) |
 
 - 本地代码评审结论：**通过**
-  - 待完成的集成与签收事项：
-    1. 按本次修复提交 SHA 核实 Linux、macOS 和 Windows 原生 CI 结果。
-    2. 三平台 CI 全绿后，按 `AGENTS.md` 更新 `docs/MIGRATION.md` §3 并归档。PR 评审、PR CI 和合并签收另行跟踪。
+- 已更新[迁移记录](../MIGRATION.md#32-m3)并归档。PR 检查和合并签收按仓库集成流程单独跟踪。
