@@ -292,8 +292,23 @@ const FORBIDDEN_EXTERNAL_FOR_PURE_LAYERS: &[&str] = &[
     "native-tls",
     "ratatui",
     "crossterm",
+    "unicode-width",
+    "unicode-segmentation",
+    "pulldown-cmark",
+    "syntect",
     "tokio",
     "landlock",
+];
+
+const FORBIDDEN_WORKSPACE_C_SYS: &[&str] = &[
+    "onig_sys",
+    "libz-sys",
+    "bzip2-sys",
+    "zstd-sys",
+    "openssl-sys",
+    "x11",
+    "x11-dl",
+    "wayland-sys",
 ];
 
 fn resolved_external_closures(meta: &serde_json::Value) -> BTreeMap<String, BTreeSet<String>> {
@@ -367,6 +382,24 @@ fn check_forbidden_external(
     hits
 }
 
+fn resolved_c_sys_hits(meta: &serde_json::Value, forbidden: &[&str]) -> Vec<String> {
+    let id_to_name: BTreeMap<&str, &str> = meta["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["id"].as_str().unwrap(), p["name"].as_str().unwrap()))
+        .collect();
+    let mut hits: BTreeSet<String> = BTreeSet::new();
+    for node in meta["resolve"]["nodes"].as_array().unwrap() {
+        if let Some(&name) = id_to_name.get(node["id"].as_str().unwrap())
+            && forbidden.contains(&name)
+        {
+            hits.insert(name.to_string());
+        }
+    }
+    hits.into_iter().collect()
+}
+
 fn serde_json_has_preserve_order(meta: &serde_json::Value) -> bool {
     let id_to_name: BTreeMap<&str, &str> = meta["packages"]
         .as_array()
@@ -423,6 +456,11 @@ fn real_workspace_core_and_state_have_no_forbidden_external_deps_or_preserve_ord
             FORBIDDEN_EXTERNAL_FOR_PURE_LAYERS,
         );
         assert!(hits.is_empty(), "禁止的外部传递依赖 ({extra:?}): {hits:?}");
+        let c_sys_hits = resolved_c_sys_hits(&meta, FORBIDDEN_WORKSPACE_C_SYS);
+        assert!(
+            c_sys_hits.is_empty(),
+            "workspace 禁止引入破坏 musl 静态二进制的 C-sys 依赖 ({extra:?}): {c_sys_hits:?}"
+        );
         assert!(
             !serde_json_has_preserve_order(&meta),
             "workspace 禁止启用 serde_json/preserve_order ({extra:?})"
@@ -486,4 +524,27 @@ fn synthetic_forbidden_external_optional_dep_and_preserve_order_are_detected() {
     );
     assert_eq!(hits, vec![(s("arbitrate-state"), s("reqwest"))]);
     assert!(serde_json_has_preserve_order(&meta));
+}
+
+#[test]
+fn synthetic_forbidden_workspace_c_sys_is_detected() {
+    let meta = serde_json::json!({
+        "workspace_members": ["tui-id"],
+        "packages": [
+            {"id": "tui-id", "name": "arbitrate-tui", "manifest_path": "/w/tui/Cargo.toml", "dependencies": []},
+            {"id": "onig-id", "name": "onig_sys", "manifest_path": "/ext/onig/Cargo.toml", "dependencies": []},
+            {"id": "x11-id", "name": "x11", "manifest_path": "/ext/x11/Cargo.toml", "dependencies": []}
+        ],
+        "resolve": {
+            "nodes": [
+                {"id": "tui-id", "features": [], "deps": [{"pkg": "onig-id"}, {"pkg": "x11-id"}]},
+                {"id": "onig-id", "features": [], "deps": []},
+                {"id": "x11-id", "features": [], "deps": []}
+            ]
+        }
+    });
+    assert_eq!(
+        resolved_c_sys_hits(&meta, FORBIDDEN_WORKSPACE_C_SYS),
+        vec![s("onig_sys"), s("x11")]
+    );
 }

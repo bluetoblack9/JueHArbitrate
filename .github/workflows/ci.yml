@@ -45,3 +45,9 @@ jobs:
           [[ "$segments" != *INTERP* && "$dynamic" != *"(NEEDED)"* ]]
           version=$("$binary" -version)
           [[ "$version" == "arbitrate 0.1.0" ]]
+          cargo build --locked -p arbitrate-tui --example inline_spike --target x86_64-unknown-linux-musl
+          spike=target/x86_64-unknown-linux-musl/debug/examples/inline_spike
+          spike_segments=$(readelf -lW "$spike")
+          spike_dynamic=$(readelf -dW "$spike")
+          [[ "$spike_segments" != *INTERP* && "$spike_dynamic" != *"(NEEDED)"* ]]
+          "$spike" --smoke

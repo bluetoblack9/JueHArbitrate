@@ -88,8 +88,8 @@ pub fn clean_posix(path: &str) -> String {
     }
 }
 
-/// Windows Clean：'/'→'\\'，保留驱动器卷 "C:"（"C:"→"C:."），UNC 前导 "\\\\" 保留。
-/// 天花板：仅保留简单 UNC 前导；不保护 host/share 免受 ".." 弹栈，exotic UNC 延后 M3。
+/// Windows Clean：'/'→'\\'，保留驱动器卷 "C:"（"C:"→"C:."），UNC 前导 "\\\\<host>\\<share>"
+/// 作为不可弹栈的卷根保护（".." 仅在卷根之后弹出，在卷根处丢弃）。
 pub fn clean_windows(path: &str) -> String {
     let p = path.replace('/', "\\");
     if p.is_empty() {
@@ -101,6 +101,30 @@ pub fn clean_windows(path: &str) -> String {
     } else {
         0
     };
+    if vol_end == 0 && p.starts_with("\\\\") {
+        let mut parts = p[2..].split('\\');
+        if let (Some(host), Some(share)) = (parts.next(), parts.next())
+            && !matches!(host, "" | "." | "..")
+            && !matches!(share, "" | "." | "..")
+        {
+            let mut out: Vec<&str> = Vec::new();
+            for comp in parts {
+                match comp {
+                    "" | "." => {}
+                    ".." => {
+                        if !out.is_empty() {
+                            out.pop();
+                        }
+                    }
+                    c => out.push(c),
+                }
+            }
+            if out.is_empty() {
+                return format!("\\\\{host}\\{share}");
+            }
+            return format!("\\\\{host}\\{share}\\{}", out.join("\\"));
+        }
+    }
     let vol = &p[..vol_end];
     let rest = &p[vol_end..];
     let rooted = rest.starts_with('\\');
@@ -222,8 +246,41 @@ fn clean(p: &str) -> String {
     clean_posix(p)
 }
 
-/// env_path 是否含 dir（clean 双方，trim，空段跳过）。fold = 大小写不敏感。
-/// 天花板：fold 用 eq_ignore_ascii_case（Go EqualFold 是 Unicode 简单折叠；PATH 实际 ASCII）。
+fn char_equal_fold_simple(a: char, b: char) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(&b);
+    }
+    let mut cls =
+        regex_syntax::hir::ClassUnicode::new([regex_syntax::hir::ClassUnicodeRange::new(a, a)]);
+    cls.case_fold_simple();
+    cls.ranges().iter().any(|r| r.start() <= b && b <= r.end())
+}
+
+/// Unicode 简单大小写折叠判等（对齐 Go `strings.EqualFold`）：
+/// 逐码点比较，默认非 Turkic 简单折叠等价类；不做全量大小写扩展（如 `ß`≠`ss`）或 NFC/NFD 规范化。
+pub fn equal_fold_simple(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    let mut iter_a = a.chars();
+    let mut iter_b = b.chars();
+    loop {
+        match (iter_a.next(), iter_b.next()) {
+            (None, None) => return true,
+            (Some(ca), Some(cb)) => {
+                if !char_equal_fold_simple(ca, cb) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// env_path 是否含 dir（clean 双方，trim，空段跳过）。fold = 大小写不敏感（Unicode 简单折叠）。
 pub fn path_contains_dir(env_path: &str, dir: &str, fold: bool) -> bool {
     let dir = clean(dir);
     for p in env_path.split(SEP) {
@@ -233,7 +290,7 @@ pub fn path_contains_dir(env_path: &str, dir: &str, fold: bool) -> bool {
         }
         let cleaned = clean(p);
         if fold {
-            if cleaned.eq_ignore_ascii_case(&dir) {
+            if equal_fold_simple(&cleaned, &dir) {
                 return true;
             }
         } else if cleaned == dir {
@@ -243,15 +300,15 @@ pub fn path_contains_dir(env_path: &str, dir: &str, fold: bool) -> bool {
     false
 }
 
-/// Windows 语义版本（始终 ';' + clean_windows + fold），供 Windows 纯算法跨平台测试。
-fn path_contains_dir_windows(env_path: &str, dir: &str) -> bool {
+/// Windows 语义版本（始终 ';' + clean_windows + Unicode 简单折叠），供生产与跨平台测试共用。
+pub fn path_contains_dir_windows(env_path: &str, dir: &str) -> bool {
     let dir = clean_windows(dir);
     for p in env_path.split(';') {
         let p = p.trim();
         if p.is_empty() {
             continue;
         }
-        if clean_windows(p).eq_ignore_ascii_case(&dir) {
+        if equal_fold_simple(&clean_windows(p), &dir) {
             return true;
         }
     }
@@ -278,20 +335,21 @@ pub fn is_in_path(dir: &str) -> bool {
     is_in_path_with(&std::env::var("PATH").unwrap_or_default(), dir)
 }
 
-/// 用户永久 PATH 是否含 abs_dir。先匹配字面路径，再尝试展开 $VAR。
+/// 用户永久 PATH 是否含 abs_dir。先匹配字面路径，再尝试展开 $VAR（双方均先 clean_windows）。
 pub fn user_path_contains_with(
     current_path: &str,
     abs_dir: &str,
     get: impl Fn(&str) -> String,
 ) -> bool {
+    let abs_dir = clean_windows(abs_dir);
     for p in current_path.split(';') {
         let p = p.trim();
         if p.is_empty() {
             continue;
         }
-        if clean_windows(p).eq_ignore_ascii_case(abs_dir)
+        if equal_fold_simple(&clean_windows(p), &abs_dir)
             || (p.contains('$')
-                && clean_windows(&expand_env_with(p, &get)).eq_ignore_ascii_case(abs_dir))
+                && equal_fold_simple(&clean_windows(&expand_env_with(p, &get)), &abs_dir))
         {
             return true;
         }

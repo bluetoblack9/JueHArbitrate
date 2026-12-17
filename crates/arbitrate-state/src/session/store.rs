@@ -139,8 +139,10 @@ impl Store {
         self.dir.join(format!("{id}.jsonl"))
     }
 
-    /// Creates a new managed session under an exclusive `<id>.lock` and atomically publishes Line 1.
-    pub fn create(&self, mut session: Session) -> Result<SessionWriter, SessionError> {
+    fn prepare_new_session_target(
+        &self,
+        session: &Session,
+    ) -> Result<(PathBuf, SessionLock), SessionError> {
         validate_id(&session.id)?;
         session.to_header().validate(Some(&session.id))?;
 
@@ -159,8 +161,17 @@ impl Store {
             source,
         })?;
         if exists {
-            return Err(SessionError::AlreadyExists { id: session.id });
+            return Err(SessionError::AlreadyExists {
+                id: session.id.clone(),
+            });
         }
+
+        Ok((jsonl_path, lock_file))
+    }
+
+    /// Creates a new managed session under an exclusive `<id>.lock` and atomically publishes Line 1.
+    pub fn create(&self, mut session: Session) -> Result<SessionWriter, SessionError> {
+        let (jsonl_path, lock_file) = self.prepare_new_session_target(&session)?;
 
         let needs_rewrite = !session.messages.is_empty();
         session.committed_message_count = 0;
@@ -181,6 +192,46 @@ impl Store {
             session,
             _lock_file: lock_file,
             needs_rewrite,
+        })
+    }
+
+    /// Creates a new managed session under an exclusive `<id>.lock` and atomically publishes
+    /// Line 1 together with all pre-populated messages as committed history.
+    pub fn create_committed_at(
+        &self,
+        session: Session,
+        now_unix: i64,
+    ) -> Result<SessionWriter, SessionError> {
+        self.create_committed_at_with(session, now_unix, write_atomic_0600)
+    }
+
+    pub(crate) fn create_committed_at_with<F>(
+        &self,
+        mut session: Session,
+        now_unix: i64,
+        publish: F,
+    ) -> Result<SessionWriter, SessionError>
+    where
+        F: FnOnce(&Path, &[u8]) -> io::Result<()>,
+    {
+        // Validate ID, header, and all pre-populated messages purely in memory BEFORE creating
+        // the sessions directory or `<id>.lock`, preventing invalid payloads from touching disk.
+        validate_id(&session.id)?;
+        let snapshot = stage_session_snapshot(&session, Some(&session.id), now_unix)?;
+        let (jsonl_path, lock_file) = self.prepare_new_session_target(&session)?;
+        publish(&jsonl_path, &snapshot).map_err(|source| SessionError::Io {
+            path: jsonl_path.clone(),
+            source,
+        })?;
+        session.updated_at = now_unix;
+        session.committed_message_count = session.messages.len();
+        let bound_id = session.id.clone();
+        Ok(SessionWriter {
+            bound_id,
+            jsonl_path,
+            session,
+            _lock_file: lock_file,
+            needs_rewrite: false,
         })
     }
 
@@ -1377,5 +1428,85 @@ mod tests {
         assert_eq!(loaded.session.tool_calls, 2);
         assert_eq!(loaded.session.usage.total_tokens, 30);
         assert!((loaded.session.cumulative_cost_usd - 0.05).abs() < 1e-12);
+    }
+
+    #[test]
+    fn create_committed_at_failure_leaves_no_empty_jsonl_and_preserves_parent_and_lock() {
+        let tmp = TestTempDir::new("create-committed-fail");
+        let store = Store::at(&tmp.path).expect("store");
+
+        let parent = Session::new_at("deepseek-chat", "/repo", "sys", false, false, 1_768_991_445)
+            .expect("parent session");
+        let parent_id = parent.id.clone();
+        let mut parent_writer = store.create(parent).expect("create parent");
+        parent_writer
+            .append_message(user_msg("parent turn 1"))
+            .expect("append parent");
+        parent_writer
+            .save_atomic_at(1_768_991_500)
+            .expect("commit parent");
+        let parent_snapshot = parent_writer.session().clone();
+        drop(parent_writer);
+
+        let parent_jsonl = tmp.path.join(format!("{parent_id}.jsonl"));
+        let parent_bytes = std::fs::read(&parent_jsonl).expect("read parent bytes");
+
+        let child = parent_snapshot.fork_at(1_768_991_600).expect("fork child");
+        let child_id = child.id.clone();
+        let child_jsonl = tmp.path.join(format!("{child_id}.jsonl"));
+        let child_lock = tmp.path.join(format!("{child_id}.lock"));
+
+        let err = store
+            .create_committed_at_with(child, 1_768_991_610, |_path, _data| {
+                Err(io::Error::other("injected disk failure"))
+            })
+            .expect_err("injected publish failure must return error");
+        assert!(matches!(err, SessionError::Io { .. }), "got {err:?}");
+        assert!(
+            !child_jsonl.exists(),
+            "failed create_committed_at must not leave .jsonl"
+        );
+        assert!(child_lock.exists(), "stable .lock file must be preserved");
+
+        let relock = acquire_session_lock(&child_id, &child_lock, false)
+            .expect("lock must be released after failure");
+        drop(relock);
+
+        let (infos, errs) = store.list().expect("list store");
+        assert!(errs.is_empty(), "unexpected list errors: {errs:?}");
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].id, parent_id);
+        assert_eq!(
+            store.latest().expect("latest").expect("some").session.id,
+            parent_id
+        );
+        assert_eq!(
+            std::fs::read(&parent_jsonl).expect("parent bytes intact"),
+            parent_bytes
+        );
+    }
+
+    #[test]
+    fn create_committed_at_rejects_invalid_message_without_touching_disk() {
+        let tmp = TestTempDir::new("create-committed-invalid-msg");
+        let sessions_dir = tmp.path.join("uncreated_sessions");
+        let store = Store::at(&sessions_dir).unwrap();
+        let mut child = Session::new("deepseek-chat", "/tmp/work", "", false, false).unwrap();
+        child.messages.push(Message {
+            role: String::new(), // invalid empty role
+            content: "bad".into(),
+            ..Message::default()
+        });
+        let err = store
+            .create_committed_at(child, 1_768_991_620)
+            .expect_err("invalid message must fail");
+        assert!(
+            matches!(err, SessionError::InvalidMessage { .. }),
+            "{err:?}"
+        );
+        assert!(
+            !sessions_dir.exists(),
+            "invalid pre-populated message must fail in memory before creating dir or lock"
+        );
     }
 }

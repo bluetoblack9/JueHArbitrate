@@ -13,10 +13,13 @@ use crate::cancel::CancelSignal;
 const MAX_ATTEMPTS: usize = 99;
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Dynamically reads the active session ID when rendering plan snapshots.
+pub type SessionIdSource = Arc<dyn Fn() -> String + Send + Sync>;
+
 /// Session-bound writer for the human-readable snapshot of an approved plan.
 pub struct Writer {
     directory: PathBuf,
-    session_id: String,
+    session_id: SessionIdSource,
     save: bool,
     now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -29,9 +32,25 @@ impl Writer {
         save: bool,
         now: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Self {
+        let session_id = session_id.into();
         Self {
             directory: paths.project_plans(canonical_cwd),
-            session_id: session_id.into(),
+            session_id: Arc::new(move || session_id.clone()),
+            save,
+            now,
+        }
+    }
+
+    pub fn with_session_id_source(
+        paths: &Paths,
+        canonical_cwd: &Path,
+        session_id: SessionIdSource,
+        save: bool,
+        now: Arc<dyn Fn() -> i64 + Send + Sync>,
+    ) -> Self {
+        Self {
+            directory: paths.project_plans(canonical_cwd),
+            session_id,
             save,
             now,
         }
@@ -58,14 +77,8 @@ impl Writer {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
         let slug = slug(problem);
-        let contents = render(
-            problem,
-            steps,
-            why_now,
-            &slug,
-            &self.session_id,
-            (self.now)(),
-        );
+        let session_id = (self.session_id)();
+        let contents = render(problem, steps, why_now, &slug, &session_id, (self.now)());
         if cancelled() {
             return Ok(None);
         }

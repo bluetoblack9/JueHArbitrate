@@ -1,6 +1,6 @@
 # DECISIONS.md — 关键技术决策与防复发红线
 
-> **定位**：按任务查阅的跨模块/跨阶段不可违背技术决策与评审红线速查（`D01`–`D20`）。摘要保留适用范围、优先级与已知例外，完整字段表与测试断言请直接查阅各权威锚点文档。
+> **定位**：按任务查阅的跨模块/跨阶段不可违背技术决策与评审红线速查（`D01`–`D21`）。摘要保留适用范围、优先级与已知例外，完整字段表与测试断言请直接查阅各权威锚点文档。
 
 | ID | 决策与红线（含适用范围与优先级） | 关键理由 | 权威锚点 |
 | --- | --- | --- | --- |
@@ -24,3 +24,4 @@
 | **D18** | **冻结资产与最小品牌适配**：`assets/webfrontend.html`、`assets/LICENSE`、`assets/NOTICE` 字节原样保留（`webfrontend.html` 的 HTTP/JSON/SSE/RPC 接口契约由 [M5 表面规划](plans/m5-surfaces.md) 持有并适配）；运行时产品身份适配为 `arbitrate` / `~/.arbitrate` / `.arbitrate`，保留 DeepSeek 名称、`SEEK_*` 变量与协议前缀。 | 守住许可、前端契约与协议标识边界。 | [AGENTS.md](../AGENTS.md)、[tests/assets.rs](../tests/assets.rs)、[plans/m5-surfaces.md](plans/m5-surfaces.md) |
 | **D19** | **CLI 手写解析与阶段 Stub**：保留单/双横线解析、预分发动词、`-install` 布尔 flag 无 key 短路；未实现入口显式输出 `"not yet implemented"` 到 stderr 并返回非零退出码。 | 与上游 CLI 表面一致，禁止静默空跑成功。 | [cli-source-audit.md](cli-source-audit.md) |
 | **D20** | **独立发布与手工在线门控隔离**：绝不以 `whyiyhw/seek` 作为升级源；在线 API 冒烟测试统一 `#[ignore]` 双门控（`SEEK_SMOKE=1` + API key），永不进 CI，未实测不得宣称已验证。 | 保障离线可复现 CI 与实事求是的验收口径。 | [deferred.md](deferred.md)、[m1-provider-contract.md](m1-provider-contract.md) |
+| **D21** | **M3 Markdown 与代码高亮采用纯 Rust 方案 A（`pulldown-cmark` + 零额外依赖词法高亮器）**：锁定 `pulldown-cmark = "0.13.6"`（`default-features = false`）、`unicode-width = "0.2.3"`、`unicode-segmentation = "1.14.0"` 与 `ratatui = "0.30.2"`（`default-features = false, features = ["crossterm"]`），自研轻量词法高亮器覆盖 `rust`/`go`/`json`/`bash`/`toml`/`python`/`js`/`ts`/`diff` 与未知语言纯文本降级；严守宽度契约（`width == 0` 返空，`width >= 1` 恒满足 `line_display_width <= width`，按完整字素簇折行，单簇超宽降级单格 `?` 且放宽后无损恢复，窄表按行展开为有序 `Header: Value`，不内部放大窄宽度）。**备选方案 B（`syntect` `default-fancy`）未触发**：方案 A 一次性通过全部 9 类样例 × `{0,1,12,40,80,120}` × `Dark`/`Light` 显式规格、`TestBackend` 单元格/颜色/resize 无残留断言与人工逐行审阅的 `insta` 快照，且零 `onig_sys`/C 依赖与语法库体积开销。实测证据（`aarch64-apple-darwin`、`--release`、`rustc 1.90.0`、`--locked`）：`arbitrate-tui` + `inline_spike` 增量编译耗时 `13.85s`，产物 `target/release/examples/inline_spike` 体积 `1,908,864` 字节（`1.8 MiB`），`--smoke` 通过；Linux `cargo-deny` 与 `x86_64-unknown-linux-musl` `readelf` 静态校验由 Linux 原生 CI 实跑验收。 | 满足 `D05` 纯 Rust 静态二进制与零 C-sys 红线，同时杜绝窄屏软换行鬼影与宽字符劈裂。 | [crates/arbitrate-tui/src/markdown.rs](../crates/arbitrate-tui/src/markdown.rs)、[crates/arbitrate-tui/tests/markdown_spike.rs](../crates/arbitrate-tui/tests/markdown_spike.rs)、[superpowers/plans/2026-12-16-m3-plan1-spike-foundation.md](superpowers/plans/2026-12-16-m3-plan1-spike-foundation.md) |

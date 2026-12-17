@@ -23,6 +23,7 @@ const DIR: &str = r"C:\Tools\Arbitrate";
 struct Backend {
     user: Option<(String, ValueKind)>,
     process: Option<OsString>,
+    env: Vec<(String, String)>,
     fail_read: bool,
     fail_set: bool,
     writes: usize,
@@ -59,8 +60,11 @@ impl WindowsBackend for Backend {
         Ok(())
     }
 
-    fn env(&self, _name: &str) -> Option<String> {
-        None
+    fn env(&self, name: &str) -> Option<String> {
+        self.env
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
     }
 
     fn broadcast(&mut self) {
@@ -142,4 +146,64 @@ fn read_failure_takes_precedence_over_process_presence() {
         "install: read user PATH: pathop: access denied"
     );
     assert_eq!((backend.writes, backend.broadcasts), (0, 0));
+}
+
+#[test]
+fn unicode_simple_fold_matching_in_process_and_user_path() {
+    for (existing, query) in [
+        (r"C:\Tools\Ä", r"C:\Tools\ä"),
+        (r"C:\Tools\Σ", r"C:\Tools\ς"),
+        (r"C:\Tools\K", r"C:\Tools\k"),
+    ] {
+        // Process PATH match
+        let mut backend = Backend {
+            process: Some(format!(r"D:\Bin;{existing}").into()),
+            ..Backend::default()
+        };
+        assert_eq!(
+            run_install_with(query, &mut backend).unwrap(),
+            "arbitrate is already in PATH"
+        );
+        assert_eq!((backend.writes, backend.broadcasts), (0, 0));
+
+        // User PATH literal match
+        let mut backend = Backend {
+            user: Some((existing.into(), ValueKind::Sz)),
+            ..Backend::default()
+        };
+        assert_eq!(
+            run_install_with(query, &mut backend).unwrap(),
+            "arbitrate is already in your user PATH. Restart your terminal for the change to take effect."
+        );
+        assert_eq!((backend.writes, backend.broadcasts), (0, 0));
+    }
+
+    // User PATH $VAR expanded match
+    let mut backend = Backend {
+        user: Some((r"$TOOLS_DIR\Σ;D:\Other".into(), ValueKind::ExpandSz)),
+        env: vec![("TOOLS_DIR".into(), r"C:\Tools".into())],
+        ..Backend::default()
+    };
+    assert_eq!(
+        run_install_with(r"C:\Tools\ς", &mut backend).unwrap(),
+        "arbitrate is already in your user PATH. Restart your terminal for the change to take effect."
+    );
+    assert_eq!((backend.writes, backend.broadcasts), (0, 0));
+
+    // Full case expansion (ß vs ss) must NOT match as already present
+    let mut backend = Backend {
+        process: Some(r"C:\Tools\ß".into()),
+        user: Some((r"C:\Tools\ß".into(), ValueKind::Sz)),
+        ..Backend::default()
+    };
+    assert_eq!(
+        run_install_with(r"C:\Tools\ss", &mut backend).unwrap(),
+        "arbitrate added to PATH. Restart your terminal for the change to take effect."
+    );
+    assert_eq!((backend.writes, backend.broadcasts), (1, 1));
+    assert_eq!(
+        backend.user,
+        Some((r"C:\Tools\ß;C:\Tools\ss".into(), ValueKind::Sz))
+    );
+    assert_eq!(backend.process, Some(r"C:\Tools\ß;C:\Tools\ss".into()));
 }

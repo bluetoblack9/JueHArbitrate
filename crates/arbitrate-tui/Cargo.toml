@@ -5,3 +5,20 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+arbitrate-core = { workspace = true }
+arbitrate-state = { workspace = true }
+arbitrate-tools = { workspace = true }
+arbitrate-deepseek = { workspace = true }
+arbitrate-llm = { workspace = true }
+arbitrate-agent = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
+unicode-width = { workspace = true }
+unicode-segmentation = { workspace = true }
+pulldown-cmark = { workspace = true }
+
+[dev-dependencies]
+insta = { workspace = true }

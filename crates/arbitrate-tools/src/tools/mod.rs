@@ -26,6 +26,7 @@ pub mod websearch;
 pub mod write;
 
 pub use session::{
-    BuiltinDependencies, DeepSeekTools, McpOptions, MemoryDependencies, SessionOptions,
-    SessionToolError, SessionTools, apply_tools_whitelist, assemble_session,
+    BuiltinDependencies, CheckpointSlot, DeepSeekTools, DynamicSessionSlots, McpOptions,
+    MemoryDependencies, SessionOptions, SessionToolError, SessionTools, SkillSetSlot,
+    apply_tools_whitelist, assemble_session, assemble_session_with_slots,
 };

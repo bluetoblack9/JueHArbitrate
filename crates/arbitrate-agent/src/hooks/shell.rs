@@ -141,6 +141,7 @@ pub struct ShellContext {
 pub struct ShellRunner {
     config: Config,
     context: ShellContext,
+    session_id_source: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     audit: Option<AuditLog>,
     diagnostics: Arc<dyn Fn(&str) + Send + Sync>,
     executor: Arc<dyn ProcessExecutor>,
@@ -158,11 +159,23 @@ impl ShellRunner {
         Self {
             config,
             context,
+            session_id_source: None,
             audit,
             diagnostics: Arc::new(diagnostics),
             executor: Arc::new(NativeProcessExecutor),
             clock: Arc::new(move || start.elapsed()),
         }
+    }
+
+    pub fn with_session_id_source(mut self, source: Arc<dyn Fn() -> String + Send + Sync>) -> Self {
+        self.session_id_source = Some(source);
+        self
+    }
+
+    fn current_session_id(&self) -> String {
+        self.session_id_source
+            .as_ref()
+            .map_or_else(|| self.context.session_id.clone(), |source| source())
     }
 
     pub fn with_executor(mut self, executor: Arc<dyn ProcessExecutor>) -> Self {
@@ -216,11 +229,11 @@ impl ShellRunner {
         }
     }
 
-    fn env(&self, event: Event, extra: Env) -> Env {
+    fn env(&self, event: Event, session_id: &str, extra: Env) -> Env {
         let ctx = &self.context;
         let mut env = environment([
             ("SEEK_VERSION", ctx.version.as_str()),
-            ("SEEK_SESSION_ID", &ctx.session_id),
+            ("SEEK_SESSION_ID", session_id),
             ("SEEK_PROJECT_ID", &ctx.project_id),
             ("SEEK_PROJECT_PATH", &ctx.cwd.to_string_lossy()),
             ("SEEK_EVENT", event.as_str()),
@@ -229,9 +242,16 @@ impl ShellRunner {
         env
     }
 
-    async fn run(&self, hook: &Hook, tool: &str, env: &Env, cancel: Option<&CancelSignal>) -> Run {
+    async fn run(
+        &self,
+        hook: &Hook,
+        tool: &str,
+        session_id: &str,
+        env: &Env,
+        cancel: Option<&CancelSignal>,
+    ) -> Run {
         let mut entry = AuditEntry {
-            session_id: self.context.session_id.clone(),
+            session_id: session_id.to_owned(),
             event: hook.event,
             hook: hook.name.clone(),
             tool: tool.into(),
@@ -322,10 +342,13 @@ impl ShellRunner {
         extra: Env,
         cancel: Option<&CancelSignal>,
     ) {
-        let env = self.env(event, extra);
+        let session_id = self.current_session_id();
+        let env = self.env(event, &session_id, extra);
         for hook in self.config.hooks(event) {
             if tool.is_none_or(|tool| hook.matches_tool(tool)) {
-                let run = self.run(hook, tool.unwrap_or_default(), &env, cancel).await;
+                let run = self
+                    .run(hook, tool.unwrap_or_default(), &session_id, &env, cancel)
+                    .await;
                 self.append(run.entry).await;
             }
         }
@@ -345,14 +368,15 @@ impl PreToolUseHook for ShellRunner {
     ) -> HookFuture<'a, Result<PreToolUseOut, HookError>> {
         Box::pin(async move {
             let event = Event::PreTool;
-            let env = self.env(event, tool_env(input.name, input.args));
+            let session_id = self.current_session_id();
+            let env = self.env(event, &session_id, tool_env(input.name, input.args));
             for hook in self
                 .config
                 .hooks(event)
                 .iter()
                 .filter(|hook| hook.matches_tool(input.name))
             {
-                let run = self.run(hook, input.name, &env, cancel).await;
+                let run = self.run(hook, input.name, &session_id, &env, cancel).await;
                 let deny = run.entry.denied.then(|| run.entry.reason.clone());
                 self.append(run.entry).await;
                 if let Some(deny) = deny {
@@ -468,10 +492,11 @@ impl PrePromptHook for InjectShell {
         Box::pin(async move {
             let shell = &self.0;
             let event = Event::PrePromptInject;
-            let env = shell.env(event, Env::new());
+            let session_id = shell.current_session_id();
+            let env = shell.env(event, &session_id, Env::new());
             let mut out = PrePromptOut::default();
             for hook in shell.config.hooks(event) {
-                let mut run = shell.run(hook, "", &env, cancel).await;
+                let mut run = shell.run(hook, "", &session_id, &env, cancel).await;
                 if let Some(stdout) = run.stdout {
                     let content = stdout.trim_end_matches(['\r', '\n']);
                     let (content, truncated) = if content.len() > hook.max_bytes {

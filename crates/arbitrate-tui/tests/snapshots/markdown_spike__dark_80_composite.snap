@@ -1,0 +1,28 @@
+---
+source: crates/arbitrate-tui/tests/markdown_spike.rs
+expression: view
+---
+Title One
+
+Section Two
+
+Detail Three
+
+• Outer bullet item with enough words to wrap cleanly
+  • Nested bullet item
+    1. Ordered leaf one
+    2. Ordered leaf two
+
+│ Quoted rationale spanning multiple words for wrapping check.
+
+  @@ -1,3 +1,3 @@
+   context line
+  -removed_value = 1
+  +added_value = 2
+
+Module │ Status │ Notes                       
+───────┼────────┼─────────────────────────────
+core   │ ready  │ pure std                    
+tui    │ spike  │ inline viewport and markdown
+
+中文全角与ASCII混排，标点测试！组合字符 café 与家庭表情 👨‍👩‍👧‍👦 结束。

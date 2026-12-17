@@ -39,12 +39,7 @@ pub fn run_install_with(
                 .process_path()
                 .and_then(|path| path.into_string().ok()),
         )
-        .is_some_and(|(dir, path)| {
-            path.split(';')
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty())
-                .any(|entry| pathop::clean_windows(entry).eq_ignore_ascii_case(&dir))
-        });
+        .is_some_and(|(dir, path)| pathop::path_contains_dir_windows(&path, &dir));
     install(in_user, in_process, || {
         pathop::ensure_in_path_windows(dir, true, backend)
     })

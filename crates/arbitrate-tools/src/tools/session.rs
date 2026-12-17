@@ -27,12 +27,22 @@ use super::{
     write::WriteFile,
 };
 
+pub use super::skill::SkillSetSlot;
+pub use super::snapshotter::CheckpointSlot;
+
 const RESERVED: &[&str] = &[
     "agent",
     "enter_worktree",
     "exit_worktree",
     "schedule_wakeup",
 ];
+
+/// Host-owned dynamic slots for resources that change across session resets or switches.
+#[derive(Clone, Default)]
+pub struct DynamicSessionSlots {
+    pub checkpoint: Option<CheckpointSlot>,
+    pub skills: Option<SkillSetSlot>,
+}
 
 /// Host-owned configuration with conservative defaults for a saved session.
 pub struct SessionOptions<'a> {
@@ -184,8 +194,28 @@ impl SessionTools {
 /// Registers all applicable tools, discovers MCP tools, applies the whitelist, and freezes the
 /// session registry. The input registry is consumed to keep the frozen table under one owner.
 pub async fn assemble_session(
+    registry: Registry,
+    deps: BuiltinDependencies,
+    options: SessionOptions<'_>,
+    mcp: Option<McpOptions<'_>>,
+    cancel: &CancelSignal,
+) -> Result<SessionTools, SessionToolError> {
+    assemble_session_with_slots(
+        registry,
+        deps,
+        DynamicSessionSlots::default(),
+        options,
+        mcp,
+        cancel,
+    )
+    .await
+}
+
+/// Like [`assemble_session`], while allowing the host to wire dynamic session slots.
+pub async fn assemble_session_with_slots(
     mut registry: Registry,
     mut deps: BuiltinDependencies,
+    mut slots: DynamicSessionSlots,
     options: SessionOptions<'_>,
     mcp: Option<McpOptions<'_>>,
     cancel: &CancelSignal,
@@ -205,9 +235,10 @@ pub async fn assemble_session(
         deps.proposal.artifact_writer = None;
         deps.proposal.artifact_reporter = None;
         deps.skill_stats = None;
+        slots.checkpoint = None;
     }
     let tasks = Arc::new(SessionTasks::default());
-    register_builtins(&mut registry, deps, &options, &tasks)
+    register_builtins(&mut registry, deps, slots, &options, &tasks)
         .map_err(SessionToolError::Registration)?;
     let (discovery, mcp_section) = if let Some(mcp) = mcp {
         let discovery = mcptool::load_servers(
@@ -288,29 +319,38 @@ pub fn apply_tools_whitelist(registry: &mut Registry, raw: &str) -> Result<(), S
 fn register_builtins(
     registry: &mut Registry,
     deps: BuiltinDependencies,
+    slots: DynamicSessionSlots,
     options: &SessionOptions<'_>,
     tasks: &Arc<SessionTasks>,
 ) -> Result<(), RegistryError> {
     let guard = Arc::new(RepeatGuard::new());
     let store = Arc::new(Store::new());
     let checkpoint = deps.bash.checkpoint.clone();
-    let skill = match deps.skill_stats {
-        Some((writer, env)) => skill::Skill::with_stats(deps.skills, writer, env),
-        None => skill::Skill::new(deps.skills),
+    let skill = match (slots.skills, deps.skill_stats) {
+        (Some(slot), Some((writer, env))) => skill::Skill::with_stats_dynamic(slot, writer, env),
+        (Some(slot), None) => skill::Skill::new_dynamic(slot),
+        (None, Some((writer, env))) => skill::Skill::with_stats(deps.skills, writer, env),
+        (None, None) => skill::Skill::new(deps.skills),
     };
+    let mut write = WriteFile::new(store.clone(), checkpoint.clone());
+    let mut edit = EditFile::new(store.clone(), checkpoint);
+    let mut bash_tool = bash::Bash::new(deps.jobs.clone(), deps.bash);
+    if let Some(slot) = slots.checkpoint {
+        write = write.with_checkpoint_slot(slot.clone());
+        edit = edit.with_checkpoint_slot(slot.clone());
+        bash_tool = bash_tool.with_checkpoint_slot(slot);
+    }
     let base: [Arc<dyn Tool>; 13] = [
         Arc::new(ReadFile::new(
-            store.clone(),
+            store,
             options.read_max_lines,
             options.read_whole_bytes,
         )),
         Arc::new(Grep),
         Arc::new(ListDir),
-        Arc::new(
-            WriteFile::new(store.clone(), checkpoint.clone()).with_session_tasks(tasks.clone()),
-        ),
-        Arc::new(EditFile::new(store, checkpoint).with_session_tasks(tasks.clone())),
-        Arc::new(bash::Bash::new(deps.jobs.clone(), deps.bash).with_session_tasks(tasks.clone())),
+        Arc::new(write.with_session_tasks(tasks.clone())),
+        Arc::new(edit.with_session_tasks(tasks.clone())),
+        Arc::new(bash_tool.with_session_tasks(tasks.clone())),
         Arc::new(Monitor::new(deps.jobs)),
         Arc::new(Git::new()),
         Arc::new(AskUser::new(deps.ask_user.clone())),

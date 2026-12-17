@@ -14,11 +14,18 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 regex = "1"
+regex-syntax = { version = "0.8.12", default-features = false, features = ["unicode-case"] }
 base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 landlock = "0.4"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+crossterm = "0.29.0"
+unicode-width = "0.2.3"
+unicode-segmentation = "1.14.0"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+insta = { version = "1.49.0", default-features = false }
 arbitrate-core = { path = "crates/arbitrate-core" }
 arbitrate-state = { path = "crates/arbitrate-state" }
 arbitrate-deepseek = { path = "crates/arbitrate-deepseek" }

@@ -1,10 +1,26 @@
 use std::fs::File;
 use std::io::{Read, Seek, Write};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use arbitrate_state::checkpoint::{
     ActionSummary, ChangeKind, CheckpointError, CheckpointManager, SnapshotBinding, SnapshotCapture,
 };
+
+pub type CheckpointSlot = Arc<RwLock<Option<Arc<CheckpointManager>>>>;
+
+pub(super) enum CheckpointSource {
+    Static(Option<Arc<CheckpointManager>>),
+    Dynamic(CheckpointSlot),
+}
+
+impl CheckpointSource {
+    pub(super) fn current(&self) -> Option<Arc<CheckpointManager>> {
+        match self {
+            Self::Static(manager) => manager.clone(),
+            Self::Dynamic(slot) => slot.read().unwrap_or_else(|e| e.into_inner()).clone(),
+        }
+    }
+}
 
 use super::file_query::check_cancelled;
 use super::session_tasks::SessionTasks;
