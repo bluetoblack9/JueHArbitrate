@@ -60,22 +60,34 @@ pub struct MockHttp {
     stop: Arc<AtomicBool>,
 }
 
+type Responder = dyn Fn(&Recorded) -> Reply + Send + Sync;
+
 impl MockHttp {
     pub fn start(script: Vec<Reply>) -> Self {
+        let queue = Mutex::new(VecDeque::from(script));
+        Self::start_with(move |_| {
+            queue.lock().unwrap().pop_front().unwrap_or(Reply::Json {
+                status: 500,
+                body: "{}".into(),
+            })
+        })
+    }
+
+    pub fn start_with(respond: impl Fn(&Recorded) -> Reply + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let queue = Arc::new(Mutex::new(VecDeque::from(script)));
-        let (r2, s2, q2) = (requests.clone(), stop.clone(), queue.clone());
+        let respond: Arc<Responder> = Arc::new(respond);
+        let (r2, s2) = (requests.clone(), stop.clone());
         thread::spawn(move || {
             while !s2.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let (r3, q3) = (r2.clone(), q2.clone());
+                        let (r3, respond) = (r2.clone(), respond.clone());
                         thread::spawn(move || {
-                            let _ = handle(stream, r3, q3);
+                            let _ = handle(stream, r3, &*respond);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -102,7 +114,7 @@ impl Drop for MockHttp {
 fn handle(
     mut stream: TcpStream,
     requests: Arc<Mutex<Vec<Recorded>>>,
-    queue: Arc<Mutex<VecDeque<Reply>>>,
+    respond: &Responder,
 ) -> std::io::Result<()> {
     // Accepted sockets can inherit the listener's nonblocking mode (e.g. on macOS).
     stream.set_nonblocking(false)?;
@@ -148,17 +160,15 @@ fn handle(
     if parts.len() < 2 {
         return Ok(());
     }
-    requests.lock().unwrap().push(Recorded {
+    let request = Recorded {
         method: parts[0].into(),
         path: parts[1].into(),
         body: String::from_utf8_lossy(&body).into_owned(),
         headers,
         raw_body: body,
-    });
-    let reply = queue.lock().unwrap().pop_front().unwrap_or(Reply::Json {
-        status: 500,
-        body: "{}".into(),
-    });
+    };
+    requests.lock().unwrap().push(request.clone());
+    let reply = respond(&request);
     match reply {
         Reply::Hangup => Ok(()), // 直接断连
         Reply::Json { status, body } => {

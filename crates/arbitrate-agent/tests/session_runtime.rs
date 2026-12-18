@@ -1,3 +1,5 @@
+#[path = "session_runtime/skill_distill.rs"]
+mod skill_distill;
 mod support;
 #[path = "support/tools.rs"]
 mod tools;

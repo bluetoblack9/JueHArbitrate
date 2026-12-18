@@ -366,7 +366,7 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
 |---|---|---|---|
 | `schema_version` | `u32` | 必填，恒为 `1` | 按行版本号 |
 | `ts` | `i64` | 必填 | 事件 Unix 秒 |
-| `skill` | `String` | 必填，非空 | Skill 名称 |
+| `skill` | `String` | 必填，非空 | Skill 名称。`provider=distill-auto` 的 L0/L1 会话级事件用 `(session)`，缺名的 shape 拒绝用 `(unnamed)`，其余记录候选名。提炼事件只计入漏斗，排除于调用量和闲置统计之外 |
 | `session_id` | `String` | 默认 `""`，空串省略 | 会话 ID |
 | `project_id` | `String` | 默认 `""`，空串省略 | 项目 ID |
 | `model` | `String` | 默认 `""`，空串省略 | 模型 ID |

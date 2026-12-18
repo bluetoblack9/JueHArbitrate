@@ -146,8 +146,8 @@ M3
 | 参考包 | 源码行 | 测试行 | 目标 Rust 模块 | 职责与精确行为边界 |
 |---|---|---|---|---|
 | `internal/skilldistill/skilldistill.go` | 842 | ~800 | `crates/arbitrate-agent/src/skilldistill/{mod,funnel,distiller}.rs` | L0 `mechanical_gate`（零 API 机械门控）；`render_transcript` 与提取提示词；`parse_skill_candidates`（剥围栏/前导散文 + 单候选 kebab 名称/字段校验，逐条记录 `Rejection`）；`verify_evidence`（引文须真实存在于 transcript）；L2 `check_novelty`（trigram Jaccard 查重与灰区判定）及 `nearest_skill(desc, body, skills) -> Option<(String, f64)>`；仅自动路径调用 L3 `Distiller::filter`（复用 `arbitrate-agent::distill::ChatClient`，默认 `MODEL_V41_FLASH` + thinking）；草案 Markdown 渲染（`-draft` 版本后缀） |
-| `internal/skilldistill/auto.go`、`cmd/seek/main.go` | 558 + 接线 | ~550 | `crates/arbitrate-agent/src/skilldistill/auto.rs`、`src/cli/` | 在 `SessionStart` 通知前为具备 DeepSeek 客户端和技能集的会话注册 `AutoHook`，TUI、`-p`、`-json` 和管道输入共用。默认关闭，支持 `$SEEK_SKILL_DISTILL_MODEL`。每 8 次会话启动或距上批 7 天触发，先重置周期再异步处理窗口内最新的至多 50 个根会话。批次、提取、过滤超时分别为 10 分钟、90 秒、60 秒。L3 拒绝或失败时不合并，L4 复用 `DraftStore` 创建或强化草案，批末清理过期草案。`StatsWriter` 记录 `distill-auto` 漏斗行。`--no-save` 跳过全部写入 |
-| `internal/skillcli/drafts.go`（相似度段） | ~60 | ~100 | `src/cli/subcommands/skill.rs` | `draft_show` 调用 `arbitrate_agent::skilldistill::nearest_skill` 与 `arbitrate_core::diff::unified`，存在相似已安装技能时输出最相近技能名、相似度百分比与统一 diff |
+| `internal/skilldistill/auto.go`、`cmd/seek/main.go` | 558 + 接线 | ~550 | `crates/arbitrate-agent/src/skilldistill/{auto,batch}.rs`、`crates/arbitrate-agent/src/session.rs`、`crates/arbitrate-state/src/skill_distill_state.rs` | 在 `SessionStart` 通知前为具备 DeepSeek 客户端和技能集的会话注册 `AutoHook`，TUI、`-p`、`-json` 和管道输入共用。默认关闭，支持 `$SEEK_SKILL_DISTILL_MODEL`。每 8 次会话启动或距上批 7 天触发，先重置周期再异步处理窗口内最新的至多 50 个根会话。批次、提取、过滤超时分别为 10 分钟、90 秒、60 秒。L3 拒绝或失败时不合并，L4 复用 `DraftStore` 创建或强化草案，批末清理过期草案。`StatsWriter` 记录 `distill-auto` 漏斗行。`--no-save` 跳过全部写入 |
+| `internal/skillcli/drafts.go`（相似度段） | ~60 | ~100 | `src/cli/subcommands/skill.rs` | `draft_show` 调用 `arbitrate_agent::skilldistill::nearest_skill` 与 `arbitrate_core::diff::unified`，按原始分数判定。相似度达到 0.35 时显示最近技能名、两位小数比值及统一 diff。低于阈值时说明未命中，正分仍显示最佳名称和分数 |
 
 **批 B 独立验收判据**：
 - 单元测试覆盖 L0 门控、非法 JSON/名称拒收、伪造引文拦截、L2 精确/灰区/新颖阈值、L3 接受/拒绝与 `nearest_skill` 排序。
@@ -259,7 +259,7 @@ M3
 | 文件路径 | Schema 定义（`schema_version: u32 = 1`，Unix 秒 `i64` UTC） | 异常处理与 `--no-save` 语义 |
 |---|---|---|
 | `~/.arbitrate/upgrade-check.json` | `{ "schema_version": 1, "channel_owner": "...", "channel_repo": "...", "checked_at": <i64>, "latest_tag": "v..." }` | 缺失、损坏、未知版本或 `(channel_owner, channel_repo)` 与当前发布渠道不匹配时按“缓存失效”处理（不阻塞启动）；原子写 `tmp + rename`；`--no-save` 禁止落盘 |
-| `~/.arbitrate/projects/<pid>/skill-distill-state.json` | `{ "schema_version": 1, "last_distill_at": <i64>, "sessions_since_distill": <u32> }` | 遵循 `m2-state-schema.md` 原子写（`0700`/`0600`）；未知 `schema_version` 报错不静默覆写；`--no-save` 下 `AutoHook` 跳过写入 |
+| `~/.arbitrate/projects/<pid>/skill-distill-state.json` | `{ "schema_version": 1, "last_distill_at": <i64>, "sessions_since_distill": <u32> }` | 遵循 `m2-state-schema.md` 原子写（`0700`/`0600`）；缺失从零开始，损坏或未知版本报错并保留原文件。`--no-save` 跳过自动提炼。水位记录实际触发秒，读取上次触发秒起至本次触发秒前的历史，首次无下界。本秒提交留给下批，避免扫描后同秒更新被遗漏 |
 
 ### 3.3 核心跨层 Trait 与模块接口
 

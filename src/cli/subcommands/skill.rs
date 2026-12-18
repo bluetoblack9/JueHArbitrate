@@ -5,6 +5,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use arbitrate_agent::skilldistill::{GREY_THRESHOLD, nearest_skill};
+use arbitrate_core::diff;
 use arbitrate_core::paths::{Paths, ROOT_DIR_NAME};
 use arbitrate_state::atomic::{format_rfc3339_utc, unix_now_secs};
 use arbitrate_state::skill::{self, InstallRecord, Skill, SkillSet, SkillType};
@@ -32,7 +34,7 @@ Commands:
   stats                  Show top skills by call count (or use --idle for unused skills)
   create <name>          Scaffold a skill package (SKILL.md + references/ + README.md)
   drafts                 List drafts awaiting review
-  drafts show <name>     Show the draft and its provenance
+  drafts show <name>     Show the draft, its provenance and the nearest skill diff
   drafts approve <name>  Install a reviewed draft and remove it from the inbox
   drafts reject <name>   Delete a draft (rm is an alias)
 
@@ -81,7 +83,8 @@ Lists drafts in ~/.arbitrate/skills/.drafts/.
   arbitrate skill drafts reject <name>  (rm is an alias)";
 const DRAFT_SHOW: &str = "Usage: arbitrate skill drafts show <name>
 
-Prints the draft's provenance and full SKILL.md.";
+Prints the draft's provenance, full SKILL.md and a diff against the nearest
+installed skill when trigram similarity reaches the 0.35 grey-zone threshold.";
 const DRAFT_APPROVE: &str =
     "Usage: arbitrate skill drafts approve [--project|--user] [--force] <name>
 
@@ -1001,9 +1004,53 @@ fn draft_show(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Resu
     )
     .map_err(|error| error.to_string())?;
     writeln!(out, "--- end SKILL.md {}", "-".repeat(55)).map_err(|error| error.to_string())?;
-    skill::parse(&detail.md, "draft")
+    let parsed = skill::parse(&detail.md, "draft")
         .map_err(|error| format!("drafts show: draft SKILL.md no longer parses: {error}"))?;
-    Ok(())
+    let skills = LoadedSkills::read()
+        .map_err(|error| format!("drafts show: load installed skills: {error}"))?
+        .skills;
+    let Some((nearest, similarity)) = nearest_skill(&parsed.description, &parsed.body, &skills)
+    else {
+        return writeln!(
+            out,
+            "\nnearest installed skill: none (no meaningful overlap)"
+        )
+        .map_err(|error| error.to_string());
+    };
+    if similarity < GREY_THRESHOLD {
+        return writeln!(
+            out,
+            "\nnearest installed skill: none (best {nearest} at {similarity:.2}, below the {GREY_THRESHOLD:.2} grey-zone threshold)"
+        )
+        .map_err(|error| error.to_string());
+    }
+    writeln!(
+        out,
+        "\nnearest installed skill: {nearest} (similarity {similarity:.2})"
+    )
+    .map_err(|error| error.to_string())?;
+    let installed = skills
+        .get(&nearest)
+        .expect("nearest skill comes from the loaded set");
+    let old = if installed.body.is_empty() {
+        std::borrow::Cow::Borrowed(installed.description.as_str())
+    } else {
+        std::borrow::Cow::Owned(format!("{}\n\n{}", installed.description, installed.body))
+    };
+    let new = format!("{}\n\n{}", parsed.description, parsed.body);
+    const MAX_DIFF_BYTES: usize = 1024 * 1024;
+    const MAX_DIFF_CELLS: usize = 1_000_000;
+    if old != new
+        && (old.len() > MAX_DIFF_BYTES
+            || new.len() > MAX_DIFF_BYTES
+            || (old.split_terminator('\n').count() + 1)
+                .saturating_mul(new.split_terminator('\n').count() + 1)
+                > MAX_DIFF_CELLS)
+    {
+        return Err("drafts show: diff too large".into());
+    }
+    let label = format!("{nearest} vs draft {}", draft.name);
+    writeln!(out, "{}", diff::unified(&old, &new, &label)).map_err(|error| error.to_string())
 }
 
 fn draft_approve(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {

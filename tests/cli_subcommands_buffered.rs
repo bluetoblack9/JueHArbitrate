@@ -475,3 +475,29 @@ fn buffered_subcommands_do_not_leak_to_process_stdio() {
         "unexpected leakage on real stderr: {non_harness_stderr:?}\nfull stderr:\n{child_stderr}"
     );
 }
+
+#[test]
+fn captured_draft_show_keeps_the_empty_diff_line_for_identical_text() {
+    let _env = IsolatedEnv::enter("buffered-draft-show");
+    let skills = _env.project().join(".arbitrate/skills");
+    let drafts = PathBuf::from(std::env::var_os("SEEK_HOME").unwrap()).join("skills/.drafts");
+    for (path, name) in [(skills, "existing"), (drafts, "incoming")] {
+        let path = path.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: 壱弐参肆伍陸漆捌玖拾\n---\n壱弐参\n"),
+        )
+        .unwrap();
+    }
+
+    let (out, err, res) = block_on(run_captured("skill", &s(&["drafts", "show", "incoming"])));
+    assert_eq!(res, None);
+    assert!(err.is_empty(), "{err}");
+    assert!(
+        // Eight description trigrams match, while the normalized boundary
+        // adds three distinct trigrams and the body only repeats one.
+        out.ends_with("\nnearest installed skill: existing (similarity 0.73)\n\n"),
+        "{out}"
+    );
+}

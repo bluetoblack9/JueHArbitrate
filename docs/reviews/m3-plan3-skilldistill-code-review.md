@@ -1,0 +1,25 @@
+# Code Review Status
+
+- 状态：已通过（本地验收）
+- 目标计划及冻结基线：[M3 Plan 3](../superpowers/plans/2026-12-18-m3-plan3-skilldistill.md)，正文 SHA-256 `fb9824eb2d69a8ca42a0ef1c4a923aa93b208002603c19ed67244944de9ccaf3`。
+- 实施前基线及当前代码基线：`cefdbe5c97d8650f9717ca361c806a86e8c21d93` 加工作区变更。相对该提交的 23 个新增或修改的 Rust 文件，含测试及未跟踪文件，按相对路径字节升序逐一执行 `shasum -a 256`，合并标准输出（含文件名与行末 LF）再取 SHA-256 得 `ed8d4402184fbbed75abfae7194731a1470b80a588520b844c75461327b37d0a`。本次复评开始时的代码指纹为 `1d5c3349dd288ded6e420ab01566baa1c1b6ae64a69239ce1bae8ab1b9c284de`。文档不计入代码指纹。
+- 本次阶段：按用户明确授权再次完整评审 M3 Plan 3，覆盖 Task 1–8。
+- 常规预算：完整评审 2/3，首次增量评审 0/2
+- 后续阶段及本次实际轮次：无。上次完整评审两轮，本次重新完整评审两轮。
+- 完整评审覆盖及复核：已完成。第一轮核查本地上游、冻结任务与实现，复现并修复模型响应、周期状态、取消记账和 CLI 测试同步问题。第二轮复核响应解析与拒绝、L2 比较、调度与窗口、请求超时、草案合并、统计、会话退出、CLI 输出及写盘边界，核对关联回归和工作区门禁。
+- 任务与验收覆盖：本地 Seek `cb27b90d2979f5f840526100b28ade586d034df9`，`internal/skilldistill/`、`internal/skillcli/drafts.go`、`cmd/seek/main.go`、关联测试和 `docs/prd/feature-skill-distill.md`。见计划 [§4](../superpowers/plans/2026-12-18-m3-plan3-skilldistill.md#4-行为覆盖表) 及 [实施覆盖](../superpowers/plans/2026-12-18-m3-plan3-skilldistill.md#实施覆盖与本地验证)。秒级窗口、统计非空键和相似度展示已同步 [M3 阶段契约](../plans/m3-tui.md) 与 [M2 Schema](../m2-state-schema.md#52-statsjsonl)。TUI 手动入口与审阅交互由 Plan 5 验收。
+- 重写边界：无依赖、构建脚本、CI 或冻结资产变化。本机 PATH 未找到 `go` 或 `seek`。构建、验证和产品逻辑均无 Go 命令或本地 Seek 依赖。测试使用合成历史、回环模型、隔离环境及旧目录诱饵。产品入口为 `arbitrate`，自动路径只写周期、草案及本地统计，`--no-save` 下保持三目录不变。
+- 已解决 P0/P1
+  - **CR-01 · 上次已关闭**　锁定版 `skilldistill.go` 的 `stripCodeFence` 忽略结束围栏外的说明。首版仅剥离位于末尾的围栏，会把合法候选整批判错。已修正 `funnel.rs`，`parser_distinguishes_bad_payloads_and_bad_candidates` 覆盖围栏内外两种尾随文本，修正前失败、修正后通过。
+  - **CR-02 · P1**　Task 1、3、5。`skilldistill.go:280–295,770–795` 要求具名对象和字符串裁决。原实现可将位置数组读成候选或裁决，甚至把 `{"decision":{"ACCEPT":null}}` 当作通过。修正 [对象解析](../../crates/arbitrate-agent/src/skilldistill/mod.rs)、`funnel.rs` 和 [裁决解析](../../crates/arbitrate-agent/src/skilldistill/distiller.rs)。原先错误生成和强化草案的两条响应，现在由 `malformed_filter_shapes_never_authorize_a_draft` 验证仅记两次 L3 ERROR，草案为空。候选解析和裁决请求用例也在修复后通过。
+  - **CR-03 · P1**　Task 4、A1。原周期读取将 `[1,0,7]` 识别为有效版本，将悬空链接视为文件缺失，遇到 FIFO 可阻塞启动。[周期文件读取](../../crates/arbitrate-state/src/skill_distill_state.rs) 现在检查打开的文件类型和 JSON 对象形状，Unix 使用非阻塞、不跟随链接的打开方式，Windows 检查重解析点。数组和悬空链接已复现，修复后 7 项通过，含 Unix 链接和无写端 FIFO。Windows 分支仅静态核查。
+  - **CR-04 · P1**　Task 5、A2–A3。取消发生在构造提示词与发出请求之间时，原实现仍记 ERROR，截止时也可能发起请求。`distiller.rs` 在调用客户端前复查取消与时限，[批处理](../../crates/arbitrate-agent/src/skilldistill/batch.rs) 只为实际发出的请求记账。`stopped_before_dispatch_skips_request_and_telemetry` 修复前出现统计文件，修复后取消与已到期两种情况均无调用、无统计。`deadlines` 继续覆盖在途请求中断和 GC。
+  - **CR-05 · P1**　Task 8、E2。[CLI 回环测试](../../tests/cli_skilldistill.rs) 原先在等待 L4 时可能被共享 HTTP 替身的 5 秒超时提前放行。临时回环探针复现约 5 秒即收到前台答案。改用测试自身的条件变量和退出释放守卫，外层仍限时 15 秒。修复后 6 秒未收到答案，显式放行后收到正确答复。已移除耗时探针，保留并通过 6 项正式测试。
+- 未解决 P0/P1：无
+- 延后 P2：无
+- 本次未完成改动与清理情况：无
+- 验证结果：macOS arm64，Rust 1.90.0，以下检查均通过，退出码均为 0。
+  - Task 8 E4 所列定向测试按原命令执行。另执行 `cargo test --locked -p arbitrate-agent --lib skilldistill -- -q`。周期存储 7 项、skill_and_mgr 67 项、agent 模块 2 项、skilldistill 9 项、skilldistill_auto 21 项、会话及关联 hook 与记忆提炼 55 项、CLI 和 headless 36 项全部通过。计划实施覆盖表保留初次验收时的数字。
+  - `cargo fmt --check --all`、`cargo check --workspace --locked`、`cargo clippy --workspace --locked -- -D warnings`、`git diff --check` 均通过。默认及 `--all-features` 的 `dependency_graph` 各 9 项通过。
+  - `cargo test --workspace --locked -- -q` 主测试摘要合计 1467 通过、0 失败、7 项既有忽略。未重复计入 3 次升级和 6 次技能管理子进程结果。忽略项为升级辅助入口、fixture 清单和 Unicode 表生成、4 项手动在线测试。新增用例无忽略。
+- 本地代码评审结论：通过。实现未提交，Linux、macOS、Windows 原生 CI、归档、PR 与合并尚未执行。

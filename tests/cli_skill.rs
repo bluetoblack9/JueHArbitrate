@@ -25,7 +25,7 @@ impl Fixture {
     }
 
     fn skill(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+        support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
             .current_dir(&self.project)
             .env("SEEK_HOME", &self.user)
             .arg("skill")
@@ -351,10 +351,16 @@ fn skill_drafts_review_dispatch_and_collision() {
         );
     }
     assert!(success(fixture.skill(&["drafts", "show", "drafted"])).contains("Draft body"));
-    failure(
+    let output = failure(
         fixture.skill(&["drafts", "show", "corrupt"]),
         "draft SKILL.md no longer parses",
     );
+    assert!(output.contains("not a skill document"));
+    assert!(!output.contains("nearest installed skill"));
+    fs::write(draft.join(".distill.json"), "bad sidecar JSON").unwrap();
+    let output = success(fixture.skill(&["drafts", "show", "drafted"]));
+    assert!(output.contains("(no sidecar)"));
+    assert!(output.contains("nearest installed skill"));
     failure(
         fixture.skill(&["drafts", "approve", "--user", "--project", "drafted"]),
         "mutually exclusive",
@@ -395,4 +401,131 @@ fn skill_stats_rejects_invalid_earlier_repeated_durations() {
         fixture.skill(&["stats", "--idle=bogus", "--idle=1h"]),
         "invalid duration",
     );
+}
+
+#[test]
+fn draft_show_compares_the_first_visible_match_at_the_grey_threshold() {
+    let fixture = Fixture::new();
+    let inbox = fixture.user_skills().join(".drafts");
+    let draft = write_skill(&inbox, "same-name", "");
+    fs::write(
+        draft.join("SKILL.md"),
+        "---\nname: same-name\ndescription: abcde\n---\nfghijklmnopqrstu\n",
+    )
+    .unwrap();
+
+    for (root, name, description) in [
+        (fixture.project_skills(), "same-name", "abcde fgh"),
+        (fixture.project_skills(), "tied-skill", "abcde fgh"),
+        (fixture.user_skills(), "same-name", "abcde fghijklmnopqrstu"),
+    ] {
+        let dir = write_skill(&root, name, "");
+        fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n"),
+        )
+        .unwrap();
+    }
+    let roots = [&fixture.project, &fixture.user];
+    let before = roots.map(|root| support::snapshot_tree(root));
+    let out = success(fixture.skill(&["drafts", "show", "same-name"]));
+    assert!(
+        out.ends_with(concat!(
+            "\nnearest installed skill: same-name (similarity 0.35)\n",
+            "--- a/same-name vs draft same-name\n",
+            "+++ b/same-name vs draft same-name\n",
+            "@@ -1,1 +1,3 @@\n",
+            "-abcde fgh\n+abcde\n+\n+fghijklmnopqrstu\n\n"
+        )),
+        "{out}"
+    );
+    assert_eq!(roots.map(|root| support::snapshot_tree(root)), before);
+}
+
+#[test]
+fn draft_show_skips_diff_when_overlap_is_below_the_grey_threshold() {
+    let fixture = Fixture::new();
+    let inbox = fixture.user_skills().join(".drafts");
+    let draft = write_skill(&inbox, "drafted", "");
+    fs::write(
+        draft.join("SKILL.md"),
+        "---\nname: drafted\ndescription: 壱弐参肆伍陸漆捌玖拾\n---\n",
+    )
+    .unwrap();
+    let out = success(fixture.skill(&["drafts", "show", "drafted"]));
+    assert!(
+        out.ends_with("\nnearest installed skill: none (no meaningful overlap)\n"),
+        "{out}"
+    );
+
+    let weak = write_skill(&fixture.user_skills(), "weak-overlap", "");
+    fs::write(
+        weak.join("SKILL.md"),
+        "---\nname: weak-overlap\ndescription: 壱弐参\n---\n",
+    )
+    .unwrap();
+    let out = success(fixture.skill(&["drafts", "show", "drafted"]));
+    assert!(
+        out.ends_with(
+            "\nnearest installed skill: none (best weak-overlap at 0.12, below the 0.35 grey-zone threshold)\n"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn draft_show_ranks_embedded_skills_without_an_installed_package() {
+    let fixture = Fixture::new();
+    let builtin = arbitrate_state::skill::parse(
+        include_bytes!("../assets/builtin-skills/plan-mode.md"),
+        "fixture",
+    )
+    .unwrap();
+    let draft = write_skill(&fixture.user_skills().join(".drafts"), "drafted", "");
+    fs::write(
+        draft.join("SKILL.md"),
+        format!(
+            "---\nname: drafted\ndescription: {}\n---\n",
+            serde_json::to_string(&builtin.description).unwrap()
+        ),
+    )
+    .unwrap();
+    let output = success(fixture.skill(&["drafts", "show", "drafted"]));
+    assert!(
+        output.contains("\nnearest installed skill: plan-mode (similarity 1.00)\n"),
+        "{output}"
+    );
+}
+
+#[test]
+fn draft_show_limits_diff_cells_and_bytes_after_preserving_the_panel() {
+    let fixture = Fixture::new();
+    let markdown = |name: &str, body: &str| {
+        format!("---\nname: {name}\ndescription: abcdefghijklmnopqrstuvwxyz\n---\n{body}\n")
+    };
+    let installed = write_skill(&fixture.project_skills(), "installed", "").join("SKILL.md");
+    let draft = write_skill(&fixture.user_skills().join(".drafts"), "drafted", "").join("SKILL.md");
+    // Each text has a description, a separator, and 997 body lines. With
+    // the leading LCS row and column the matrix has exactly 1,000,000 cells.
+    let lines = "x\n".repeat(996);
+    fs::write(&installed, markdown("installed", &format!("{lines}y"))).unwrap();
+    fs::write(&draft, markdown("drafted", &format!("{lines}z"))).unwrap();
+    let output = success(fixture.skill(&["drafts", "show", "drafted"]));
+    assert!(output.ends_with("-y\n+z\n\n"));
+    fs::write(&draft, markdown("drafted", &format!("{lines}z\nw"))).unwrap();
+    let output = failure(
+        fixture.skill(&["drafts", "show", "drafted"]),
+        "drafts show: diff too large",
+    );
+    assert!(output.contains("nearest installed skill: installed (similarity "));
+    assert!(!output.contains("--- a/"));
+
+    // With only three lines, the byte budget is the applicable limit.
+    fs::write(&draft, markdown("drafted", &"x".repeat(1024 * 1024))).unwrap();
+    let output = failure(
+        fixture.skill(&["drafts", "show", "drafted"]),
+        "drafts show: diff too large",
+    );
+    assert!(output.contains("nearest installed skill: installed (similarity "));
+    assert!(!output.contains("--- a/"));
 }
