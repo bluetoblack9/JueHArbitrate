@@ -10,9 +10,11 @@ fn channel_and_versions() {
     for (current, tag, expected) in [
         ("arbitrate 0.1.0", "v0.1.0", false),
         ("v0.9.0 · ab+", "0.10.0", true),
+        ("1.0.0-rc.1", "v1.0.0-rc.2", true),
         ("1.0.0-rc.10", "v1.0.0-rc.2", true),
         ("1.0.0-rc.2", "v1.0.0", true),
         ("v1.0.0+debug", "1.0.0+release", false),
+        ("1.0.0+release", "v1.0.0+debug", false),
         ("2.0.0", "1.9.9", false),
     ] {
         assert_eq!(version::newer(current, tag), Ok(expected));
@@ -37,6 +39,37 @@ fn channel_and_versions() {
 }
 
 use arbitrate_tools::cancel::CancelSource;
+
+#[tokio::test]
+async fn dropped_install_future_cannot_replace_target_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("app");
+    std::fs::write(&target, b"original").unwrap();
+    let path = target.clone();
+    let mut candidate = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    candidate.write_all(b"new").unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (finished, done) = tokio::sync::oneshot::channel();
+    let mut pending = Box::pin(install_worker(CancelSource::new().1, move |cancel| {
+        started.send(()).unwrap();
+        wait.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        finished
+            .send(replace::install(candidate, &path, &cancel))
+            .unwrap();
+        Ok(3)
+    }));
+    tokio::select! {
+        result = &mut pending => panic!("installation unexpectedly finished: {result:?}"),
+        result = ready => result.unwrap(),
+    }
+    drop(pending);
+    release.send(()).unwrap();
+    assert_eq!(done.await.unwrap(), Err(UpgradeError::Cancelled));
+    assert_eq!(std::fs::read(target).unwrap(), b"original");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}
 
 #[tokio::test]
 async fn cache_replay_and_throttle() {
@@ -69,13 +102,22 @@ async fn cache_replay_and_throttle() {
     assert!(other.load().is_none());
     assert_eq!(
         other
-            .probe_with("1.0.0", false, cancel, || async {
+            .probe_with("1.0.0", false, cancel.clone(), || async {
                 Err(UpgradeError::Network("offline".into()))
             })
             .await,
         None
     );
     assert_eq!(other.load().unwrap().latest_tag, "");
+    // Fresh empty-tag negative cache suppresses subsequent probes within 24h.
+    assert_eq!(
+        other
+            .probe_with("1.0.0", false, cancel, || async {
+                panic!("throttled negative cache must not probe again")
+            })
+            .await,
+        None
+    );
 }
 
 #[test]
@@ -130,6 +172,22 @@ fn github_tokens_and_asset_paths() {
         ),
         (
             "https://token@github.com/demo/app/releases/download/v1.2.3+abc/name",
+            false,
+        ),
+        (
+            "https://github.com:8443/demo/app/releases/download/v1.2.3+abc/name",
+            false,
+        ),
+        (
+            "https://github.com/demo/app/releases/download/v1.2.3%2Fabc/name",
+            false,
+        ),
+        (
+            "https://github.com/demo/app/releases/download/v1.2.3%5Cabc/name",
+            false,
+        ),
+        (
+            "https://github.com/demo/app/releases/download/%2E/name",
             false,
         ),
     ] {
@@ -470,7 +528,107 @@ async fn check_and_run_use_one_release_request_and_separate_streams() {
             );
             assert_eq!(lines.len(), 2);
         }
-        assert_eq!(std::fs::read(path).unwrap(), b"old");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        if current == "0.1.0" {
+            // Also verify non-dry-run installation emits the installed progress line and writes target.
+            let install_lines = Arc::new(Mutex::new(Vec::new()));
+            let sink = install_lines.clone();
+            let (_live_server, mut live) = mock_release("linux", "x86_64", b"new");
+            live.current = current;
+            live.release = false;
+            live.target = Some(path.clone());
+            let live = live.with_progress(move |line| sink.lock().unwrap().push(line.to_owned()));
+            let (mut out2, mut err2) = (vec![], vec![]);
+            assert_eq!(
+                run_with_io(
+                    Request::Run(UpgradeRunOpts {
+                        dry_run: false,
+                        allow_dev: true,
+                    }),
+                    current,
+                    &live,
+                    CancelSource::new().1,
+                    &mut out2,
+                    &mut err2,
+                )
+                .await,
+                0
+            );
+            assert!(out2.is_empty() && err2.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            let recorded = install_lines.lock().unwrap();
+            assert!(
+                recorded.last().unwrap().starts_with(&format!(
+                    "upgrade: installed v1.2.3 at {} (",
+                    path.display()
+                )),
+                "got {recorded:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn startup_opt_out_and_cache_survive_restart() {
+    const CHILD: &str = "ARBITRATE_TEST_PROBE_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let (server, mut service) = mock_release("linux", "x86_64", b"unused");
+        let home = std::env::current_dir().unwrap().join("test-probe-cache");
+        service.cache = CheckCache::new(Some(home), "demo", "app", false);
+        let signal = CancelSource::new().1;
+        let tag = service.probe_on_start(signal.clone()).await;
+        let requests = || server.requests.lock().unwrap().len();
+        if mode == "disabled" {
+            assert_eq!(tag, None);
+            assert_eq!(requests(), 0);
+            assert_eq!(service.check(signal).await.unwrap().unwrap().tag, "v1.2.3");
+            assert_eq!(requests(), 1);
+        } else {
+            assert_eq!(tag.as_deref(), Some("v1.2.3"));
+            assert_eq!(requests(), usize::from(mode == "online"));
+        }
+        println!("probe assertions passed");
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("test-probe-cache");
+    let run = |mode: &str| {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .current_dir(root.path())
+            .args([
+                "--exact",
+                "upgrade::tests::startup_opt_out_and_cache_survive_restart",
+                "--nocapture",
+            ])
+            .env(CHILD, mode)
+            .env_remove("SEEK_NO_UPGRADE_CHECK");
+        if mode == "disabled" {
+            child.env("SEEK_NO_UPGRADE_CHECK", "0");
+        } else if mode == "online" {
+            child.env("SEEK_NO_UPGRADE_CHECK", "");
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{mode}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("probe assertions passed"));
+    };
+    run("disabled");
+    assert!(!home.exists());
+    run("online");
+    let path = home.join("upgrade-check.json");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let modified = path.metadata().unwrap().modified().unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    for mode in ["disabled", "restart"] {
+        run(mode);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
     }
 }
 
@@ -510,12 +668,19 @@ async fn startup_cache_recovers_and_explicit_check_ignores_it() {
     invalid.channel_repo = "wrong".into();
     assert!(port.save_check_cache(&invalid).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    for bytes in [b"broken".as_slice(),br#"{"schema_version":2,"channel_owner":"demo","channel_repo":"app","checked_at":2000000000,"latest_tag":"v2.0.0"}"#]{
-        std::fs::write(&path,bytes).unwrap();
-        assert!(port.load_check_cache().is_none());
-        assert_eq!(probe().await.as_deref(),Some("v1.2.3"));
+    for bytes in [
+        b"broken".as_slice(),
+        br#"{"schema_version":2,"channel_owner":"demo","channel_repo":"app","checked_at":2000000000,"latest_tag":"v2.0.0"}"#,
+        br#"{"schema_version":1,"channel_owner":"demo","channel_repo":"app","checked_at":"2026-12-17T00:00:00Z","latest_tag":"v2.0.0"}"#,
+        br#"{"schema_version":1,"channel_owner":"demo","checked_at":2000000000,"latest_tag":"v2.0.0"}"#,
+        r#"{"schema_version":1,"channel_owner":"demo","channel_repo":"app","checked_at":2000000000,"latest_tag":"v1.2.3 · hash"}"#.as_bytes(),
+        br#"{"schema_version":1,"channel_owner":"demo","channel_repo":"app","checked_at":2000000000,"latest_tag":"not-semver"}"#,
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        assert!(port.load_check_cache().is_none(), "expected invalid cache for {:?}", String::from_utf8_lossy(bytes));
+        assert_eq!(probe().await.as_deref(), Some("v1.2.3"));
     }
-    assert_eq!(server.requests.lock().unwrap().len(), 4);
+    assert_eq!(server.requests.lock().unwrap().len(), 8);
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     assert_eq!(probe().await.as_deref(), Some("v1.2.3"));
@@ -543,6 +708,79 @@ async fn probe_timeout_is_cached_but_parent_cancellation_is_not() {
         None
     );
     assert_eq!(cache.load().unwrap().latest_tag, "");
+    // Timeout negative cache suppresses the next probe within 24h.
+    assert_eq!(
+        cache
+            .probe_with("0.1.0", false, CancelSource::new().1, || async {
+                panic!("timed-out negative cache must suppress next probe")
+            })
+            .await,
+        None
+    );
+}
+
+#[test]
+fn asset_selection_rejects_wrong_product_version_extension_arch_and_checksums() {
+    let c = Channel::new("demo", "app").unwrap();
+    let make = |name: &str| asset::Asset {
+        name: name.into(),
+        browser_download_url: format!(
+            "https://github.com/demo/app/releases/download/v1.2.3/{name}"
+        ),
+        size: 10,
+    };
+    let sums = "arbitrate_1.2.3_checksums.txt";
+    let linux = "arbitrate_1.2.3_linux_amd64.tar.gz";
+    let win = "arbitrate_1.2.3_windows_amd64.zip";
+
+    for (os, arch, names) in [
+        // Wrong product name
+        (
+            "linux",
+            "x86_64",
+            vec!["seek_1.2.3_linux_amd64.tar.gz", sums],
+        ),
+        // Wrong version
+        (
+            "linux",
+            "x86_64",
+            vec!["arbitrate_1.2.4_linux_amd64.tar.gz", sums],
+        ),
+        // Wrong extensions (.tgz, .zip on Linux, .tar.gz on Windows)
+        (
+            "linux",
+            "x86_64",
+            vec!["arbitrate_1.2.3_linux_amd64.tgz", sums],
+        ),
+        (
+            "linux",
+            "x86_64",
+            vec!["arbitrate_1.2.3_linux_amd64.zip", sums],
+        ),
+        (
+            "windows",
+            "x86_64",
+            vec!["arbitrate_1.2.3_windows_amd64.tar.gz", sums],
+        ),
+        // Architecture alias (x86_64 instead of amd64)
+        (
+            "linux",
+            "x86_64",
+            vec!["arbitrate_1.2.3_linux_x86_64.tar.gz", sums],
+        ),
+        // Missing checksums asset
+        ("linux", "x86_64", vec![linux]),
+        ("windows", "x86_64", vec![win]),
+        // Duplicate archive or duplicate checksums asset
+        ("linux", "x86_64", vec![linux, linux, sums]),
+        ("linux", "x86_64", vec![linux, sums, sums]),
+    ] {
+        let assets: Vec<_> = names.iter().map(|n| make(n)).collect();
+        assert!(
+            asset::select(&c, "1.2.3", os, arch, &assets).is_err(),
+            "unexpectedly selected asset for {os}/{arch}: {names:?}"
+        );
+    }
 }
 
 #[test]
@@ -560,11 +798,30 @@ fn display_sizes_and_unknown_platform() {
 
 #[test]
 fn release_identity_is_compiled_into_the_binary() {
-    assert_eq!(
-        IS_RELEASE_BUILD,
-        option_env!("ARBITRATE_RELEASE_BUILD") == Some("1")
-    );
+    const CHILD: &str = "ARBITRATE_TEST_RELEASE_ID_CHILD";
+    let compiled = option_env!("ARBITRATE_RELEASE_BUILD") == Some("1");
+    assert_eq!(IS_RELEASE_BUILD, compiled);
     assert_eq!(Upgrader::new(false).is_dev_build(), !IS_RELEASE_BUILD);
+    if std::env::var_os(CHILD).is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    for runtime_val in ["1", "0", ""] {
+        let status = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "upgrade::tests::release_identity_is_compiled_into_the_binary",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("ARBITRATE_RELEASE_BUILD", runtime_val)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "runtime ARBITRATE_RELEASE_BUILD={runtime_val:?} altered compiled identity"
+        );
+    }
 }
 
 #[tokio::test]

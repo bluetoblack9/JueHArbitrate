@@ -8,7 +8,8 @@ use std::future::Future;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, sink};
 use tokio::process::Command;
@@ -206,26 +207,76 @@ pub async fn grab(ctx: &CancelSignal, options: GrabOptions) -> Result<PathBuf, G
     let output = commands.first().ok_or(GrabError::ErrNoGrabber)?.1;
     let deadline = Instant::now() + BUDGET;
     let signal = ctx.clone();
-    let (path, file) = tokio::task::spawn_blocking(move || -> Result<_, GrabError> {
-        check_cancel(&signal)?;
+    // A queued blocking job can outlive its caller. Claim it before touching the
+    // filesystem, or let cancellation withdraw it without waiting for a free slot.
+    let claimed = Arc::new(AtomicBool::new(false));
+    let worker = claimed.clone();
+    let mut prepare = tokio::task::spawn_blocking(move || -> Result<_, GrabError> {
+        if worker.swap(true, Ordering::AcqRel) {
+            return Err(GrabError::Cancelled);
+        }
+        let check = || {
+            check_cancel(&signal)?;
+            if Instant::now() >= deadline {
+                return Err(GrabError::ErrNoImage);
+            }
+            Ok(())
+        };
+        check()?;
         let dir = output_directory(&options)?;
-        check_cancel(&signal)?;
-        collect_stale(&dir, SystemTime::now());
-        check_cancel(&signal)?;
+        check()?;
+        collect_stale(&dir, SystemTime::now(), check)?;
+        check()?;
         Ok(allocate(&dir, output)?)
-    })
-    .await
-    .map_err(io::Error::other)??;
+    });
+    struct WithdrawOnDrop {
+        claimed: Arc<AtomicBool>,
+        abort: tokio::task::AbortHandle,
+        armed: bool,
+    }
+    impl Drop for WithdrawOnDrop {
+        fn drop(&mut self) {
+            if self.armed && !self.claimed.swap(true, Ordering::AcqRel) {
+                self.abort.abort();
+            }
+        }
+    }
+    let mut withdraw = WithdrawOnDrop {
+        claimed: claimed.clone(),
+        abort: prepare.abort_handle(),
+        armed: true,
+    };
+    let prepared = tokio::select! {
+        biased;
+        () = ctx.cancelled() => Err(GrabError::Cancelled),
+        () = tokio::time::sleep_until(deadline) => Err(GrabError::ErrNoImage),
+        result = &mut prepare => Ok(result.map_err(io::Error::other)??),
+    };
+    withdraw.armed = false;
+    let (path, file) = match prepared {
+        Ok(pair) => pair,
+        Err(reason) => {
+            if claimed.swap(true, Ordering::AcqRel) {
+                // Already running: join before returning so its path guard is dropped.
+                let _ = prepare.await;
+            } else {
+                prepare.abort();
+            }
+            return Err(reason);
+        }
+    };
     let commands = commands
         .iter()
         .map(|(argv, output)| image_command(argv, *output, &path.0, file.as_ref()))
         .collect::<io::Result<Vec<_>>>()?;
     drop(file);
     execute_candidates(commands, |command| run(command, ctx, deadline, false)).await?;
-    check_cancel(ctx)?;
-    let meta = tokio::fs::symlink_metadata(&path.0)
-        .await
-        .map_err(|_| GrabError::ErrNoImage)?;
+    let meta = tokio::select! {
+        biased;
+        () = ctx.cancelled() => return Err(GrabError::Cancelled),
+        () = tokio::time::sleep_until(deadline) => return Err(GrabError::ErrNoImage),
+        result = tokio::fs::symlink_metadata(&path.0) => result.map_err(|_| GrabError::ErrNoImage)?,
+    };
     check_cancel(ctx)?;
     if !meta.file_type().is_file() || meta.len() == 0 {
         return Err(GrabError::ErrNoImage);
@@ -370,8 +421,10 @@ async fn run(
 
 fn output_directory(options: &GrabOptions) -> Result<PathBuf, GrabError> {
     if !options.no_save && !options.cache_dir.as_os_str().is_empty() {
-        let dir = std::path::absolute(options.cache_dir.join("clipboard"))?;
-        if fs::create_dir_all(&dir).is_ok() {
+        let root = std::path::absolute(&options.cache_dir)?;
+        let dir = root.join("clipboard");
+        // GC may remove stale captures. Never follow a redirected cache leaf.
+        if secure_leaf(&root, &dir).is_ok() {
             return Ok(dir);
         }
     }
@@ -385,7 +438,7 @@ fn output_directory(options: &GrabOptions) -> Result<PathBuf, GrabError> {
             return Err(GrabError::ErrNoImage);
         }
     }
-    secure_temp_leaf(&root, &dir)?;
+    secure_leaf(&root, &dir)?;
     Ok(dir)
 }
 
@@ -423,20 +476,29 @@ fn canonical_missing(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn contains(path: &Path, prefix: &Path) -> bool {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         let mut path = path.components();
-        prefix.components().all(|part| {
-            path.next()
-                .is_some_and(|next| windows_component_eq(next, part))
-        })
+        prefix
+            .components()
+            .all(|part| path.next().is_some_and(|next| component_eq(next, part)))
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     path.starts_with(prefix)
 }
 
+// Canonicalization cannot resolve case aliases of missing components. Conservatively
+// protect both spellings on macOS, including on case-sensitive volumes.
+#[cfg(target_os = "macos")]
+fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
+    arbitrate_core::pathop::equal_fold_simple(
+        &a.as_os_str().to_string_lossy(),
+        &b.as_os_str().to_string_lossy(),
+    )
+}
+
 #[cfg(windows)]
-fn windows_component_eq(a: Component<'_>, b: Component<'_>) -> bool {
+fn component_eq(a: Component<'_>, b: Component<'_>) -> bool {
     use arbitrate_core::pathop::equal_fold_simple;
     use std::ffi::OsStr;
     use std::path::Prefix;
@@ -463,7 +525,7 @@ fn windows_component_eq(a: Component<'_>, b: Component<'_>) -> bool {
     eq(a.as_os_str(), b.as_os_str())
 }
 
-fn secure_temp_leaf(root: &Path, dir: &Path) -> io::Result<()> {
+fn secure_leaf(root: &Path, dir: &Path) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -494,7 +556,7 @@ fn secure_temp_leaf(root: &Path, dir: &Path) -> io::Result<()> {
     if !meta.file_type().is_dir() || reparse {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "clipboard temporary path is not a plain directory",
+            "clipboard path is not a plain directory",
         ));
     }
     #[cfg(unix)]
@@ -503,18 +565,23 @@ fn secure_temp_leaf(root: &Path, dir: &Path) -> io::Result<()> {
         if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "clipboard temporary directory is not private",
+                "clipboard directory is not private",
             ));
         }
     }
     Ok(())
 }
 
-fn collect_stale(dir: &Path, now: SystemTime) {
+fn collect_stale(
+    dir: &Path,
+    now: SystemTime,
+    check: impl Fn() -> Result<(), GrabError>,
+) -> Result<(), GrabError> {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
     for entry in entries.flatten() {
+        check()?;
         let name = entry.file_name();
         let bytes = name.as_encoded_bytes();
         if !bytes.starts_with(b"clip-") || !bytes.ends_with(b".png") {
@@ -529,9 +596,11 @@ fn collect_stale(dir: &Path, now: SystemTime) {
                 .modified()
                 .is_ok_and(|modified| now.duration_since(modified).is_ok_and(|age| age > MAX_AGE))
         {
+            check()?;
             let _ = fs::remove_file(path);
         }
     }
+    Ok(())
 }
 
 struct OutputPath(PathBuf);
@@ -756,7 +825,12 @@ mod tests {
             .unwrap()
             .modified()
             .unwrap();
-        collect_stale(&root.0, edge + MAX_AGE);
+        assert!(matches!(
+            collect_stale(&root.0, edge + MAX_AGE, || Err(GrabError::Cancelled)),
+            Err(GrabError::Cancelled)
+        ));
+        assert!(root.0.join("clip-old.png").exists());
+        collect_stale(&root.0, edge + MAX_AGE, || Ok(())).unwrap();
         assert!(!root.0.join("clip-old.png").exists());
         for name in ["clip-edge.png", "clip-new.png", "other.png", "clip-dir.png"] {
             assert!(root.0.join(name).exists());
@@ -795,13 +869,13 @@ mod tests {
         fs::create_dir(&leaf).unwrap();
         fs::set_permissions(&leaf, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
-            secure_temp_leaf(&root.0, &leaf).unwrap_err().kind(),
+            secure_leaf(&root.0, &leaf).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
         fs::remove_dir(&leaf).unwrap();
         symlink(&root.0, &leaf).unwrap();
         assert_eq!(
-            secure_temp_leaf(&root.0, &leaf).unwrap_err().kind(),
+            secure_leaf(&root.0, &leaf).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
     }

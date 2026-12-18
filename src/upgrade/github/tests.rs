@@ -338,7 +338,14 @@ async fn interrupted_archive_keeps_staging_directory_empty() {
         server
     });
     let result = github
-        .download(dir.path(), &channel(), tag, &asset, &sums)
+        .download(
+            dir.path(),
+            &channel(),
+            tag,
+            &asset,
+            &sums,
+            &arbitrate_tools::cancel::CancelSource::new().1,
+        )
         .await;
     assert!(
         matches!(result, Err(UpgradeError::Network(_))),
@@ -437,4 +444,152 @@ async fn cancelling_during_archive_download_cleans_staging() {
     assert!(matches!(result, Err(UpgradeError::Cancelled)));
     assert_eq!(std::fs::read(target).unwrap(), b"original");
     assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn release_rejects_draft_or_prerelease_and_accepts_null_body_or_assets() {
+    for (payload, expect_ok) in [
+        (r#"{"tag_name":"v1.2.3","draft":true}"#, false),
+        (r#"{"tag_name":"v1.2.3","prerelease":true}"#, false),
+        (r#"{"tag_name":"v1.2.3","body":null,"assets":null}"#, true),
+        (r#"{"tag_name":"v1.2.3"}"#, true),
+    ] {
+        let server = Loopback::bind();
+        let github = Github::local(&server.base);
+        let body = payload.to_owned();
+        let worker = thread::spawn(move || {
+            let (stream, request) = server.receive();
+            api_headers(&request);
+            respond(stream, "200 OK", "", &body);
+            server
+        });
+        let result = github.latest(&channel()).await;
+        worker.join().unwrap().assert_idle();
+        if expect_ok {
+            let Ok(rel) = result else {
+                panic!("expected valid stable release for {payload}");
+            };
+            assert_eq!(rel.tag_name, "v1.2.3");
+            assert!(rel.body.is_none());
+            assert!(rel.assets.is_none());
+        } else {
+            let Err(err) = result else {
+                panic!("expected rejection for {payload}");
+            };
+            assert!(
+                matches!(err, UpgradeError::Verification(_)),
+                "{payload}: {err:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn redirect_limits_same_host_repo_hop_and_invalid_initial_url() {
+    // 1. Direct hop-1 redirect on the same host to a different repository strips Bearer auth.
+    let server = Loopback::bind();
+    let github = Github::local(&server.base);
+    let url = Url::parse(&format!(
+        "{}/fixture-owner/fixture-repo/releases/download/v1.2.3/arbitrate_1.2.3_linux_amd64.tar.gz",
+        server.base
+    ))
+    .unwrap();
+    let other_repo = format!(
+        "{}/fixture-owner/other-repo/releases/download/v1.2.3/arbitrate_1.2.3_linux_amd64.tar.gz",
+        server.base
+    );
+    let worker = thread::spawn(move || {
+        let (stream, request) = server.receive();
+        assert!(request.contains("\r\nauthorization: bearer fixture-token\r\n"));
+        respond(
+            stream,
+            "302 Found",
+            &format!("Location: {other_repo}\r\n"),
+            "",
+        );
+        let (stream, request) = server.receive();
+        assert!(
+            !request.contains("authorization:"),
+            "same-host different-repo redirect must strip auth"
+        );
+        respond(stream, "200 OK", "", "ok");
+        server
+    });
+    let resp = github.get(url, false).await.unwrap();
+    assert_eq!(resp.text().await.unwrap(), "ok");
+    worker.join().unwrap().assert_idle();
+
+    // 2. Exceeding the 10-redirect hop cap fails cleanly without looping forever.
+    let server = Loopback::bind();
+    let github = Github::local(&server.base);
+    let base = server.base.clone();
+    let url = Url::parse(&format!("{base}/hop/0")).unwrap();
+    let worker = thread::spawn(move || {
+        for i in 0..=10 {
+            let (stream, _) = server.receive();
+            let next = format!("{base}/hop/{}", i + 1);
+            respond(stream, "302 Found", &format!("Location: {next}\r\n"), "");
+        }
+        server
+    });
+    let err = github.get(url, false).await.unwrap_err();
+    assert!(matches!(err, UpgradeError::Verification(_)), "{err:?}");
+    worker.join().unwrap().assert_idle();
+
+    // 3. Invalid initial download URL fails before any HTTP connection is opened.
+    let server = Loopback::bind();
+    let github = Github::local(&server.base);
+    let dir = tempfile::tempdir().unwrap();
+    let bad_asset = Asset {
+        name: "arbitrate_1.2.3_linux_amd64.tar.gz".into(),
+        browser_download_url: format!(
+            "{}/other-owner/fixture-repo/releases/download/v1.2.3/arbitrate_1.2.3_linux_amd64.tar.gz",
+            server.base
+        ),
+        size: 3,
+    };
+    let good_sums = Asset {
+        name: "arbitrate_1.2.3_checksums.txt".into(),
+        browser_download_url: format!(
+            "{}/fixture-owner/fixture-repo/releases/download/v1.2.3/arbitrate_1.2.3_checksums.txt",
+            server.base
+        ),
+        size: 0,
+    };
+    let err = github
+        .download(
+            dir.path(),
+            &channel(),
+            "v1.2.3",
+            &bad_asset,
+            &good_sums,
+            &arbitrate_tools::cancel::CancelSource::new().1,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, UpgradeError::Verification(_)), "{err:?}");
+    server.assert_idle();
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn expired_total_deadline_stops_redirect_before_next_hop() {
+    let server = Loopback::bind();
+    let mut github = Github::local(&server.base);
+    github.total = Duration::from_millis(80);
+    github.headers = Duration::from_secs(2);
+    let base = server.base.clone();
+    let url = Url::parse(&format!("{base}/slow-hop")).unwrap();
+    let worker = thread::spawn(move || {
+        let (stream, _) = server.receive();
+        thread::sleep(Duration::from_millis(120));
+        let _ = write!(
+            &stream,
+            "HTTP/1.1 302 Found\r\nConnection: close\r\nContent-Length: 0\r\nLocation: {base}/never-called\r\n\r\n"
+        );
+        server
+    });
+    let err = github.get(url, false).await.unwrap_err();
+    assert!(matches!(err, UpgradeError::Network(_)), "{err:?}");
+    worker.join().unwrap().assert_idle();
 }

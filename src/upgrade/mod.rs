@@ -165,21 +165,19 @@ impl Upgrader {
             asset.name,
             human_bytes(asset.size)
         ));
-        let archive = tokio::select! {
-            biased;
-            _=cancel.cancelled()=>return Err(UpgradeError::Cancelled),
-            result=self.http.download(&dir,c,&tag,asset,selection.checksum)=>result?,
-        };
+        let archive = self
+            .http
+            .download(&dir, c, &tag, asset, selection.checksum, &cancel)
+            .await?;
         let binary = selection.binary.to_owned();
         let zip = selection.zip;
         let path = target.clone();
         // Once a worker owns the candidate, wait for cleanup or rollback even on cancellation.
-        let size = tokio::task::spawn_blocking(move || {
+        let size = install_worker(cancel, move |cancel| {
             if cancel.is_cancelled() {
                 return Err(UpgradeError::Cancelled);
             }
-            let file = archive
-                .reopen()
+            let file = std::fs::File::open(&archive)
                 .map_err(|e| replace::permission(e, "open archive", &dir))?;
             let candidate = archive::extract(file, &dir, &binary, zip)?;
             archive
@@ -202,8 +200,7 @@ impl Upgrader {
             }
             Ok::<_, UpgradeError>(size)
         })
-        .await
-        .map_err(|e| UpgradeError::Other(e.to_string()))??;
+        .await?;
         if opts.dry_run {
             self.notify(format!(
                 "upgrade: dry-run OK — checksum verified, would install {tag}"
@@ -218,6 +215,25 @@ impl Upgrader {
             Ok(UpgradeOutcome::Upgraded { from, to: tag })
         }
     }
+}
+
+async fn install_worker(
+    cancel: CancelSignal,
+    work: impl FnOnce(CancelSignal) -> Result<u64, UpgradeError> + Send + 'static,
+) -> Result<u64, UpgradeError> {
+    // Dropping a JoinHandle detaches a blocking worker. Withdraw its permission
+    // to install if the caller disappears before the final cancellation check.
+    struct CancelOnDrop(arbitrate_tools::cancel::CancelSource);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let (source, cancel) = cancel.child();
+    let _guard = CancelOnDrop(source);
+    tokio::task::spawn_blocking(move || work(cancel))
+        .await
+        .map_err(|e| UpgradeError::Other(e.to_string()))?
 }
 
 impl UpgradeService for Upgrader {

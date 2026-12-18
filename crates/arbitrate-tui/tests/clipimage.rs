@@ -175,3 +175,93 @@ async fn unavailable_cache_falls_back_to_app_directory() {
             .join("arbitrate-clipboard")
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn linked_cache_leaf_never_collects_or_writes_to_its_target() {
+    use std::fs;
+    let root = TestDir::new();
+    let (_source, signal) = CancelSource::new();
+    let mut options = options(&root.0, "image");
+    let outside = root.0.join("unrelated");
+    fs::create_dir(&outside).unwrap();
+    let keep = outside.join("clip-old.png");
+    fs::write(&keep, b"unrelated image").unwrap();
+    fs::File::open(&keep)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    fs::create_dir(&options.cache_dir).unwrap();
+    std::os::unix::fs::symlink(&outside, options.cache_dir.join("clipboard")).unwrap();
+    let temp = root.0.join("temp");
+    options.temp_root = Some(temp.clone());
+    let result = grab(&signal, options).await;
+    assert_eq!(fs::read(keep).unwrap(), b"unrelated image");
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+    assert_eq!(
+        result.unwrap().parent().unwrap(),
+        temp.canonicalize().unwrap().join("arbitrate-clipboard")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn no_save_rejects_case_alias_before_creating_the_leaf() {
+    let root = TestDir::new();
+    let (_source, signal) = CancelSource::new();
+    let mut options = options(&root.0, "image");
+    let temp = root.0.join("absent");
+    options.no_save = true;
+    options.temp_root = Some(temp.clone());
+    options.protected_dirs = vec![temp.join("ARBITRATE-CLIPBOARD")];
+    assert!(matches!(
+        grab(&signal, options).await,
+        Err(GrabError::ErrNoImage)
+    ));
+    assert!(!temp.exists());
+}
+
+#[test]
+fn cancelling_queued_preparation_does_not_wait_for_the_blocking_pool() {
+    let root = TestDir::new();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let occupied = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        });
+        ready.await.unwrap();
+        let (source, signal) = CancelSource::new();
+        let cache = root.0.join("cache");
+        let queued = grab(
+            &signal,
+            GrabOptions {
+                command: vec!["absent-test-command".into()],
+                cache_dir: cache.clone(),
+                ..GrabOptions::default()
+            },
+        );
+        tokio::pin!(queued);
+        tokio::select! {
+            biased;
+            result = &mut queued => panic!("unexpected early result: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        source.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(1), queued).await;
+        drop(release);
+        occupied.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert!(
+            matches!(result, Ok(Err(GrabError::Cancelled))),
+            "{result:?}"
+        );
+        assert!(!cache.exists());
+    });
+}

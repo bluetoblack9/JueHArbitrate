@@ -1,5 +1,6 @@
 //! Release API and asset transport. Never use reqwest's implicit redirect policy.
 use super::{Channel, UpgradeError, asset::Asset, checksum, replace::permission};
+use arbitrate_tools::cancel::CancelSignal;
 use reqwest::{Client, Response, Url, header};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -124,10 +125,13 @@ impl Github {
             if !visited.insert(url.clone()) {
                 return Err(invalid());
             }
-            let mut request = self
-                .client()?
-                .get(url.clone())
-                .timeout(deadline.saturating_duration_since(Instant::now()));
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(UpgradeError::Network("request timed out".into()));
+            };
+            let mut request = self.client()?.get(url.clone()).timeout(remaining);
             if api {
                 request = request
                     .header(header::ACCEPT, "application/vnd.github+json")
@@ -136,7 +140,7 @@ impl Github {
             if let Some(t) = auth {
                 request = request.bearer_auth(t);
             }
-            let mut response = timeout(self.headers, request.send())
+            let mut response = timeout(self.headers.min(remaining), request.send())
                 .await
                 .map_err(|_| UpgradeError::Network("response headers timed out".into()))?
                 .map_err(transport)?;
@@ -168,7 +172,7 @@ impl Github {
             let detail = match status.as_u16() {
                 404 if api => format!("no releases published for {} yet", url.path()),
                 403 if api => "rate-limited or authentication required".to_string(),
-                _ => {
+                _ if api && auth.is_none() => {
                     let mut body = Vec::new();
                     while body.len() < 512
                         && let Some(chunk) = response.chunk().await.map_err(transport)?
@@ -176,12 +180,13 @@ impl Github {
                         body.extend_from_slice(&chunk[..chunk.len().min(512 - body.len())]);
                     }
                     let text = String::from_utf8_lossy(&body);
-                    if auth.is_some() || !api || text.contains('?') || text.contains("://") {
+                    if text.contains('?') || text.contains("://") {
                         String::new()
                     } else {
                         text.chars().filter(|c| !c.is_control()).collect()
                     }
                 }
+                _ => String::new(),
             };
             return Err(UpgradeError::Network(format!("HTTP {status} {detail}")));
         }
@@ -215,26 +220,58 @@ impl Github {
         tag: &str,
         asset: &Asset,
         sums: &Asset,
-    ) -> Result<tempfile::NamedTempFile, UpgradeError> {
+        cancel: &CancelSignal,
+    ) -> Result<tempfile::TempPath, UpgradeError> {
+        if cancel.is_cancelled() {
+            return Err(UpgradeError::Cancelled);
+        }
         let url = self.asset_url(c, &asset.browser_download_url, tag, &asset.name)?;
         let checks = self.asset_url(c, &sums.browser_download_url, tag, &sums.name)?;
-        let mut resp = self.get(checks, false).await?;
+        let mut resp = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(UpgradeError::Cancelled),
+            result = self.get(checks, false) => result?,
+        };
         let mut parser = checksum::Checksums::new(&asset.name);
-        while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(UpgradeError::Cancelled),
+                next = resp.chunk() => next.map_err(transport)?,
+            };
+            let Some(chunk) = chunk else { break };
             parser.push(&chunk)?;
         }
         let expected = parser.finish()?;
-        let mut resp = self.get(url, false).await?;
+        let mut resp = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(UpgradeError::Cancelled),
+            result = self.get(url, false) => result?,
+        };
         let io = |e| permission(e, "stage archive in", dir);
-        let temp = tempfile::Builder::new()
+        let (std_file, temp_path) = tempfile::Builder::new()
             .prefix(".arbitrate-asset-")
             .tempfile_in(dir)
-            .map_err(io)?;
-        let mut file = tokio::fs::File::from_std(temp.reopen().map_err(io)?);
+            .map_err(io)?
+            .into_parts();
+        let mut file = tokio::fs::File::from_std(std_file);
         let mut hash = Sha256::new();
         let mut size = 0;
-        while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    drop(file);
+                    return Err(UpgradeError::Cancelled);
+                }
+                next = resp.chunk() => next.map_err(transport)?,
+            };
+            let Some(chunk) = chunk else { break };
             file.write_all(&chunk).await.map_err(io)?;
+            if cancel.is_cancelled() {
+                drop(file);
+                return Err(UpgradeError::Cancelled);
+            }
             hash.update(&chunk);
             size += chunk.len() as u64;
         }
@@ -247,7 +284,7 @@ impl Github {
         if asset.size > 0 && asset.size != size {
             return Err(UpgradeError::Verification("archive size mismatch".into()));
         }
-        Ok(temp)
+        Ok(temp_path)
     }
 }
 

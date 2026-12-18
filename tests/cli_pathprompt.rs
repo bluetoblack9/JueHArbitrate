@@ -244,8 +244,15 @@ fn either_existing_path_entry_marks_done_without_prompting() {
 #[test]
 fn confirmation_updates_path_without_broadcast_and_preserves_wizard_config() {
     let root = TempRoot::new("pathprompt-confirm");
-    for concurrent in [false, true] {
-        let path = root.path.join(format!("{concurrent}.json"));
+    for (idx, (concurrent, reply)) in [
+        (false, b"YeS\n".as_slice()),
+        (true, b"y\r\n".as_slice()),
+        (false, b"  y  \r\n".as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = root.path.join(format!("{idx}-{concurrent}.json"));
         std::fs::write(&path, br#"{"default_provider":"fixture","providers":{"fixture":{"api_key":"synthetic-key"}}}"#).unwrap();
         let mut expected = config::load_from(&path).unwrap();
         assert_eq!(expected.providers["fixture"].api_key, "synthetic-key");
@@ -262,7 +269,7 @@ fn confirmation_updates_path_without_broadcast_and_preserves_wizard_config() {
             config_path: &path,
             executable_dir: Some(DIR),
         };
-        let (result, output) = invoke(options, b"YeS\n", &mut backend);
+        let (result, output) = invoke(options, reply, &mut backend);
         result.unwrap();
         assert!(output.contains("arbitrate") && output.contains("[Y/n]"));
         assert!(output.contains("Restart your terminal"));
@@ -307,7 +314,7 @@ fn only_a_successfully_scanned_reply_marks_done() {
         executable_dir: Some(DIR),
     };
     let mut backend = Backend::default();
-    for answer in [b"\n".as_slice(), b"", b"yes please\n"] {
+    for answer in [b"\n".as_slice(), b"\r\n", b"", b"yes please\n", b"y n\r\n"] {
         let (result, output) = invoke(options, answer, &mut backend);
         result.unwrap();
         assert!(output.contains("[Y/n]"));
