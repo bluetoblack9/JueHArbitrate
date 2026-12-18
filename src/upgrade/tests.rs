@@ -377,6 +377,45 @@ fn fixture(os: &'static str, arch: &'static str, bytes: &[u8], fault: Fault) -> 
 }
 
 #[tokio::test]
+async fn extraction_reads_only_the_verified_download() {
+    let (_server, service) = mock_release("linux", "x86_64", b"verified");
+    let dir = tempfile::tempdir().unwrap();
+    let channel = service.channel.as_ref().unwrap();
+    let release = service.http.latest(channel).await.unwrap();
+    let selected = asset::select(
+        channel,
+        "1.2.3",
+        "linux",
+        "x86_64",
+        release.assets.as_ref().unwrap(),
+    )
+    .unwrap();
+    let archive = service
+        .http
+        .download(
+            dir.path(),
+            channel,
+            &release.tag_name,
+            selected.archive,
+            selected.checksum,
+            &CancelSource::new().1,
+        )
+        .await
+        .unwrap();
+
+    // The worker must consume the verified handle even if other archives
+    // appear in the staging directory before extraction.
+    #[cfg(unix)]
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    let path = dir.path().join(".arbitrate-asset-other");
+    let other = package(false, b"unverified", Fault::None);
+    std::fs::write(&path, &other).unwrap();
+    let candidate = archive::extract(archive, dir.path(), selected.binary, selected.zip).unwrap();
+    assert_eq!(std::fs::read(candidate.path()).unwrap(), b"verified");
+    assert_eq!(std::fs::read(path).unwrap(), other);
+}
+
+#[tokio::test]
 async fn all_six_archives_are_verified_without_installing() {
     for os in ["macos", "linux", "windows"] {
         for arch in ["aarch64", "x86_64"] {

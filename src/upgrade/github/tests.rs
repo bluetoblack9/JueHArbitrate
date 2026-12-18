@@ -412,21 +412,10 @@ async fn cancelling_during_archive_download_cleans_staging() {
     });
     let (source, signal) = CancelSource::new();
     let cancel_after_staging = async {
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if dir.path().read_dir().unwrap().flatten().any(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".arbitrate-asset-")
-                }) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+        // Wait for a real write even when the staging file has no pathname.
+        timeout(Duration::from_secs(5), upgrade.http.staged.notified())
+            .await
+            .unwrap();
         source.cancel();
     };
     let (result, ()) = tokio::join!(

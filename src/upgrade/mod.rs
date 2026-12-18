@@ -177,12 +177,7 @@ impl Upgrader {
             if cancel.is_cancelled() {
                 return Err(UpgradeError::Cancelled);
             }
-            let file = std::fs::File::open(&archive)
-                .map_err(|e| replace::permission(e, "open archive", &dir))?;
-            let candidate = archive::extract(file, &dir, &binary, zip)?;
-            archive
-                .close()
-                .map_err(|e| replace::permission(e, "remove archive", &dir))?;
+            let candidate = archive::extract(archive, &dir, &binary, zip)?;
             if cancel.is_cancelled() {
                 return Err(UpgradeError::Cancelled);
             }

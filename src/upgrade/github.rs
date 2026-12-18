@@ -6,7 +6,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::OnceLock, time::Duration};
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncSeekExt, AsyncWriteExt},
     time::{Instant, timeout},
 };
 
@@ -37,6 +37,8 @@ pub(super) struct Github {
     auth: Option<String>,
     pub total: Duration,
     pub headers: Duration,
+    #[cfg(test)]
+    staged: tokio::sync::Notify,
 }
 
 impl Default for Github {
@@ -51,6 +53,8 @@ impl Default for Github {
             ),
             total: Duration::from_secs(120),
             headers: Duration::from_secs(30),
+            #[cfg(test)]
+            staged: tokio::sync::Notify::new(),
         }
     }
 }
@@ -221,7 +225,7 @@ impl Github {
         asset: &Asset,
         sums: &Asset,
         cancel: &CancelSignal,
-    ) -> Result<tempfile::TempPath, UpgradeError> {
+    ) -> Result<std::fs::File, UpgradeError> {
         if cancel.is_cancelled() {
             return Err(UpgradeError::Cancelled);
         }
@@ -249,42 +253,45 @@ impl Github {
             result = self.get(url, false) => result?,
         };
         let io = |e| permission(e, "stage archive in", dir);
-        let (std_file, temp_path) = tempfile::Builder::new()
-            .prefix(".arbitrate-asset-")
-            .tempfile_in(dir)
-            .map_err(io)?
-            .into_parts();
+        // A pathname could resolve to different bytes when extraction starts.
+        // Keep this same file open until the worker finishes reading it.
+        let std_file = tempfile::tempfile_in(dir).map_err(io)?;
         let mut file = tokio::fs::File::from_std(std_file);
         let mut hash = Sha256::new();
         let mut size = 0;
-        loop {
+        let received = loop {
             let chunk = tokio::select! {
                 biased;
-                () = cancel.cancelled() => {
-                    drop(file);
-                    return Err(UpgradeError::Cancelled);
-                }
-                next = resp.chunk() => next.map_err(transport)?,
+                () = cancel.cancelled() => break Err(UpgradeError::Cancelled),
+                next = resp.chunk() => match next {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => break Ok(()),
+                    Err(err) => break Err(transport(err)),
+                },
             };
-            let Some(chunk) = chunk else { break };
             file.write_all(&chunk).await.map_err(io)?;
+            #[cfg(test)]
+            self.staged.notify_one();
             if cancel.is_cancelled() {
-                drop(file);
-                return Err(UpgradeError::Cancelled);
+                break Err(UpgradeError::Cancelled);
             }
             hash.update(&chunk);
             size += chunk.len() as u64;
-        }
-        file.flush().await.map_err(io)?;
+        };
+        // Drain any outstanding blocking write before returning a cancellation
+        // or transport error so the last handle cannot outlive this operation.
+        let flushed = file.flush().await;
+        received?;
+        flushed.map_err(io)?;
         file.sync_all().await.map_err(io)?;
-        drop(file);
         if format!("{:x}", hash.finalize()) != expected {
             return Err(UpgradeError::Verification("SHA-256 mismatch".into()));
         }
         if asset.size > 0 && asset.size != size {
             return Err(UpgradeError::Verification("archive size mismatch".into()));
         }
-        Ok(temp_path)
+        file.rewind().await.map_err(io)?;
+        Ok(file.into_std().await)
     }
 }
 
