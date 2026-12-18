@@ -1,8 +1,8 @@
 # M3.1 Plan 2 交付归档
 
-实现提交 `eff19c1be16ef4af2f674d525707d2472d5f7673` 通过 Push CI `50041870615` 的 Linux、macOS 与 Windows 原生门禁。合并状态见[迁移记录](../../MIGRATION.md#32-m3)。
+实现提交 `f5bf916af68fd2283b0b76344c6e86f4fed8713e` 通过 Push CI `50209055480` 和 PR CI `50209061126` 的 Linux、macOS 与 Windows 原生门禁。合并状态见[迁移记录](../../MIGRATION.md#32-m3)。
 
-[Plan 2 执行计划](../../superpowers/plans/2026-12-17-m3-plan2-upgrade-clipboard-path.md) · [行为覆盖与验证](../../superpowers/plans/2026-12-17-m3-plan2-upgrade-clipboard-path.md#实施覆盖与验证)
+[Plan 2 执行计划](../../superpowers/plans/2026-12-17-m3-plan2-upgrade-clipboard-path.md) · [行为覆盖与验证](../../superpowers/plans/2026-12-17-m3-plan2-upgrade-clipboard-path.md#实施覆盖与验证) · [代码评审](../../reviews/m3-plan2-upgrade-clipboard-path-code-review.md)
 
 ## 验收范围
 
@@ -17,3 +17,5 @@
 | Windows | 原生构建、格式、严格 Clippy、工作区测试，包括运行中程序的 `.old` 交接及普通启动清理。PATH 用例使用内存后端。 |
 
 首轮 `50036479010` 的 Windows Clippy 报告剪贴板目录创建器存在仅在 Unix 需要的可变绑定。`eff19c1` 将 Unix 的权限设置与其他平台的目录创建分开，保留 Unix `0700`。本机 macOS arm64 修正后复跑格式、Clippy 和 23 项剪贴板、端口及 PATH 相关测试，均通过。
+
+增量评审确认，校验后按路径重新打开归档可能读到已被替换的文件。`f5bf916` 让下载、校验和解包使用同一文件句柄。回归测试覆盖归档身份、下载取消和断流清理，三平台工作区测试均通过。
