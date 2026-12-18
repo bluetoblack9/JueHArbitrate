@@ -45,6 +45,10 @@ jobs:
           [[ "$segments" != *INTERP* && "$dynamic" != *"(NEEDED)"* ]]
           version=$("$binary" -version)
           [[ "$version" == "arbitrate 0.1.0" ]]
+          status=0
+          "$binary" -upgrade-dry-run > "$RUNNER_TEMP/upgrade.out" 2> "$RUNNER_TEMP/upgrade.err" || status=$?
+          [[ "$status" == 1 && ! -s "$RUNNER_TEMP/upgrade.out" ]]
+          printf '%s\n' 'arbitrate: -upgrade: upgrade channel is not configured' | cmp - "$RUNNER_TEMP/upgrade.err"
           cargo build --locked -p arbitrate-tui --example inline_spike --target x86_64-unknown-linux-musl
           spike=target/x86_64-unknown-linux-musl/debug/examples/inline_spike
           spike_segments=$(readelf -lW "$spike")

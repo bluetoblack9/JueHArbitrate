@@ -6,9 +6,11 @@ pub mod fetchers;
 mod help;
 pub mod install;
 mod json_out;
+pub mod pathprompt;
 pub mod provider;
 pub mod resume;
 mod setup;
+pub mod upgrade;
 
 use arbitrate_state::{atomic::format_rfc3339_utc, session::Store};
 use args::{FlagError, Flags};
@@ -29,6 +31,7 @@ pub fn run_process() -> i32 {
                     Dispatch::Exit(code) => code,
                     Dispatch::Subcommand { verb, args } => subcommands::run(verb, args).await,
                     Dispatch::Headless(flags) => headless::run(*flags).await,
+                    Dispatch::Upgrade(request) => upgrade::run(request).await,
                 }
             }),
             Err(error) => fail(format_args!("could not start async runtime: {error}")),
@@ -43,27 +46,105 @@ enum Dispatch<'args> {
         args: &'args [String],
     },
     Headless(Box<Flags>),
+    Upgrade(upgrade::Request),
+}
+
+enum Entry<'a> {
+    Subcommand(&'a str),
+    Stub(&'a str),
+    Help,
+    Flags(Result<Box<Flags>, FlagError>),
+}
+
+fn entry(args: &[String]) -> Entry<'_> {
+    match args.first().map_or("", String::as_str) {
+        verb @ ("skill" | "memory" | "session" | "checkpoint" | "undo" | "redo" | "hooks") => {
+            Entry::Subcommand(verb)
+        }
+        verb @ ("worktree" | "cron" | "agents" | "keys" | "serve") => Entry::Stub(verb),
+        _ if help::help_requested(args) => Entry::Help,
+        _ => Entry::Flags(Flags::parse(args).map(Box::new)),
+    }
+}
+
+enum Shortcut {
+    Conflict,
+    Version,
+    Upgrade(upgrade::Request),
+    Install,
+}
+
+fn shortcut(flags: &Flags) -> Option<Shortcut> {
+    if flags.yolo && flags.plan {
+        Some(Shortcut::Conflict)
+    } else if flags.version {
+        Some(Shortcut::Version)
+    } else if let Some(request) = upgrade::Request::from_flags(flags) {
+        Some(Shortcut::Upgrade(request))
+    } else if flags.install {
+        Some(Shortcut::Install)
+    } else {
+        None
+    }
+}
+
+enum FlagRoute {
+    InvalidTheme,
+    List,
+    Stub(&'static str),
+    Run,
+}
+
+fn flag_route(flags: &Flags) -> FlagRoute {
+    if !matches!(
+        flags.theme.to_ascii_lowercase().as_str(),
+        "auto" | "dark" | "light"
+    ) {
+        FlagRoute::InvalidTheme
+    } else if flags.list {
+        FlagRoute::List
+    } else if flags.rpc {
+        FlagRoute::Stub("-rpc")
+    } else if !flags.benchmark.is_empty() {
+        FlagRoute::Stub("-benchmark")
+    } else if flags.dream {
+        FlagRoute::Stub("-dream")
+    } else {
+        FlagRoute::Run
+    }
+}
+
+fn positional_entry(args: &[String]) -> Option<&str> {
+    args.first()
+        .map(String::as_str)
+        .filter(|arg| matches!(*arg, "acp" | "goal" | "autopilot"))
+}
+
+/// Reports whether the invocation will enter the interactive TUI.
+pub fn is_interactive_invocation(args: &[String], stdin_is_terminal: bool) -> bool {
+    match entry(args) {
+        Entry::Flags(Ok(flags)) if positional_entry(args).is_none() => {
+            pathprompt::will_use_tui(&flags, stdin_is_terminal)
+        }
+        _ => false,
+    }
 }
 
 fn dispatch(args: &[String]) -> Dispatch<'_> {
-    let first = args.first().map_or("", String::as_str);
-    match first {
-        "skill" | "memory" | "session" | "checkpoint" | "undo" | "redo" | "hooks" => {
+    let flags = match entry(args) {
+        Entry::Subcommand(verb) => {
             return Dispatch::Subcommand {
-                verb: first,
+                verb,
                 args: &args[1..],
             };
         }
-        "worktree" | "cron" | "agents" | "keys" | "serve" => return Dispatch::Exit(stub(first)),
-        _ => {}
-    }
-    if help::help_requested(args) {
-        print!("{}", help::usage());
-        return Dispatch::Exit(0);
-    }
-    let flags = match Flags::parse(args) {
-        Ok(flags) => flags,
-        Err(error) => {
+        Entry::Stub(verb) => return Dispatch::Exit(stub(verb)),
+        Entry::Help => {
+            print!("{}", help::usage());
+            return Dispatch::Exit(0);
+        }
+        Entry::Flags(Ok(flags)) => flags,
+        Entry::Flags(Err(error)) => {
             let code = match error {
                 FlagError::Help => 0,
                 FlagError::Invalid(error) => {
@@ -75,46 +156,43 @@ fn dispatch(args: &[String]) -> Dispatch<'_> {
             return Dispatch::Exit(code);
         }
     };
-    let code = if flags.yolo && flags.plan {
-        fail("--yolo and --plan are mutually exclusive")
-    } else if flags.version {
-        println!("{}", help::VERSION);
-        0
-    } else if flags.upgrade || flags.upgrade_force || flags.upgrade_dry_run {
-        stub("-upgrade")
-    } else if flags.upgrade_check {
-        stub("-upgrade-check")
-    } else if flags.install {
-        match install::run_install() {
-            Ok(message) => {
-                println!("{message}");
+    if let Some(shortcut) = shortcut(&flags) {
+        let code = match shortcut {
+            Shortcut::Conflict => fail("--yolo and --plan are mutually exclusive"),
+            Shortcut::Version => {
+                println!("{}", help::VERSION);
                 0
             }
-            Err(error) => fail(error),
-        }
-    } else if !matches!(
-        flags.theme.to_ascii_lowercase().as_str(),
-        "auto" | "dark" | "light"
-    ) {
-        fail(format_args!(
+            Shortcut::Upgrade(request) => return Dispatch::Upgrade(request),
+            Shortcut::Install => match install::run_install() {
+                Ok(message) => {
+                    println!("{message}");
+                    0
+                }
+                Err(error) => fail(error),
+            },
+        };
+        return Dispatch::Exit(code);
+    }
+    crate::upgrade::cleanup_stale_old();
+    let code = match flag_route(&flags) {
+        FlagRoute::InvalidTheme => fail(format_args!(
             "--theme must be auto, dark, or light (got {:?})",
             flags.theme
-        ))
-    } else if flags.list {
-        match print_session_list() {
+        )),
+        FlagRoute::List => match print_session_list() {
             Ok(()) => 0,
             Err(error) => fail(error),
+        },
+        route @ (FlagRoute::Stub(_) | FlagRoute::Run) => {
+            if let Some(verb) = positional_entry(args) {
+                stub(verb)
+            } else if let FlagRoute::Stub(verb) = route {
+                stub(verb)
+            } else {
+                return Dispatch::Headless(flags);
+            }
         }
-    } else if matches!(first, "acp" | "goal" | "autopilot") {
-        stub(first)
-    } else if flags.rpc {
-        stub("-rpc")
-    } else if !flags.benchmark.is_empty() {
-        stub("-benchmark")
-    } else if flags.dream {
-        stub("-dream")
-    } else {
-        return Dispatch::Headless(Box::new(flags));
     };
     Dispatch::Exit(code)
 }

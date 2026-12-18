@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "owner": "",
+  "repo": "",
+  "tag_prefix": "v",
+  "artifact_prefix": "arbitrate",
+  "archive_binary": {
+    "unix": "arbitrate",
+    "windows": "arbitrate.exe"
+  },
+  "archive_template": "{artifact_prefix}_{version}_{os}_{arch}.{ext}",
+  "checksum_template": "{artifact_prefix}_{version}_checksums.txt",
+  "targets": {
+    "darwin/amd64": { "rust_triple": "x86_64-apple-darwin", "ext": "tar.gz" },
+    "darwin/arm64": { "rust_triple": "aarch64-apple-darwin", "ext": "tar.gz" },
+    "linux/amd64": { "rust_triple": "x86_64-unknown-linux-musl", "ext": "tar.gz" },
+    "linux/arm64": { "rust_triple": "aarch64-unknown-linux-musl", "ext": "tar.gz" },
+    "windows/amd64": { "rust_triple": "x86_64-pc-windows-msvc", "ext": "zip" },
+    "windows/arm64": { "rust_triple": "aarch64-pc-windows-msvc", "ext": "zip" }
+  }
+}
