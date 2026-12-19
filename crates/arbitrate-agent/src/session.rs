@@ -8,6 +8,7 @@ use crate::{
     hooksconfig::{ApproveProject, AuditLog, ProjectGate},
     memory_hook::{MemoryHook, MemoryHookOptions},
     plan_bridge::PlanBridge,
+    skilldistill::{self, AutoHook, AutoOptions},
     suggester::Predictor,
     sysprompt,
 };
@@ -152,6 +153,7 @@ pub struct SessionRuntime {
     pub bridge: Arc<PlanBridge>,
     pub router: Router,
     memory: Arc<MemoryHook>,
+    skill_distill: Option<Arc<AutoHook>>,
     memory_project: Option<Arc<ProjectMemory>>,
     policy: Arc<Policy>,
     user_skills_dir: PathBuf,
@@ -420,6 +422,41 @@ impl<'a> SessionBuilder<'a> {
         .with_session_id_source(id_reader.clone())
         .with_executor(self.executor);
         Arc::new(shell).register(&mut cfg.hooks);
+        // Register even when currently disabled: a later /new re-reads the switch.
+        // A memory-only session has neither a cadence file nor a draft writer.
+        let skill_distill = match (save, &client, &store_ref) {
+            (true, Some(client), Some(store)) => {
+                let distiller = skilldistill::Distiller::new(client.clone()).with_model(
+                    std::env::var(skilldistill::ENV_SKILL_DISTILL_MODEL).unwrap_or_default(),
+                );
+                let hook = Arc::new(AutoHook::new(AutoOptions {
+                    project_id: project_id(&self.cwd),
+                    project_dir: self.paths.project_dir(&self.cwd),
+                    distiller: Arc::new(distiller),
+                    sessions: Arc::new(store.clone()),
+                    drafts: Arc::new(arbitrate_state::skillmgr::DraftStore::new(
+                        self.paths.user_skills(),
+                        Some(clock.clone()),
+                    )),
+                    stats: self.skill_stats.as_ref().map(|(writer, _)| writer.clone()),
+                    skills: skills_slot.clone(),
+                    memory: memory_project.clone(),
+                    clock: clock.clone(),
+                    enabled: Arc::new(|| {
+                        skilldistill::auto_enabled_from(
+                            std::env::var(skilldistill::ENV_AUTO_SKILL_DISTILL)
+                                .ok()
+                                .as_deref(),
+                        )
+                    }),
+                    warnings: warnings.clone(),
+                }));
+                cfg.hooks
+                    .register_session_start("skill-distill", hook.clone());
+                Some(hook)
+            }
+            _ => None,
+        };
         let settings = cfg.think_settings.clone();
         let path_dirs = self.bash.path_dirs.clone();
         let wrapped_skill_stats = self.skill_stats.map(|(writer, inner_env)| {
@@ -576,6 +613,7 @@ impl<'a> SessionBuilder<'a> {
             bridge,
             router,
             memory,
+            skill_distill,
             memory_project,
             policy: self.policy,
             user_skills_dir: self.paths.user_skills(),
@@ -1233,6 +1271,9 @@ impl SessionRuntime {
 
     pub async fn shutdown(self) -> Vec<String> {
         self.agent.disconnect();
+        if let Some(hook) = &self.skill_distill {
+            hook.shutdown().await;
+        }
         self.agent.wait_idle().await;
         let mut warnings = Vec::new();
         let event = {

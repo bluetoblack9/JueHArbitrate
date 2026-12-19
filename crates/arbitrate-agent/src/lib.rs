@@ -16,5 +16,6 @@ pub mod friction;
 pub mod hooks;
 pub mod hooksconfig;
 pub mod memory_hook;
+pub mod skilldistill;
 pub mod suggester;
 pub mod sysprompt;
