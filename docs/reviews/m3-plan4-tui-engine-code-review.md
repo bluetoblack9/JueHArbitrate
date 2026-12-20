@@ -65,4 +65,14 @@ macOS arm64，Rust 1.90.0。下表为最终验证结果，退出码均为 0。
 - 工作区 HTTP 替身需绑定本机回环端口，沿用已确认可绑定端口的沙箱外环境。按未过滤报告统计，排除父测试启动的重复子进程报告。忽略项为升级子进程入口、fixture 清单和 Unicode 表重建、四项需凭据的手动在线检查。
 - TUI 定向测试在仅含 Cargo 和系统目录的 PATH 下运行，找不到 `go` 和 `seek`。源码、清单和执行链无 Go、本地 Seek 或旧目录依赖。Unix 仅为已有 rustix 增加 termios、event，锁文件、根 CLI、冻结 Web 资产及 CI 配置未改。恢复提示使用 `arbitrate --resume`，保留 `SEEK_*` 和协议标识。
 - `runtime` 验证无盘下三目录缺失及已有两种状态，覆盖粘贴、日志路径、预测回写与退出。旧目录仅作测试诱饵。持久化错误前缀未区分拒绝和执行失败，回放按记录展示错误，实时显示沿用 Agent 事件。
-- 无未解决 P0/P1、未完成修复或待清理调试产物。P2 为上述既有剪贴板替身间歇性失败。评审仅覆盖本地实现。尚未提交、推送或执行三平台原生 CI，后续按流程核对实现 SHA、归档、更新迁移表并完成 PR 评审与合并。真实宿主、根 CLI 交互、完整命令与模态、信号安装及真机终端验收归 Plan 5。
+- 无未解决 P0/P1、未完成修复或待清理调试产物。P2 为上述既有剪贴板替身间歇性失败。真实宿主、根 CLI 交互、完整命令与模态、信号安装及真机终端验收归 Plan 5。
+
+## PR #24 集成复核
+
+- macOS Job `156113262942` 中，新建的前台根会话比启动钩子早一秒，进入蒸馏采样窗口，产生额外一条 L0 DROP。`d1bee1d` 仅调整 `tests/cli_skilldistill.rs`，改用预置子会话恢复前台请求，并验证前台历史只出现在前台请求中。保留两次独立根历史、六条统计及各阶段的精确断言。
+- macOS arm64 复跑 `cargo test --locked -p arbitrate --test cli_skilldistill -- -q`，6 项通过。工作区复跑 1,573 项通过、0 失败、7 忽略。格式、工作区检查、严格 Clippy 和差异检查通过。[三平台验收记录](../archive/m3-plan4-tui-engine/README.md)。
+- 在 `d1bee1d` 复核以下 45 个文件的合并指纹为 `dbc1dbc1f4dbbd4c2dfaa89c3cfc796fd6e4c940b7cf4bf7d8407a75c0b5c859`。原 44 个文件及冻结计划未变。
+
+```sh
+git diff --name-only a794b82..d1bee1d -- crates/arbitrate-tui tests/cli_subcommands_buffered.rs tests/cli_skilldistill.rs | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256
+```
