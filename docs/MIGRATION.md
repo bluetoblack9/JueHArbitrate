@@ -21,7 +21,7 @@
 | **M5** | 表面与运维（`rpc`/`acp`/`controlplane`/`servecli`/`keyscli`/`dream`/`benchmark`） | 占位概要 | [plans/m5-surfaces.md](plans/m5-surfaces.md) |
 | **M6** | Rust 全量验收、缓存正对照与三平台发布构建 | 占位概要 | [plans/m6-acceptance-release.md](plans/m6-acceptance-release.md) |
 
-**当前开工入口**按 [M3 推进顺序](plans/m3-tui.md#7-后续执行计划拆分与推进顺序) 确定。Plan 1 和 Plan 2 已合入。[Plan 3](superpowers/plans/2026-12-18-m3-plan3-skilldistill.md)（M3.2，技能蒸馏）已通过三平台 CI，合并状态见 [§3.2](#32-m3)。下一步为 Plan 4（M3.3，TUI 核心引擎）。
+**当前开工入口**按 [M3 推进顺序](plans/m3-tui.md#7-后续执行计划拆分与推进顺序) 确定。Plan 1–3 已合入。[Plan 4](superpowers/plans/2026-12-19-m3-plan4-tui-engine.md)（M3.3，TUI 核心引擎）已通过三平台 CI，合并状态见 [§3.2](#32-m3)。合入后进入 Plan 5（M3.4–M3.5，交互装配与 M3 验收）。
 
 ## 2. 已签收模块映射（M0 + M1 + M2.0）
 
@@ -53,7 +53,8 @@
 | --- | --- | --- | --- | --- |
 | **Plan 1**（M3.0） | `internal/tui/{run,view,update_agent,commands}.go`、`internal/tui/{chunk,approval,render,commands,mode}_test.go`、`internal/pathop/{pathop_common,pathop_test}.go`、`cmd/seek/main.go` | `crates/arbitrate-tui/`、`arbitrate-core::{pathop,cache}`、`arbitrate-agent::session`、`arbitrate-state::session`、`arbitrate-tools`、`src/cli/{args,install,subcommands}` | **已签收（PR #21，合并 SHA `d9e3e37`）** | [执行计划](superpowers/plans/2026-12-16-m3-plan1-spike-foundation.md) · [行为覆盖](superpowers/plans/2026-12-16-m3-plan1-spike-foundation.md#实施覆盖与本地验收记录) · [代码评审](reviews/m3-plan1-spike-foundation-code-review.md) · [归档](archive/m3-plan1-spike-foundation/README.md) |
 | **Plan 2**（M3.1） | `internal/upgrade`、`internal/clipimage`、`internal/tui/{upgradecheck,paste}.go`、`cmd/seek/{main,pathprompt}.go` | `src/upgrade/`、`RELEASE-CHANNEL.json`、`src/cli/{mod,upgrade,pathprompt}.rs`、`crates/arbitrate-tui/src/clipimage.rs` | **已签收（PR #22，合并 SHA `cefdbe5`）** | [执行计划](superpowers/plans/2026-12-17-m3-plan2-upgrade-clipboard-path.md) · [行为覆盖](superpowers/plans/2026-12-17-m3-plan2-upgrade-clipboard-path.md#实施覆盖与验证) · [代码评审](reviews/m3-plan2-upgrade-clipboard-path-code-review.md) · [归档](archive/m3-plan2-upgrade-clipboard-path/README.md) |
-| **Plan 3**（M3.2） | `internal/skilldistill/`、`internal/skillcli/drafts.go`、`cmd/seek/main.go` | `crates/arbitrate-agent/src/{skilldistill/,session.rs}`、`crates/arbitrate-state/src/skill_distill_state.rs`、`src/cli/subcommands/skill.rs` | **CI 已通过（待合并，实现 SHA `a5d5f7d`）** | [执行计划](superpowers/plans/2026-12-18-m3-plan3-skilldistill.md) · [行为覆盖](superpowers/plans/2026-12-18-m3-plan3-skilldistill.md#实施覆盖与本地验证) · [代码评审](reviews/m3-plan3-skilldistill-code-review.md) · [归档](archive/m3-plan3-skilldistill/README.md) |
+| **Plan 3**（M3.2） | `internal/skilldistill/`、`internal/skillcli/drafts.go`、`cmd/seek/main.go` | `crates/arbitrate-agent/src/{skilldistill/,session.rs}`、`crates/arbitrate-state/src/skill_distill_state.rs`、`src/cli/subcommands/skill.rs` | **已签收（PR #23，合并 SHA `a794b82`）** | [执行计划](superpowers/plans/2026-12-18-m3-plan3-skilldistill.md) · [行为覆盖](superpowers/plans/2026-12-18-m3-plan3-skilldistill.md#实施覆盖与本地验证) · [代码评审](reviews/m3-plan3-skilldistill-code-review.md) · [归档](archive/m3-plan3-skilldistill/README.md) |
+| **Plan 4**（M3.3） | `internal/tui/{model,run,view,update,update_agent,update_key,update_menu,paste,filepicker,styles,statusbar,summary}.go`、`internal/keymap/`、`cmd/seek/main.go` | `crates/arbitrate-tui/` | **CI 已通过（待合并，实现 SHA `0fe9171`）** | [执行计划](superpowers/plans/2026-12-19-m3-plan4-tui-engine.md) · [行为覆盖](superpowers/plans/2026-12-19-m3-plan4-tui-engine.md#实施覆盖与本地验证) · [代码评审](reviews/m3-plan4-tui-engine-code-review.md) · [归档](archive/m3-plan4-tui-engine/README.md) |
 
 ## 4. 后续阶段目录索引（M3 – M6，已核对上游实际路径）
 
