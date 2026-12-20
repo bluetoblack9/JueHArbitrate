@@ -1,0 +1,40 @@
+---
+source: crates/arbitrate-tui/tests/frames.rs
+assertion_line: 234
+expression: "verify_frame(ThemeKind :: Light, 40)"
+---
+Welcome (cursor 2,3)
+arbitrate · 0.1.0 · Arbitrate contribut…
+⚠ Provider: demo — FIM / cache stats / …
+────────────────────────────────────────
+▌ 🌙 off-peak — half price · type your …
+
+
+deepseek-chat  PLAN:ANALYZE  cache n/a
+
+Active (cursor 4,12)
+⚠ Provider: demo — FIM / cache stats / …
+◐ Read(src/main.rs) … · 2s
+▸ arbitrate
+  ## 内容
+  使用 **粗体** 和 `cargo test`。
+
+▸ reasoning
+│ 逐项对照输入边界。
+› /help
+  /history
+↑/↓ select · Tab complete · Enter run
+────────────────────────────────────────
+▌ /h
+
+
+deepseek-chat  PLAN:ANALYZE  ● 2s · ↓~
+
+Committed
+▸ arbitrate
+内容
+
+使用 粗体 和 cargo test。
+
+  -old
+  +new

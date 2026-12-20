@@ -379,7 +379,7 @@ where
     B: Backend,
     M: AppModel<Msg = CoreMsg, Effect = CoreEffect>,
 {
-    let (effect_tx, mut effect_rx) = mpsc::channel::<(&'static str, String)>(64);
+    let mut tasks = tokio::task::JoinSet::new();
     let mut status_interval = tokio::time::interval(channels.status_bar_period);
     status_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Consume the immediate first tick so callers see periodic ticks.
@@ -397,125 +397,73 @@ where
     let mut external_cancelled = false;
     let mut should_quit = false;
 
-    render_model(terminal, model)?;
+    let result = async {
+        render_model(terminal, model)?;
 
-    while !should_quit {
-        let msg = tokio::select! {
-            () = channels.external_cancel.cancelled(), if !external_cancelled => {
-                external_cancelled = true;
-                Some(CoreMsg::ExternalCancel)
+        while !should_quit {
+            let msg = select_message(
+                &mut channels,
+                &mut active_turn,
+                &mut tasks,
+                &mut status_interval,
+                &mut banner_interval,
+                &mut external_cancelled,
+                false,
+                |_| CoreMsg::BackgroundNotice("background task failed".into()),
+            )
+            .await;
+            if matches!(msg, Some(CoreMsg::StreamEnded))
+                && let Some(agent) = agent
+            {
+                agent.wait_idle().await;
             }
-            maybe = recv_opt(&mut channels.terminal_rx), if channels.terminal_rx.is_some() => {
-                match maybe {
-                    Some(TerminalInput::Key(k)) => Some(CoreMsg::Key(k)),
-                    Some(TerminalInput::Paste(p)) => Some(CoreMsg::Paste(p)),
-                    Some(TerminalInput::Resize { width, height }) => {
-                        Some(CoreMsg::Resize { width, height })
-                    }
-                    None => {
-                        channels.terminal_rx = None;
-                        None
-                    }
-                }
-            }
-            maybe = recv_turn(&mut active_turn), if active_turn.is_some() => {
-                match maybe {
-                    Some(event) => Some(CoreMsg::AgentEvent(event)),
-                    None => {
-                        active_turn = None;
-                        if let Some(agent) = agent {
-                            agent.wait_idle().await;
+            if let Some(msg) = msg {
+                let effects = model.update(msg);
+                for effect in effects {
+                    match effect {
+                        CoreEffect::CommitScrollback(lines) => {
+                            terminal.commit_scrollback(&lines)?;
                         }
-                        Some(CoreMsg::StreamEnded)
-                    }
-                }
-            }
-            maybe = recv_opt(&mut channels.approval_rx), if channels.approval_rx.is_some() => {
-                match maybe {
-                    Some(req) => Some(CoreMsg::ApprovalRequested(req)),
-                    None => {
-                        channels.approval_rx = None;
-                        None
-                    }
-                }
-            }
-            maybe = recv_opt(&mut channels.single_ask_rx), if channels.single_ask_rx.is_some() => {
-                match maybe {
-                    Some(req) => Some(CoreMsg::SingleAskRequested(req)),
-                    None => {
-                        channels.single_ask_rx = None;
-                        None
-                    }
-                }
-            }
-            maybe = recv_opt(&mut channels.batch_ask_rx), if channels.batch_ask_rx.is_some() => {
-                match maybe {
-                    Some(req) => Some(CoreMsg::BatchAskRequested(req)),
-                    None => {
-                        channels.batch_ask_rx = None;
-                        None
-                    }
-                }
-            }
-            maybe = recv_opt(&mut channels.notice_rx), if channels.notice_rx.is_some() => {
-                match maybe {
-                    Some(note) => Some(CoreMsg::BackgroundNotice(note)),
-                    None => {
-                        channels.notice_rx = None;
-                        None
-                    }
-                }
-            }
-            maybe = recv_opt(&mut channels.m4_wake_rx), if channels.m4_wake_rx.is_some() => {
-                match maybe {
-                    Some(wake) => Some(CoreMsg::M4Wake(wake)),
-                    None => {
-                        channels.m4_wake_rx = None;
-                        None
-                    }
-                }
-            }
-            Some((tag, payload)) = effect_rx.recv() => {
-                Some(CoreMsg::EffectCompleted { tag, payload })
-            }
-            _ = status_interval.tick() => Some(CoreMsg::StatusBarTick),
-            _ = tick_opt(&mut banner_interval), if banner_interval.is_some() => {
-                Some(CoreMsg::BannerTick)
-            }
-        };
-
-        if let Some(msg) = msg {
-            let effects = model.update(msg);
-            for effect in effects {
-                match effect {
-                    CoreEffect::CommitScrollback(lines) => {
-                        terminal.commit_scrollback(&lines)?;
-                    }
-                    CoreEffect::CancelActiveTurn => {
-                        if let Some(turn) = &active_turn {
-                            turn.cancel.cancel();
-                        }
-                        if let Some(agent) = agent {
-                            agent.cancel();
-                        }
-                    }
-                    CoreEffect::RunBlocking { tag, work } => {
-                        let tx = effect_tx.clone();
-                        tokio::spawn(async move {
-                            if let Ok(payload) = tokio::task::spawn_blocking(work).await {
-                                let _ = tx.send((tag, payload)).await;
+                        CoreEffect::CancelActiveTurn => {
+                            if let Some(turn) = &active_turn {
+                                turn.cancel.cancel();
                             }
-                        });
-                    }
-                    CoreEffect::Quit => {
-                        should_quit = true;
+                            if let Some(agent) = agent {
+                                agent.cancel();
+                            }
+                        }
+                        CoreEffect::RunBlocking { tag, work } => {
+                            tasks.spawn_blocking(move || CoreMsg::EffectCompleted {
+                                tag,
+                                payload: work(),
+                            });
+                        }
+                        CoreEffect::Quit => {
+                            should_quit = true;
+                        }
                     }
                 }
+                render_model(terminal, model)?;
             }
-            render_model(terminal, model)?;
         }
-    }
 
+        Ok(())
+    }
+    .await;
+    shutdown(&mut channels, &mut active_turn, agent, |_| {}).await;
+    while tasks.join_next().await.is_some() {}
+    result
+}
+
+pub(crate) async fn shutdown(
+    channels: &mut LoopChannels,
+    active_turn: &mut Option<ActiveTurn>,
+    agent: Option<&dyn AgentHandle>,
+    mut drained: impl FnMut(Event),
+) {
+    if let Some(turn) = active_turn.as_ref() {
+        turn.cancel.cancel();
+    }
     // Whole-loop shutdown: stop input reader first (closing rx wakes any full-queue sender),
     // drop interactive channels BEFORE draining active_turn so any tool blocked on approval/ask
     // wakes up via both cancellation and channel disconnect, then drain & wait_idle.
@@ -536,16 +484,114 @@ where
         if let Some(agent) = agent {
             agent.cancel();
         }
-        while turn.events.recv().await.is_some() {}
+        while let Some(event) = turn.events.recv().await {
+            drained(event);
+        }
         if let Some(agent) = agent {
             agent.wait_idle().await;
         }
     }
-
-    Ok(())
 }
 
-fn render_model<B, M>(terminal: &mut InlineTerminal<B>, model: &M) -> Result<(), B::Error>
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn select_message<M: From<CoreMsg> + 'static>(
+    channels: &mut LoopChannels,
+    active_turn: &mut Option<ActiveTurn>,
+    tasks: &mut tokio::task::JoinSet<M>,
+    status_interval: &mut tokio::time::Interval,
+    banner_interval: &mut Option<tokio::time::Interval>,
+    external_cancelled: &mut bool,
+    eof_quits: bool,
+    on_error: impl FnOnce(tokio::task::JoinError) -> M,
+) -> Option<M> {
+    let msg = tokio::select! {
+        () = channels.external_cancel.cancelled(), if !*external_cancelled => {
+            *external_cancelled = true;
+            Some(CoreMsg::ExternalCancel)
+        }
+        maybe = recv_opt(&mut channels.terminal_rx), if channels.terminal_rx.is_some() => {
+            match maybe {
+                Some(TerminalInput::Key(k)) => Some(CoreMsg::Key(k)),
+                Some(TerminalInput::Paste(p)) => Some(CoreMsg::Paste(p)),
+                Some(TerminalInput::Resize { width, height }) => {
+                    Some(CoreMsg::Resize { width, height })
+                }
+                None => {
+                    channels.terminal_rx = None;
+                    if eof_quits {Some(CoreMsg::ExternalCancel)}else{None}
+                }
+            }
+        }
+        maybe = recv_turn(active_turn), if active_turn.is_some() => {
+            match maybe {
+                Some(event) => Some(CoreMsg::AgentEvent(event)),
+                None => {
+                    if let Some(turn) = active_turn.take() {
+                        turn.cancel.cancel();
+                    }
+                    Some(CoreMsg::StreamEnded)
+                }
+            }
+        }
+        maybe = recv_opt(&mut channels.approval_rx), if channels.approval_rx.is_some() => {
+            match maybe {
+                Some(req) => Some(CoreMsg::ApprovalRequested(req)),
+                None => {
+                    channels.approval_rx = None;
+                    None
+                }
+            }
+        }
+        maybe = recv_opt(&mut channels.single_ask_rx), if channels.single_ask_rx.is_some() => {
+            match maybe {
+                Some(req) => Some(CoreMsg::SingleAskRequested(req)),
+                None => {
+                    channels.single_ask_rx = None;
+                    None
+                }
+            }
+        }
+        maybe = recv_opt(&mut channels.batch_ask_rx), if channels.batch_ask_rx.is_some() => {
+            match maybe {
+                Some(req) => Some(CoreMsg::BatchAskRequested(req)),
+                None => {
+                    channels.batch_ask_rx = None;
+                    None
+                }
+            }
+        }
+        maybe = recv_opt(&mut channels.notice_rx), if channels.notice_rx.is_some() => {
+            match maybe {
+                Some(note) => Some(CoreMsg::BackgroundNotice(note)),
+                None => {
+                    channels.notice_rx = None;
+                    None
+                }
+            }
+        }
+        maybe = recv_opt(&mut channels.m4_wake_rx), if channels.m4_wake_rx.is_some() => {
+            match maybe {
+                Some(wake) => Some(CoreMsg::M4Wake(wake)),
+                None => {
+                    channels.m4_wake_rx = None;
+                    None
+                }
+            }
+        }
+        Some(result) = tasks.join_next(), if !tasks.is_empty() => {return Some(result.unwrap_or_else(on_error));}
+        _ = status_interval.tick() => Some(CoreMsg::StatusBarTick),
+        _ = tick_opt(banner_interval), if banner_interval.is_some() => {
+            Some(CoreMsg::BannerTick)
+        }
+    };
+
+    msg.map(M::from)
+}
+
+pub(crate) fn render_model<B, M>(
+    terminal: &mut InlineTerminal<B>,
+    model: &M,
+) -> Result<(), B::Error>
 where
     B: Backend,
     M: AppModel,

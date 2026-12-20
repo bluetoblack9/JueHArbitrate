@@ -508,6 +508,15 @@ fn due_batch_makes_a_hidden_draft_then_strengthens_it_on_independent_recurrence(
             "derived only history",
             &source,
         );
+        // A new root can enter the batch if the clock ticks between session
+        // creation and the start hook. A resumed child is always out of scope.
+        let foreground = seed_history(
+            &fixture.sessions,
+            &fixture.project,
+            at + 1,
+            "foreground only history",
+            &source,
+        );
         source_ids.push(source);
         fixture.seed_cycle(if index == 0 { 0 } else { at - 1 }, 7);
         let main = Gate::default();
@@ -515,7 +524,8 @@ fn due_batch_makes_a_hidden_draft_then_strengthens_it_on_independent_recurrence(
             let main = main.clone();
             move |request| routed_reply(request, &main, None)
         });
-        let mut command = fixture.command(&mock, &["-p", "inventory prompt"]);
+        let mut command =
+            fixture.command(&mock, &["-resume", &foreground, "-p", "inventory prompt"]);
         command
             .env("SEEK_AUTO_SKILL_DISTILL", "1")
             .env("HOME", fixture.root.path.join("personal"))
@@ -559,6 +569,10 @@ fn due_batch_makes_a_hidden_draft_then_strengthens_it_on_independent_recurrence(
                 }
             );
             let messages = matches[0]["messages"].to_string();
+            assert_eq!(
+                messages.contains("foreground only history"),
+                kind == "foreground"
+            );
             for excluded in [
                 "legacy-widget-skill",
                 "legacy only history",

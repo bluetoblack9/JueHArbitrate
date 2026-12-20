@@ -221,3 +221,104 @@ impl TuiOptions {
         }
     }
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Submission {
+    pub text: String,
+    pub images: Vec<(std::ops::Range<usize>, std::path::PathBuf)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Prepared {
+    pub text: String,
+    pub images: Vec<ImagePart>,
+    pub files: Vec<FilePart>,
+}
+
+#[derive(Debug)]
+pub enum Clipboard {
+    Text(String),
+    Image(std::path::PathBuf),
+}
+
+impl From<arbitrate_agent::session::PredictionToken> for PredictionToken {
+    fn from(value: arbitrate_agent::session::PredictionToken) -> Self {
+        Self {
+            session_id: value.session_id,
+            turn_version: value.turn_version,
+        }
+    }
+}
+impl From<PredictionToken> for arbitrate_agent::session::PredictionToken {
+    fn from(value: PredictionToken) -> Self {
+        Self {
+            session_id: value.session_id,
+            turn_version: value.turn_version,
+        }
+    }
+}
+
+/// A detached prediction, constructed while the host owns the session lock.
+pub struct Prediction {
+    pub token: PredictionToken,
+    pub result: BoxFuture<'static, String>,
+}
+impl Prediction {
+    pub fn detached(
+        snapshot: arbitrate_agent::session::PredictionSnapshot,
+        cancel: CancelSignal,
+    ) -> Self {
+        Self {
+            token: snapshot.token.into(),
+            result: Box::pin(async move {
+                snapshot.predictor.suggest(&cancel, &snapshot.history).await
+            }),
+        }
+    }
+}
+
+/// Host callbacks are short synchronous transitions unless explicitly asynchronous.
+/// Prediction preparation must release the session lock before returning.
+pub trait Host: Send + Sync {
+    fn expand_images(
+        &self,
+        input: Submission,
+        _cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<Prepared, String>> {
+        Box::pin(async move {
+            if !input.images.is_empty() {
+                return Err("image attachments unavailable".into());
+            }
+            Ok(Prepared {
+                text: input.text,
+                ..Default::default()
+            })
+        })
+    }
+    fn expand_files(
+        &self,
+        input: Prepared,
+        _cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<Prepared, String>> {
+        Box::pin(async move { Ok(input) })
+    }
+    fn prediction(&self, _cancel: CancelSignal) -> Option<Prediction> {
+        None
+    }
+    fn turn_version(&self) -> u64 {
+        0
+    }
+    fn usage(&self) -> Option<crate::statusbar::UsageSnapshot> {
+        None
+    }
+    fn cycle_mode(&self, _mode: crate::model::Mode) -> Result<(), String> {
+        Err("mode changes unavailable".into())
+    }
+    fn revoke_preapproval(&self) {}
+    fn clipboard(&self, _cancel: CancelSignal) -> BoxFuture<'_, Result<Option<Clipboard>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn intent(&self, _intent: crate::msg::Intent) -> Option<crate::msg::Msg> {
+        None
+    }
+}
