@@ -1,0 +1,47 @@
+---
+source: crates/arbitrate-tui/tests/frames.rs
+assertion_line: 232
+expression: "verify_frame(ThemeKind :: Dark, 80)"
+---
+Welcome (cursor 2,10)
+   ███  ████  ████  █████ █████ ████   ███  █████ █████
+  █   █ █   █ █   █   █     █   █   █ █   █   █   █
+  █   █ █   █ █   █   █     █   █   █ █   █   █   █
+  █████ ████  ████    █     █   ████  █████   █   ████
+  █   █ █ █   █   █   █     █   █ █   █   █   █   █
+  █   █ █  █  █   █   █     █   █  █  █   █   █   █
+  █   █ █   █ ████  █████   █   █   █ █   █   █   █████
+0.1.0 · Arbitrate contributors · /workspace/演示/project
+⚠ Provider: demo — FIM / cache stats / Reasoner disabled
+────────────────────────────────────────────────────────────────────────────────
+▌ 🌙 off-peak — half price · type your prompt or / for commands
+
+
+arbitrate  deepseek-chat  PLAN:ANALYZE              cache n/a  cost $0  ctx 0%
+
+Active (cursor 4,12)
+⚠ Provider: demo — FIM / cache stats / Reasoner disabled
+◐ Read(src/main.rs) … · 2s
+▸ arbitrate
+  ## 内容
+  使用 **粗体** 和 `cargo test`。
+
+▸ reasoning
+│ 逐项对照输入边界。
+› /help
+  /history
+↑/↓ select · Tab complete · Enter run
+────────────────────────────────────────────────────────────────────────────────
+▌ /h
+
+
+arbitrate  deepseek-chat  PLAN:ANALYZE  ● 2s · ↓~18tok      cache n/a  cost $0
+
+Committed
+▸ arbitrate
+内容
+
+使用 粗体 和 cargo test。
+
+  -old
+  +new

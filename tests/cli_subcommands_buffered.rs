@@ -418,6 +418,8 @@ fn buffered_subcommands_do_not_leak_to_process_stdio() {
     let exe = std::env::current_exe().expect("current test binary");
 
     let output = Command::new(exe)
+        // Other tests temporarily change the process cwd and remove it on drop.
+        .current_dir(&temp.path)
         .args([
             "--exact",
             "buffered_subcommands_do_not_leak_to_process_stdio_child",

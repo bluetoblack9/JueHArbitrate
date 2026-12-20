@@ -475,3 +475,29 @@ impl UnwrapPrompt for Result<mpsc::Receiver<Event>, String> {
         self.expect("prompt must succeed")
     }
 }
+
+#[test]
+fn inherited_history_does_not_inflate_explicit_session_counts() {
+    use arbitrate_tui::model::{Model, Startup};
+    let history = vec![arbitrate_core::types::Message {
+        role: "assistant".into(),
+        tool_calls: vec![Default::default()],
+        ..Default::default()
+    }];
+    let mut start = Startup {
+        history,
+        ..Default::default()
+    };
+    let memory = Model::new(start.clone());
+    assert_eq!(
+        (memory.stream.stats.turns, memory.stream.stats.tool_calls),
+        (1, 1)
+    );
+    start.counts = Some((0, 0));
+    let branch = Model::new(start);
+    assert_eq!(
+        (branch.stream.stats.turns, branch.stream.stats.tool_calls),
+        (0, 0)
+    );
+    assert!(!branch.start.resumed);
+}

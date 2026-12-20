@@ -360,24 +360,31 @@ impl<B: Backend> InlineTerminal<B> {
 
     /// Flush committed lines into native scrollback immediately above the inline viewport.
     pub fn commit_scrollback(&mut self, lines: &[Line<'_>]) -> Result<(), B::Error> {
-        if lines.is_empty() {
-            return Ok(());
-        }
+        self.try_commit(self.backend.size()?.width, lines)
+            .map(|_| ())
+    }
+
+    /// Acknowledge a logical block only after the backend accepts it. The
+    /// caller retains its source for reflow if the measured width is stale.
+    pub fn try_commit(&mut self, width: u16, lines: &[Line<'_>]) -> Result<bool, B::Error> {
         let size = self.backend.size()?;
-        if size.width == 0 || size.height == 0 {
-            return Ok(());
+        if size.width == 0 || size.height == 0 || width != size.width {
+            return Ok(false);
         }
         self.sync_terminal_size(size)?;
-        let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-        self.terminal.insert_before(height, |buf| {
-            for (row, line) in lines.iter().enumerate() {
-                let y = row as u16;
-                if y >= buf.area.height {
-                    break;
+        for batch in lines.chunks(usize::from(u16::MAX / width)) {
+            self.terminal.insert_before(batch.len() as u16, |buf| {
+                for (row, line) in batch.iter().enumerate() {
+                    line.render(Rect::new(0, row as u16, buf.area.width, 1), buf);
                 }
-                line.render(Rect::new(0, y, buf.area.width, 1), buf);
-            }
-        })
+            })?;
+        }
+        Ok(true)
+    }
+
+    pub fn clear_visible(&mut self) -> Result<(), B::Error> {
+        self.backend.clear()?;
+        self.terminal.clear()
     }
 
     /// Draw a single frame after adjusting the inline viewport to `desired_height`.
@@ -590,14 +597,37 @@ impl LiveStreamChunker {
         R: Fn(&str) -> Vec<Line<'static>>,
         F: Fn(&str) -> bool,
     {
+        self.push_measured(
+            delta,
+            threshold,
+            |source| render_fn(source).len(),
+            &render_fn,
+            is_fence_open,
+        )
+    }
+
+    /// Commit using a display-row estimate independent of the output representation.
+    pub fn push_measured<T, M, R, F>(
+        &mut self,
+        delta: &str,
+        threshold: usize,
+        measure: M,
+        render_fn: R,
+        is_fence_open: F,
+    ) -> Option<Vec<T>>
+    where
+        M: FnOnce(&str) -> usize,
+        R: Fn(&str) -> Vec<T>,
+        F: Fn(&str) -> bool,
+    {
         self.full_text.push_str(delta);
         self.live_text.push_str(delta);
 
         let threshold = threshold.max(1);
         let hard_limit = threshold.saturating_mul(2);
         let effective = self.effective_live_source();
-        let rendered = render_fn(&effective);
-        if rendered.len() < threshold {
+        let rows = measure(&effective);
+        if rows < threshold {
             return None;
         }
 
@@ -622,10 +652,11 @@ impl LiveStreamChunker {
                         }
                     }
                 }
-                if rendered.len() < hard_limit {
+                if rows < hard_limit {
                     return None;
                 }
             }
+            let rendered = render_fn(&effective);
             if rendered.is_empty() {
                 return None;
             }
@@ -635,7 +666,7 @@ impl LiveStreamChunker {
             return Some(rendered);
         }
 
-        if rendered.len() < hard_limit {
+        if rows < hard_limit {
             // Unclosed fence below 2x threshold: defer commit; caller renders tail within height cap.
             return None;
         }
@@ -644,7 +675,7 @@ impl LiveStreamChunker {
         // boundary; if that prefix contains only the fence header (rendering zero lines), commit
         // the entire current live buffer so the live region actually shrinks.
         let (commit_raw, keep_raw) = split_at_last_newline(&self.live_text);
-        let try_split = |part: &str| -> (Vec<Line<'static>>, Option<FenceContext>) {
+        let try_split = |part: &str| -> (Vec<T>, Option<FenceContext>) {
             let commit_source = match &self.continuation_fence {
                 Some(ctx) => format!("{}\n{}", ctx.opening_line(), part),
                 None => part.to_owned(),
@@ -685,9 +716,9 @@ impl LiveStreamChunker {
     }
 
     /// Flush any uncommitted tail when the message finishes, returning `None` if nothing remains.
-    pub fn finish<R>(&mut self, render_fn: R) -> Option<Vec<Line<'static>>>
+    pub fn finish<T, R>(&mut self, render_fn: R) -> Option<Vec<T>>
     where
-        R: Fn(&str) -> Vec<Line<'static>>,
+        R: Fn(&str) -> Vec<T>,
     {
         if self.live_text.is_empty() {
             self.continuation_fence = None;

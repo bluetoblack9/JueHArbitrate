@@ -442,7 +442,7 @@ fn output_directory(options: &GrabOptions) -> Result<PathBuf, GrabError> {
     Ok(dir)
 }
 
-fn canonical_missing(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn canonical_missing(path: &Path) -> io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut ancestor = absolute.as_path();
     let mut suffix = Vec::new();
@@ -475,7 +475,7 @@ fn canonical_missing(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-fn contains(path: &Path, prefix: &Path) -> bool {
+pub(crate) fn contains(path: &Path, prefix: &Path) -> bool {
     #[cfg(any(windows, target_os = "macos"))]
     {
         let mut path = path.components();
