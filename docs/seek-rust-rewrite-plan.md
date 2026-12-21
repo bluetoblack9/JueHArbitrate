@@ -10,7 +10,7 @@
 
 **Architecture:** 单二进制多表面平台：CLI/TUI/浏览器(serve)/IDE(ACP)/JSON-RPC 五入口驱动同一 agent 循环；循环调用工具、经 DeepSeek-first 多 provider 层流式访问模型；session/memory/skill/checkpoint 持久化；plan/goal/autopilot/subagent/worktree/cron 编排大任务。Rust 用 cargo workspace（8 个 library crate + 1 个根 binary package，共 9 个 package）承接 Go 包边界，tokio 替代 goroutine，ratatui 替代 bubbletea。
 
-**Tech Stack:** Rust (stable 发行版，edition 2024；M0 开工时选定具体 `x.y.z` 写入 `rust-toolchain.toml`，禁浮动 channel) · tokio · reqwest(rustls) · serde/serde_json · ratatui+crossterm · pulldown-cmark+syntect · landlock(Linux) · include_str!/include_dir!；提交 Cargo.lock，CI/发布构建均使用 `--locked`。
+**Tech Stack:** Rust (stable 发行版，edition 2024；M0 开工时选定具体 `x.y.z` 写入 `rust-toolchain.toml`，禁浮动 channel) · tokio · reqwest(rustls) · serde/serde_json · ratatui+crossterm · pulldown-cmark + 自研词法高亮（[D21](DECISIONS.md)） · landlock(Linux) · include_str!/include_dir!；提交 Cargo.lock，CI/发布构建均使用 `--locked`。
 
 **本地源码参照**
 
@@ -102,7 +102,7 @@ Rust 模块按依赖边界拆分，不整包复制上游耦合：checkpoint 的 
 | **M0** | 脚手架 + arbitrate-core | workspace/CI/资产复制/Rust 测试底座 + 15 个叶子包（paths/config/pricing/cache/frontmatter/i18n 等） | 参考源码 ~4.6k + 测试 4.2k | 可复现工程底座；core 测试全绿；Rust mock/fixture 基础设施就绪 | [plans/m0-scaffold-core.md](plans/m0-scaffold-core.md)（**已签收**，`527ec07`） |
 | **M1** | Provider 层 | pkg/deepseek 全量（stream/retry/files/fim/search/vision/asr/tts）+ pkg/llm 四 provider + opencatalog 获取/缓存（llm）及纯数据（core） | ~3.7k | 双 provider crate，mock 测试全过，分层禁令 CI 生效 | [plans/m1-providers.md](plans/m1-providers.md)（**已签收**，PR #9 `a9cb906`；8 项手工在线门控未验证） |
 | **M2** | 状态 + 工具 + headless agent | session/memory/checkpoint/skill/assets + 24 静态逻辑工具（20 目录含 MCP 桥，动态工具另计）+ permission/hooks/sandbox/suggester + agent 循环 + print 模式 CLI/-install | ~27k（最大） | **首个可用 CLI**：Rust 新建/重启/续作链路与 headless 行为验收 | [plans/m2-headless-agent.md](plans/m2-headless-agent.md)（**已签收**，PR #10/#12/#13/#15/#16/#17/#18，收口合并 `db266c2`；`live_deepseek_smoke` 手工在线门控未验证） |
-| **M3** | TUI + upgrade | internal/tui 全量 + clipimage + skilldistill + upgrade + askuser UI 侧 | ~14k | 完整交互 TUI，Rust 场景测试与快照通过 | [M3 阶段拆分](plans/m3-tui.md) · [当前开工入口](MIGRATION.md#1-主阶段与当前进度总览) |
+| **M3** | TUI + upgrade | internal/tui 全量 + clipimage + skilldistill + upgrade + askuser UI 侧 | ~14k | 完整交互 TUI，Rust 场景测试与快照通过 | [M3 阶段拆分](plans/m3-tui.md) · [阶段验收矩阵](m3-test-matrix.md) · [当前开工入口](MIGRATION.md#1-主阶段与当前进度总览) |
 | **M4** | 编排 | subagent/worktree/goal/autopilot/routines(cron) + 4 个工具（含 schedule_wakeup） | ~10.7k（含从 M2 移入的 wakeup） | 并行 worktree 子代理、goal 循环、零 daemon 调度 | [plans/m4-orchestration.md](plans/m4-orchestration.md)（占位概要） |
 | **M5** | 表面 + 运维 | rpc/acp/controlplane(serve)/servecli/keyscli/dream/benchmark | ~7.2k | 五入口齐全；web 前端原样嵌入跑通 | [plans/m5-surfaces.md](plans/m5-surfaces.md)（占位概要） |
 | **M6** | Rust 全量验收 + 发布 | Rust eval/benchmark / 自有存储续作终验 / 缓存实测 / 三平台发布构建 | 验收为主 | 满足 Rust 行为与质量门禁的发布产物 | [plans/m6-acceptance-release.md](plans/m6-acceptance-release.md)（占位概要） |
