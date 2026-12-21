@@ -100,3 +100,17 @@ M2（状态 + 工具 + Headless Agent + 首个可用 CLI）全部 7 份子执行
 | M2（Headless 1 项） | `tests/m2_acceptance.rs::live_deepseek_smoke` | `arbitrate -p` 真实 DeepSeek 在线冒烟 | `#[ignore]`，`SEEK_SMOKE=1` + `DEEPSEEK_API_KEY` | **未运行（未验证）** |
 
 > 未补齐实测证据前，不得声称真实外部服务调用、在线计费资格或在线前缀缓存命中率已验证。
+
+# M3 收口核对
+
+以 [M3 验收矩阵](m3-test-matrix.md) 和 [Plan 5 真实终端记录](archive/m3-plan5-tui-integration/README.md#真实终端手测) 为准。M3 尚未签收。以下区分已合入的实现、仍由 M3 负责的实测和后续阶段范围。
+
+| 来源 | 已合入的实现 | 验收边界 |
+| --- | --- | --- |
+| M0、M2 | Windows UNC 卷根保护、Unicode 简单大小写折叠、交互 PATH 提示、用户键位加载和分发 | 内存后端覆盖 PATH，真实首次提示与自定义键位待验 |
+| M1、M2 | Inline TUI、权限与问答、剪贴板、模型选择及实时目录刷新、手动与自动技能提炼、草案相似度和差异 | 三平台终端交互待验。上表 9 项在线门控状态不变 |
+| M1、M2 | 共享升级服务、独立渠道、检查缓存、校验与替换 | 回环源与 Windows 原生 CI 已覆盖替换和重启。Linux 与 Windows 终端操作仍须单独取证 |
+
+M3 仍需完成 macOS 原生滚动与键位、Linux musl 交互和剪贴板降级、Windows Terminal 中文输入与 legacy conhost 守卫等手测。保留 [Plan 4](reviews/m3-plan4-tui-engine-code-review.md) 的剪贴板替身及 [Plan 5](reviews/m3-plan5-tui-integration-code-review.md) 的 MCP、后台任务间歇失败记录。复现时保留平台、并发负载、子进程启动时长和原始错误。
+
+后续归属沿用 [M3 阶段边界](plans/m3-tui.md#1-阶段概述) 与 M2 移交清单。M4 接入目标循环、子代理、工作树、调度、徽章和通知。M5 接入远程协议、Web、运维命令和语音。M6 验证正式发布源与发布构建、在线前缀缓存、Rust 评测及存量上游归档清理。旧数据与配置兼容始终排除。

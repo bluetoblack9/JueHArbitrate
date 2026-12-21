@@ -126,6 +126,7 @@ fn version(path: &Path, want: &str) {
     let out = isolated(path).arg("-version").output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), want);
+    eprintln!("{} -version → {want}", path.display());
 }
 
 // Hold the old executable inside a real, in-flight provider request during replacement.
@@ -195,6 +196,10 @@ impl Running {
     }
     fn finish(mut self, mut socket: TcpStream) {
         assert!(self.0.try_wait().unwrap().is_none());
+        eprintln!(
+            "PID {} still running before releasing the response",
+            self.0.id()
+        );
         let body = "data: {\"choices\":[{\"delta\":{\"content\":\"pong\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         socket.flush().unwrap();
@@ -204,6 +209,7 @@ impl Running {
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
                 assert!(status.success());
+                eprintln!("PID {} exited successfully", self.0.id());
                 break;
             }
             assert!(Instant::now() < deadline, "CLI failed to stop");
@@ -212,6 +218,8 @@ impl Running {
     }
 }
 pub(super) async fn verify() {
+    use sha2::{Digest, Sha256};
+
     let tmp = tempfile::tempdir().unwrap();
     let root = arbitrate_core::paths::canonical_project_root(tmp.path()).unwrap();
     let (target, new) = prepare(&root);
@@ -223,6 +231,7 @@ pub(super) async fn verify() {
     );
     version(&target, "arbitrate 0.1.0");
     let old = fs::read(&target).unwrap();
+    eprintln!("Before upgrade SHA-256 {:x}", Sha256::digest(&old));
 
     // Failure injection must preserve the runnable old binary untouched.
     {
@@ -261,11 +270,16 @@ pub(super) async fn verify() {
         )
         .await;
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        let installed = fs::read(&target).unwrap();
+        eprintln!(
+            "{flag} exited {code}, SHA-256 {:x}",
+            Sha256::digest(&installed)
+        );
         if let Some((child, socket)) = running {
-            assert!(fs::read(&target).unwrap() == new);
+            assert!(installed == new);
             child.finish(socket);
         } else {
-            assert!(fs::read(&target).unwrap() == old)
+            assert!(installed == old)
         }
     }
     #[cfg(unix)]
@@ -278,7 +292,8 @@ pub(super) async fn verify() {
     version(&target, "arbitrate 1.2.3");
     let backup = root.join("arbitrate.exe.old");
     if cfg!(windows) {
-        assert!(fs::read(&backup).unwrap() == old)
+        assert!(fs::read(&backup).unwrap() == old);
+        eprintln!("arbitrate.exe.old matches the original after -version");
     }
     let unrelated = root.join("unrelated.exe.old");
     fs::write(&unrelated, b"keep-me").unwrap();
@@ -289,4 +304,5 @@ pub(super) async fn verify() {
         unrelated.exists(),
         "startup cleanup must remove only its own .old"
     );
+    eprintln!("Normal restart verified, no matching backup remains, unrelated.exe.old retained");
 }
