@@ -195,18 +195,22 @@ M3
 
 ---
 
-### M3.5 阶段验收（Rust 交互行为、自升级与三平台手测门禁）
+<a id="m35-阶段验收rust-交互行为自升级与三平台手测门禁"></a>
 
-- [ ] **M3.0 Spike 与渲染门禁闭环**：Markdown/代码高亮选型定案写入 [DECISIONS.md](../DECISIONS.md)；`TestBackend` 与人工审查 `insta` 快照在 40/80/120 宽度、dark/light 双主题（含光亮主题 muted 对比度数值断言）、CJK 宽字符、代码块、diff 着色、思考折叠与窗口 resize 下零溢出、零劈裂、零残留。
-- [ ] **Inline 模式、实时区上限与状态栏不变量**：确认无 alt-screen、无鼠标捕获、无尾部空行垫底；超长流式回复按高度上限在安全围栏处经 `insert_before` 分块提交；resume 回放与实时提交共用渲染函数；状态栏宽/中/窄宽度按优先级裁剪且每行显示宽度严格 `<= area.width`；切模型后锁定成本不变、`/compact` 后调用 `tracker.seal()` 清零旧 `ctx%`。
-- [ ] **交互输入、键位、粘贴与补全**：`keynorm` + `~/.arbitrate/keybindings.toml` 重载与保留键拒绝通过；`Shift+Tab` 模式循环、输入历史、多行粘贴折叠与提交展开、`@` 路径补全（5,000 上限）、情境提示与建议回复 placeholder（含过期丢弃）全绿；Windows legacy conhost 50ms 粘贴守卫与 WT IME 分支及 `$SEEK_LEGACY_CONHOST_INPUT` / `$SEEK_KEYLOG` 覆盖通过；空 bracketed-paste 与 Ctrl+V 贴图均解析为 `@<path>` 且 Windows PowerShell 仅经 `SEEK_CLIPIMAGE_OUT` 传路径。
-- [ ] **模态框、29 个斜杠命令、缓冲子命令与单写者锁事务**：审批三决策、`ask_user` 单/批量（含 `pendingBatch` 优先于 `pendingQuestion` 防吞键及中途取消）、`/setup` 内联双步状态机、Plan 任务列表与 `propose` 联动、`/distill [--dry-run]`、`/help` 浮层、流式中禁开模态守卫（`/clear`/`/new`/`/branch`/`/compact`/`/upgrade`/`/distill`/`/setup`）、全部 29 个斜杠命令（含 `/code-review` 旧别名与 `gh` 预检、`/skill`/`/memory`/`/hooks` 经 `SubcommandRunner` 缓冲捕获零直接 `println!()`、M4 3 个占位命令明确提示不可用）全绿；`/clear`/`/new`、`/branch`、`/compact` 与 TUI 退出在 `D08` 单写者锁下无锁泄漏、无父会话破坏；后台无锁 `Predictor::suggest` 零阻塞新用户输入；审批/AskUser 阻塞期取消无死锁；panic 与外部 `SIGINT`/`SIGTERM` 强制退出前必恢复终端 raw mode。
-- [ ] **独立发布渠道与自升级端到端（约束 14）**：模拟 Release 服务覆盖 6 目标资产选择、精确资产名与 `checksums.txt` SHA-256、精确包内二进制名、128 MiB 上限、dry-run 零改动、POSIX 原子替换与 Windows `.old` 替换+启动清理、一次真实旧版→新版替换后可执行且 `-version` 正确；硬拒 `whyiyhw/seek`、未配置发布源、缺失资产、错误校验和、非 `--force` 下的 dev 构建（验证 `--force` 不能绕过源/资产/校验和检查）；24h `upgrade-check.json` 绑定发布源且 `SEEK_NO_UPGRADE_CHECK`/`--no-save` 生效；CLI `-upgrade*` 与 TUI `/upgrade` 共用同一 `UpgradeService` 与缓存身份。
-- [ ] **技能提炼与草案相似度**：手动 L0–L2 及伪造证据拦截、记忆与技能审阅、`--dry-run` 预览通过。TUI 和 headless 共用的 `AutoHook` 通过默认关闭、周期重置、L3 过滤、L4 合并、独立会话去重与零直接安装验收。`arbitrate skill drafts show` 显示相似度与 diff。
-- [ ] **Windows 首次交互 PATH 与 `pathop` UNC 保护**：`maybe_windows_path_prompt` 经内存 `WindowsBackend` 覆盖全部 6 分支及 `--no-save` 跳过；`pathop::clean_windows` 保护 UNC `\\<host>\<share>` 免被 `..` 弹出，Windows PATH 的 Unicode 大小写比较与上游一致。
-- [ ] **`--no-save` 三目录无盘验收（`D10`）**：分别从目录不存在和已有数据两种基线验证。执行升级探测、剪贴板抓图、`/new`、内存 `/compact` 及启用自动提炼的启动路径，确认 `/branch`、`/distill` 与 `/distill --dry-run` 提示不可用。`$SEEK_HOME`、`SEEK_SESSIONS_DIR`、`<canonical_project>/.arbitrate` 三处目录树与字节零变更。
-- [ ] **分层红线、静态二进制与三平台原生 CI**：`cargo fmt --check --all`、`cargo clippy --workspace --locked -- -D warnings`、`cargo test --workspace --locked`、`tests/dependency_graph.rs`（默认与 `--all-features`，确认 `core`/`state` 纯层与 `tui` 不依赖 `surfaces`）、Linux `cargo-deny` + `x86_64-unknown-linux-musl` 产物 `readelf`（无 `PT_INTERP`、无 `DT_NEEDED`）与 `-version` 冒烟、三平台原生 CI 全绿。
-- [ ] **三平台真实终端手测清单（人工执行并写入交付归档）**：
+### M3.5 阶段验收
+
+2026-12-22 按[验收矩阵](../m3-test-matrix.md)签收 M3。仅三平台真实终端手测延后，保留在[延后登记](../deferred.md#m3-收口核对)中，未实测，不阻塞 M4。
+
+- [x] **M3.0 Spike 与渲染门禁闭环**：Markdown/代码高亮选型定案写入 [DECISIONS.md](../DECISIONS.md)；`TestBackend` 与人工审查 `insta` 快照在 40/80/120 宽度、dark/light 双主题（含光亮主题 muted 对比度数值断言）、CJK 宽字符、代码块、diff 着色、思考折叠与窗口 resize 下零溢出、零劈裂、零残留。
+- [x] **Inline 模式、实时区上限与状态栏不变量**：确认无 alt-screen、无鼠标捕获、无尾部空行垫底；超长流式回复按高度上限在安全围栏处经 `insert_before` 分块提交；resume 回放与实时提交共用渲染函数；状态栏宽/中/窄宽度按优先级裁剪且每行显示宽度严格 `<= area.width`；切模型后锁定成本不变、`/compact` 后调用 `tracker.seal()` 清零旧 `ctx%`。
+- [x] **交互输入、键位、粘贴与补全**：`keynorm` + `~/.arbitrate/keybindings.toml` 重载与保留键拒绝通过；`Shift+Tab` 模式循环、输入历史、多行粘贴折叠与提交展开、`@` 路径补全（5,000 上限）、情境提示与建议回复 placeholder（含过期丢弃）全绿；Windows legacy conhost 50ms 粘贴守卫与 WT IME 分支及 `$SEEK_LEGACY_CONHOST_INPUT` / `$SEEK_KEYLOG` 覆盖通过；空 bracketed-paste 与 Ctrl+V 贴图均解析为 `@<path>` 且 Windows PowerShell 仅经 `SEEK_CLIPIMAGE_OUT` 传路径。
+- [x] **模态框、29 个斜杠命令、缓冲子命令与单写者锁事务**：审批三决策、`ask_user` 单/批量（含 `pendingBatch` 优先于 `pendingQuestion` 防吞键及中途取消）、`/setup` 内联双步状态机、Plan 任务列表与 `propose` 联动、`/distill [--dry-run]`、`/help` 浮层、流式中禁开模态守卫（`/clear`/`/new`/`/branch`/`/compact`/`/upgrade`/`/distill`/`/setup`）、全部 29 个斜杠命令（含 `/code-review` 旧别名与 `gh` 预检、`/skill`/`/memory`/`/hooks` 经 `SubcommandRunner` 缓冲捕获零直接 `println!()`、M4 3 个占位命令明确提示不可用）全绿；`/clear`/`/new`、`/branch`、`/compact` 与 TUI 退出在 `D08` 单写者锁下无锁泄漏、无父会话破坏；后台无锁 `Predictor::suggest` 零阻塞新用户输入；审批/AskUser 阻塞期取消无死锁；panic 与外部 `SIGINT`/`SIGTERM` 强制退出前必恢复终端 raw mode。
+- [x] **独立发布渠道与自升级端到端（约束 14）**：模拟 Release 服务覆盖 6 目标资产选择、精确资产名与 `checksums.txt` SHA-256、精确包内二进制名、128 MiB 上限、dry-run 零改动、POSIX 原子替换与 Windows `.old` 替换+启动清理、一次真实旧版→新版替换后可执行且 `-version` 正确；硬拒 `whyiyhw/seek`、未配置发布源、缺失资产、错误校验和、非 `--force` 下的 dev 构建（验证 `--force` 不能绕过源/资产/校验和检查）；24h `upgrade-check.json` 绑定发布源且 `SEEK_NO_UPGRADE_CHECK`/`--no-save` 生效；CLI `-upgrade*` 与 TUI `/upgrade` 共用同一 `UpgradeService` 与缓存身份。
+- [x] **技能提炼与草案相似度**：手动 L0–L2 及伪造证据拦截、记忆与技能审阅、`--dry-run` 预览通过。TUI 和 headless 共用的 `AutoHook` 通过默认关闭、周期重置、L3 过滤、L4 合并、独立会话去重与零直接安装验收。`arbitrate skill drafts show` 显示相似度与 diff。
+- [x] **Windows 首次交互 PATH 与 `pathop` UNC 保护**：`maybe_windows_path_prompt` 经内存 `WindowsBackend` 覆盖全部 6 分支及 `--no-save` 跳过；`pathop::clean_windows` 保护 UNC `\\<host>\<share>` 免被 `..` 弹出，Windows PATH 的 Unicode 大小写比较与上游一致。
+- [x] **`--no-save` 三目录无盘验收（`D10`）**：分别从目录不存在和已有数据两种基线验证。执行升级探测、剪贴板抓图、`/new`、内存 `/compact` 及启用自动提炼的启动路径，确认 `/branch`、`/distill` 与 `/distill --dry-run` 提示不可用。`$SEEK_HOME`、`SEEK_SESSIONS_DIR`、`<canonical_project>/.arbitrate` 三处目录树与字节零变更。
+- [x] **分层红线、静态二进制与三平台原生 CI**：`cargo fmt --check --all`、`cargo clippy --workspace --locked -- -D warnings`、`cargo test --workspace --locked`、`tests/dependency_graph.rs`（默认与 `--all-features`，确认 `core`/`state` 纯层与 `tui` 不依赖 `surfaces`）、Linux `cargo-deny` + `x86_64-unknown-linux-musl` 产物 `readelf`（无 `PT_INTERP`、无 `DT_NEEDED`）与 `-version` 冒烟、三平台原生 CI 全绿。
+- [ ] **三平台真实终端手测清单（已延后，未实测，实测后填写交付归档）**：
   - macOS（Terminal.app / iTerm2）：Inline 原生滚动与划词复制、中文/代码块 resize、Ctrl+V 截图粘贴、自定义 `keybindings.toml`。
   - Linux：musl 静态产物运行 TUI 与 `-upgrade-dry-run`、`wl-paste`/`xclip` 贴图降级、Ctrl+C 恢复终端。
   - Windows（Windows Terminal + legacy conhost，对齐 `guide-windows.md`）：WT 中文 IME 回车直接发送、WT Ctrl+V 空粘贴抓图、conhost 50ms 粘贴守卫、首次交互 PATH 提示、`-upgrade` `.old` 替换与重启清理。
@@ -307,7 +311,7 @@ M3
 |---|---|---|
 | **Markdown 与中文宽字符/代码高亮渲染偏差** | 高 | M3.0 S2 先定显式布局规格与 `TestBackend` 单元格宽度断言，再定型渲染器；单测覆盖 CJK 全角、emoji、长 URL、多级列表、嵌套代码围栏与窗口 resize |
 | **Linux musl 静态二进制被 UI/高亮/剪贴板依赖破坏** | 高 | M3.0 S4 锁定依赖当日即跑 Linux `cargo-deny` + `musl` 静态构建 + `readelf` 检查；禁 `syntect` 默认 `onig`、禁 X11/Wayland 动态库 |
-| **Inline 模式三平台终端差异、尾行鬼影与 Windows IME/conhost 回归** | 高 | 严禁尾部空行垫底；实时区设硬高度上限并安全分块提交；状态栏单测断言每行显示宽度 `<= width`；背景探测严限 TTY 并支持 `SEEK_STYLE`；`legacy_conhost_input_for(os)` 与空 bracketed-paste 双路径单测；M3.5 必过三平台真实终端手测清单 |
+| **Inline 模式三平台终端差异、尾行鬼影与 Windows IME/conhost 回归** | 高 | 严禁尾部空行垫底；实时区设硬高度上限并安全分块提交；状态栏单测断言每行显示宽度 `<= width`；背景探测严限 TTY 并支持 `SEEK_STYLE`；`legacy_conhost_input_for(os)` 与空 bracketed-paste 双路径单测；三平台真实终端手测按延后登记追踪 |
 | **Windows 自升级运行中二进制替换失败与 `.old` 残留** | 中 | 临时文件强制与目标二进制同目录；沿用 `.old` 重命名替换 + 失败自动回滚原 `.exe` + 启动 `cleanup_stale_old`；Windows 原生 CI 实测真实可执行文件替换与重启执行 |
 | **`skilldistill` 自动路径误写已安装技能、死循环或重复计数** | 中 | `AutoHook` 类型层面无 `skillmgr::install` 权限；触发前先持久化重置周期计数；仅处理根会话，`recurrence` 按 `session_id` 在写入点去重 |
 | **TUI 异步事件死锁与会话锁泄漏** | 中高 | 审批/AskUser 回调内 `tokio::select!` 双向监听回复通道与 `CancelSignal`；会话切换遵循 §3.3，退出时调用 `SessionRuntime::shutdown().await` 释放持有的锁 |

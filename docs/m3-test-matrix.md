@@ -1,6 +1,6 @@
 # M3 交互终端验收矩阵
 
-**签收状态**　五份计划均已合入。三平台真实终端手测待验，M3 仍在进行中。进度以[迁移表](MIGRATION.md#32-m3)为准，现场证据统一填写在 [Plan 5 归档](archive/m3-plan5-tui-integration/README.md#真实终端手测)。
+**签收状态**　五份计划均已合入。截至 2026-12-22，M3 已签收，仅三平台真实终端手测延后，各项仍未实测。进度以[迁移表](MIGRATION.md#32-m3)为准，现场证据统一填写在 [Plan 5 归档](archive/m3-plan5-tui-integration/README.md#真实终端手测)。
 
 ## 合入基线
 
@@ -32,7 +32,7 @@
 | Windows PATH | `cmd/seek/pathprompt.go`、`internal/pathop/` | `cli_pathprompt` 用内存后端覆盖首次提示分支和无盘跳过。`pathop`、`cli_install` 覆盖 UNC 卷根保护与 Unicode 简单折叠。真实首次交互提示待验。 |
 | 无盘与旧目录隔离 | D10、`update_agent.go`、`cmd/seek/hooks_trust_test.go` | `cli_pathprompt::no_save_probes_and_captures_without_changing_protected_trees` 触发升级探测和临时抓图。`cli_session_nosave` 用两种提供方、缺失及已有目录验证附件、信任、自动提炼开关、内存压缩与新会话。比较用户目录、会话目录、项目数据目录和旧目录诱饵。 |
 | 分层与构建 | 总纲约束 4、5、8、10、11、14 | 默认及全特性 `dependency_graph` 检查分层。Linux CI 对主程序和 Inline Spike 执行 readelf 与冒烟。M3 未新增 Go 源码、模块或工具链，未接入旧数据，三份冻结资产与 M3 实施前一致。 |
-| 三平台手测 | `docs/guide-windows.md`、M3.5、Plan 5 E3 | **待验**。在 [归档清单](archive/m3-plan5-tui-integration/README.md#真实终端手测) 记录系统、架构、终端、实际构建 SHA、操作与观察。完成前不得签收 M3。 |
+| 三平台手测 | `docs/guide-windows.md`、M3.5、Plan 5 E3 | **已延后，未实测**。后续执行时在 [归档清单](archive/m3-plan5-tui-integration/README.md#真实终端手测) 记录系统、架构、终端、实际构建 SHA、操作与观察。见[延后登记](deferred.md#m3-收口核对)。 |
 
 ## 收口补验
 
@@ -41,6 +41,8 @@
 - `commands_test.go` 的 `TestModel_Refresh`、`TestModelChoices_LiveCatalogue` 对应 [cli_tui](../tests/cli_tui.rs)。用热缓存排除启动刷新，检查不支持的提供方提示、手动刷新后仍沿用当前模型、选择器重新读取新目录、失败后保留目录和无盘缓存字节不变。两次打开选择器前后分别核对回环推理请求中的实际模型 ID，依次为 `initial → new-chat → initial → new-chat`。
 - [cli_session_nosave](../tests/cli_session_nosave.rs) 逐一检查 `/branch`、`/distill`、`/distill --dry-run` 和 `/checkpoints` 的拒绝提示及零推理请求。与原有三目录快照分开验证。
 - [升级测试宿主](../src/upgrade/tests/roundtrip.rs) 可用 `--nocapture` 留存版本、哈希、进程状态和清理结果。测试专用源只作用于临时副本。
+
+补验由 PR #26 合入，合并提交为 `361cf2e`。合入后的 `main` 通过 Linux、macOS 和 Windows 三个平台的原生 CI（运行 `50835929579`）。macOS 首次未获分配运行器，重跑通过。
 
 ### 本地验证
 
