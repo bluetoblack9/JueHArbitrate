@@ -5,10 +5,14 @@
 - 本次为首次增量评审，完成 2/2 轮（继承首次完整评审 3/3 轮，未进入后续阶段）。第一轮按四组独立复查全部 D1–D8、E1–E3 及三平台 CI 风险，发现并集中修复 2 项跨平台 P0 与 15 项 P1。第二轮复核全部修复代码与测试，补抓并修复 3 项 P1（`tui_review::patch` 15,000 字节边界空白流式扫描、`AgentControl::wait_idle` 丢失唤醒死锁、`Changes::apply_and_clear` 活跃态保护），随后重跑全量本地门禁通过。
 - [冻结计划](../superpowers/plans/2026-12-20-m3-plan5-tui-integration.md) 第 1–175 行含末行 LF 的 SHA-256 为 `c0030022123fccd020c6ca3946afad29689b543ea5bc63f63c0cbbc13836bef6`。正文、计划评审状态和实施记录均未修改。
 - 实施前 HEAD 为 `265ae1fd015bae2a47df01079ee797aeeef3868d`，分支 `feat/m3-plan5-tui-integration`。本轮入口工作区指纹为 `e79015b35383d99cbed41f9d4ef0550d8bb208ad94779dad7f8994cec4bae012`（首次完整评审基线）。
-- 最终验收指纹为 `1879799702f9ba3bd4a7970fc0c190d0f6140a39f98344044cc80df197a2b68b`。共 53 个文件（排除 `docs/reviews/`），覆盖计划、源码、测试和 CI 配置。复核时从仓库根目录按以下命令计算，排除代码评审记录。
+- 最终验收指纹为 `1879799702f9ba3bd4a7970fc0c190d0f6140a39f98344044cc80df197a2b68b`。共 53 个文件（排除 `docs/reviews/`），覆盖计划、源码、测试和 CI 配置。实现提交为 `5dd71edeaa4a268312f7a68bb935823c0040dfeb`。推送提交 `8ab96a7825808b78c3778b1b7a50f7889e8d2bf4` 仅增加评审记录。可从仓库根目录直接复算已提交内容。
 
 ```sh
-(git diff --name-only HEAD; git ls-files --others --exclude-standard) | LC_ALL=C sort -u | sed '/^docs\/reviews\//d' | while IFS= read -r file; do shasum -a 256 "$file"; done | shasum -a 256
+git diff --name-only 265ae1f 8ab96a7 -- . ':(exclude)docs/reviews/**' |
+  LC_ALL=C sort -u |
+  while IFS= read -r file; do
+    git show "8ab96a7:$file" | shasum -a 256 | sed "s|  -$|  $file|"
+  done | shasum -a 256
 ```
 
 ## 覆盖与复核
@@ -63,6 +67,18 @@
 
 **失败复测与 P2 观察**　根包定向运行两次出现 MCP 替身初始化 `deadline exceeded`，4 项断言缺少 `fixture__raw`。其中一次已在沙箱外，不能归因于沙箱。相同参数在其他构建结束后通过，最终工作区也通过。未改超时、未跳过断言。根因尚未确认，后续 CI 观察启动时延。实施记录中的 bgjob 间歇失败本轮全测未复现。
 
+### 推送基线复核
+
+复核 `8ab96a7` 时工作区干净。冻结计划、锁定上游和 53 个验收文件的指纹均与已通过的增量评审一致。沿用完整评审 3/3、增量评审 2/2 的结论，未开启新一轮全量评审。定向复核会话取消和分支授权、排队派发与设置同步、评审差异截断、提炼测试的管道读取。未发现新增 P0/P1。仅更新本记录。
+
+macOS arm64、Rust 1.90.0 下复跑以下 101 项，全部通过，退出码均为 0。MCP 初始化超时未复现。
+
+| 命令 | 本次通过数 |
+| --- | --- |
+| `cargo test --locked -p arbitrate --lib cli::tui_review::tests -- -q` | 8 |
+| `cargo test --locked -p arbitrate --test tui_session --test cli_session_nosave --test cli_tui -- -q` | 20 |
+| `cargo test --locked -p arbitrate-tui --test interaction --test runtime --test modal --test review -- -q` | 73 |
+
 **未解决 P0/P1、未完成改动与清理**　无。保留已验证的修复和回归测试，无临时调试改动。
 
-**集成与签收**　未执行提交、推送、三平台原生 CI、归档、PR 或合并。Linux musl、Windows 原生运行中替换和 .old 清理待对应 runner。三平台真实终端手测按 M3 §5 和计划 E3 待验，脚本终端不替代手测。依据评审规范 §7.1，本结论仅适用于上述本地基线。
+**集成与签收**　已核实 GitHub Actions 运行 `50779161326` 对应推送提交 `8ab96a7`。Linux、macOS、Windows 三个原生任务均通过，包括 Linux 依赖审计及 musl 静态构建、Windows 运行中升级与重启。三平台真实终端手测按 M3 §5 和计划 E3 待验，脚本终端不替代手测。本次未归档、发起 PR 或合并。
