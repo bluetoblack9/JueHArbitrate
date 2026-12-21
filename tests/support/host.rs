@@ -53,6 +53,13 @@ fn dispatch() {
             .unwrap()
         });
         let host = Host {
+            terminal_script: env::var_os("TEST_TTY").map(|_| {
+                env::var("TEST_INPUT")
+                    .unwrap_or_else(|_| "/exit".into())
+                    .lines()
+                    .map(String::from)
+                    .collect()
+            }),
             endpoint: Some(env::var("TEST_ENDPOINT").unwrap().parse().unwrap()),
             catalog,
             terminal: Some(env::var_os("TEST_TTY").is_some()),

@@ -25,6 +25,7 @@ use arbitrate_state::{
     memory::ProjectMemory,
     session::{SCHEMA_VERSION, Session, SessionWriter, Store, generate_id, generate_id_at},
     skill::{self as state_skill, SkillSet},
+    skillmgr::DraftStore,
     skillstats::StatsWriter,
 };
 use arbitrate_tools::{
@@ -114,6 +115,20 @@ pub struct PredictionSnapshot {
     pub predictor: Predictor,
 }
 
+/// Handles for an interactive distillation, owned independently of the session lock.
+pub struct ManualDistill {
+    pub memory: Arc<ProjectMemory>,
+    pub memory_distiller: Arc<Distiller>,
+    pub skill: Option<ManualSkillDistill>,
+    pub clock: tools::memorytool::ClockFn,
+}
+
+#[derive(Clone)]
+pub struct ManualSkillDistill {
+    pub distiller: Arc<skilldistill::Distiller>,
+    pub drafts: Arc<DraftStore>,
+}
+
 /// Outcome of [`SessionRuntime::compact_session`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactOutcome {
@@ -145,6 +160,7 @@ pub struct NewSessionOutcome {
 /// completion, including during shutdown. Request cancellation through `CancelSignal`:
 /// dropping the future cannot stop an in-flight blocking write or finish its handoff.
 pub struct SessionRuntime {
+    initial_counts: (usize, usize),
     pub agent: Agent,
     pub tracker: Arc<Tracker>,
     pub id: String,
@@ -154,6 +170,8 @@ pub struct SessionRuntime {
     pub router: Router,
     memory: Arc<MemoryHook>,
     skill_distill: Option<Arc<AutoHook>>,
+    manual_memory_distiller: Option<Arc<Distiller>>,
+    manual_skill_distill: Option<ManualSkillDistill>,
     memory_project: Option<Arc<ProjectMemory>>,
     policy: Arc<Policy>,
     user_skills_dir: PathBuf,
@@ -320,6 +338,7 @@ impl<'a> SessionBuilder<'a> {
             _ => generate_id().map_err(|err| SessionStartError::Other(err.to_string()))?,
         };
         let tracker = Arc::new(Tracker::new());
+        let initial_counts = prior.map_or((0, 0), |s| (s.turns as usize, s.tool_calls as usize));
         let history = if let Some(s) = prior {
             if s.committed_message_count != s.messages.len() {
                 return Err(SessionStartError::Other(
@@ -403,6 +422,7 @@ impl<'a> SessionBuilder<'a> {
         if self.memory.distiller.is_none() {
             self.memory.distiller = client.clone().map(|c| Arc::new(Distiller::new(c)));
         }
+        let manual_memory_distiller = self.memory.distiller.clone();
         let memory_project = self.memory.project.clone();
         let memory = Arc::new(MemoryHook::new(self.memory));
         memory.register(&mut cfg.hooks);
@@ -424,20 +444,24 @@ impl<'a> SessionBuilder<'a> {
         Arc::new(shell).register(&mut cfg.hooks);
         // Register even when currently disabled: a later /new re-reads the switch.
         // A memory-only session has neither a cadence file nor a draft writer.
-        let skill_distill = match (save, &client, &store_ref) {
+        let (skill_distill, manual_skill_distill) = match (save, &client, &store_ref) {
             (true, Some(client), Some(store)) => {
                 let distiller = skilldistill::Distiller::new(client.clone()).with_model(
                     std::env::var(skilldistill::ENV_SKILL_DISTILL_MODEL).unwrap_or_default(),
                 );
-                let hook = Arc::new(AutoHook::new(AutoOptions {
-                    project_id: project_id(&self.cwd),
-                    project_dir: self.paths.project_dir(&self.cwd),
+                let manual = ManualSkillDistill {
                     distiller: Arc::new(distiller),
-                    sessions: Arc::new(store.clone()),
-                    drafts: Arc::new(arbitrate_state::skillmgr::DraftStore::new(
+                    drafts: Arc::new(DraftStore::new(
                         self.paths.user_skills(),
                         Some(clock.clone()),
                     )),
+                };
+                let hook = Arc::new(AutoHook::new(AutoOptions {
+                    project_id: project_id(&self.cwd),
+                    project_dir: self.paths.project_dir(&self.cwd),
+                    distiller: manual.distiller.clone(),
+                    sessions: Arc::new(store.clone()),
+                    drafts: manual.drafts.clone(),
                     stats: self.skill_stats.as_ref().map(|(writer, _)| writer.clone()),
                     skills: skills_slot.clone(),
                     memory: memory_project.clone(),
@@ -453,9 +477,9 @@ impl<'a> SessionBuilder<'a> {
                 }));
                 cfg.hooks
                     .register_session_start("skill-distill", hook.clone());
-                Some(hook)
+                (Some(hook), Some(manual))
             }
-            _ => None,
+            _ => (None, None),
         };
         let settings = cfg.think_settings.clone();
         let path_dirs = self.bash.path_dirs.clone();
@@ -605,6 +629,7 @@ impl<'a> SessionBuilder<'a> {
                 .map(|w| w.message),
         );
         let session = SessionRuntime {
+            initial_counts,
             agent,
             tracker,
             id,
@@ -614,6 +639,8 @@ impl<'a> SessionBuilder<'a> {
             router,
             memory,
             skill_distill,
+            manual_memory_distiller,
+            manual_skill_distill,
             memory_project,
             policy: self.policy,
             user_skills_dir: self.paths.user_skills(),
@@ -653,8 +680,58 @@ impl SessionRuntime {
         &self.policy
     }
 
+    /// Includes the resumed prefix without charging those turns to end hooks again.
+    pub fn counts(&self) -> (usize, usize) {
+        let state = self.ledger.state.lock().unwrap();
+        (
+            self.initial_counts.0.saturating_add(state.turns),
+            self.initial_counts.1.saturating_add(state.calls),
+        )
+    }
+
+    pub fn created_at(&self) -> Option<i64> {
+        self.ledger
+            .state
+            .lock()
+            .unwrap()
+            .writer
+            .as_ref()
+            .map(|w| w.session().created_at)
+    }
+
+    pub async fn sync_settings(&self) -> Result<(), String> {
+        if self.ledger.is_failed() || !self.is_saving() {
+            return Ok(());
+        }
+        self.sync_parent_before_switch().await
+    }
+
     pub fn memory_project(&self) -> Option<&Arc<ProjectMemory>> {
         self.memory_project.as_ref()
+    }
+
+    pub fn manual_distill(&self) -> Result<ManualDistill, String> {
+        if self.agent.is_active() {
+            return Err("wait for the current turn to finish".into());
+        }
+        if self.ledger.is_failed() {
+            return Err("session must be reopened after a failed commit".into());
+        }
+        let memory = self
+            .memory_project
+            .as_ref()
+            .filter(|_| self.is_saving())
+            .ok_or("writable project memory is unavailable in this session")?;
+        let memory_distiller = self
+            .manual_memory_distiller
+            .as_ref()
+            .ok_or("DeepSeek memory distillation is unavailable in this session")?;
+        Ok(ManualDistill {
+            memory: memory.clone(),
+            memory_distiller: memory_distiller.clone(),
+            skill: self.manual_skill_distill.clone(),
+            clock: self.ledger.clock.clone(),
+        })
     }
 
     pub fn checkpoint(&self) -> Option<Arc<CheckpointManager>> {
@@ -1246,6 +1323,7 @@ impl SessionRuntime {
         state.writer = new_writer;
         state.turns = 0;
         state.calls = 0;
+        self.initial_counts = (0, 0);
         drop(state);
         self.id = new_id.clone();
         *self.active_id.write().unwrap() = new_id;

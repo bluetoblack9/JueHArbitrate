@@ -44,6 +44,10 @@ pub enum Intent {
 }
 
 pub enum Msg {
+    UpgradeHint(Option<String>),
+    CommandDone(u64, Result<crate::ports::CommandResult, String>),
+    Observed(arbitrate_agent::memory_hook::ObserveResult),
+    SettingChanged(Setting, Result<(), String>),
     Core(CoreMsg),
     Start,
     Time(Duration, i64),
@@ -56,6 +60,7 @@ pub enum Msg {
     Started(u64, Result<String, String>),
     ModeChanged(Mode, Result<(), String>),
     Idle(u64),
+    IdleSynced(u64, crate::ports::IdleSync),
     Scanned(u64, Vec<String>),
     Captured(u64, Option<Clipboard>),
     Predicted(u64, Option<(PredictionToken, String)>),
@@ -69,7 +74,16 @@ impl From<CoreMsg> for Msg {
 }
 
 #[derive(Debug)]
+pub enum Setting {
+    Model(String),
+    Effort(String),
+}
+#[derive(Debug)]
 pub enum Effect {
+    Reply(crate::modal::ModalReply),
+    Command(u64, crate::ports::CommandRequest),
+    Set(Setting),
+    CancelCommand(u64),
     Commit(Block),
     Prepare(u64, Submission),
     Dispatch(u64, Prepared),

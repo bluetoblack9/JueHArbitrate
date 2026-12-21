@@ -1,8 +1,10 @@
 //! core::filerefs — 文档引用检测（PDF/Word/PPT，DeepSeek 文件输入管线）。
-//! 规格：上游 internal/filerefs（只读参考），Rust std-only 重写。
+//! 规格：上游 internal/filerefs（只读参考）。与 imgrefs 仅共享选择器引用的词法解析。
 //! 与 imgrefs 同型（同 stat 门）；cleanToken/go_ext 故意重复（上游 D-F2：
 //! 两包检测语义已分歧，保持独立，不重构成共享助手）。
 //! rich: 前缀 = 每文件用途升级（D-F1），stat 门控。
+
+use crate::imgrefs::{ReferenceToken, reference_tokens};
 
 /// Go filepath.Ext 镜像（D4-6）：末元素最后点起含点后缀（含位置 0 dotfile）。
 /// 两种斜杠均视为分隔符。Go 在 Linux 上只将 `/` 视为分隔符。
@@ -54,14 +56,32 @@ fn is_doc_with(p: &str, is_regular: &impl Fn(&str) -> bool) -> bool {
 pub fn detect_refs_with(text: &str, is_regular: impl Fn(&str) -> bool) -> Vec<Ref> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for tok in text.split_whitespace() {
-        let mut p = clean_token(tok);
+    for token in reference_tokens(text) {
+        let (mut p, quoted) = match token {
+            ReferenceToken::Plain(token) => (clean_token(token), false),
+            ReferenceToken::Quoted { decoded, raw } => {
+                if !decoded.is_empty() && is_doc_with(&decoded, &is_regular) {
+                    (decoded, true)
+                } else {
+                    let unquoted = raw.trim_matches('"');
+                    if unquoted != decoded
+                        && !unquoted.is_empty()
+                        && is_doc_with(unquoted, &is_regular)
+                    {
+                        (unquoted.to_owned(), true)
+                    } else {
+                        continue;
+                    }
+                }
+            }
+        };
         if p.is_empty() {
             continue;
         }
         let mut rich = false;
         // "rich:" 仅当余下是真实文档时绑定；字面名 "rich:x.pdf" 经 verbatim 回退保留
-        if let Some(rest) = p.strip_prefix(RICH_PREFIX)
+        if !quoted
+            && let Some(rest) = p.strip_prefix(RICH_PREFIX)
             && is_doc_with(rest, &is_regular)
         {
             p = rest.to_string();
@@ -86,4 +106,50 @@ pub fn detect_refs(text: &str) -> Vec<Ref> {
 /// DetectRefs 的 path 投影（F2 表面，不关心用途的调用方）。
 pub fn detect(text: &str) -> Vec<String> {
     detect_refs(text).into_iter().map(|r| r.path).collect()
+}
+
+#[test]
+fn quoted_doc_references_handle_wrappers_adjacent_commas_and_windows_backslashes() {
+    let files = [
+        "report.pdf",
+        "team report.pdf",
+        "a.pdf",
+        "b.docx",
+        r"src\bin\readme.pdf",
+    ];
+    let is_file = |p: &str| files.contains(&p);
+    assert_eq!(
+        detect_refs_with(r#"see @"report.pdf"]"#, is_file),
+        [Ref {
+            path: "report.pdf".into(),
+            rich: false
+        }]
+    );
+    assert_eq!(
+        detect_refs_with(r#"(@"team report.pdf")"#, is_file),
+        [Ref {
+            path: "team report.pdf".into(),
+            rich: false
+        }]
+    );
+    assert_eq!(
+        detect_refs_with(r#"@"a.pdf",@"b.docx""#, is_file),
+        [
+            Ref {
+                path: "a.pdf".into(),
+                rich: false
+            },
+            Ref {
+                path: "b.docx".into(),
+                rich: false
+            },
+        ]
+    );
+    assert_eq!(
+        detect_refs_with(r#"@"src\bin\readme.pdf""#, is_file),
+        [Ref {
+            path: r"src\bin\readme.pdf".into(),
+            rich: false
+        }]
+    );
 }

@@ -193,10 +193,21 @@ impl FileMenu {
                         MenuAction::Pass
                     };
                 };
-                editor.replace(
-                    self.start..editor.text().len(),
-                    &format!("@{} ", self.all[*index]),
-                );
+                let path = &self.all[*index];
+                let reference = if path.chars().any(char::is_whitespace) {
+                    let prefix = &editor.text()[..self.start];
+                    let separator = if !prefix.is_empty() && !prefix.ends_with(char::is_whitespace)
+                    {
+                        " "
+                    } else {
+                        ""
+                    };
+                    let quoted = serde_json::to_string(path).expect("strings serialize to JSON");
+                    format!("{separator}@{quoted} ")
+                } else {
+                    format!("@{path} ")
+                };
+                editor.replace(self.start..editor.text().len(), &reference);
                 self.update(editor.text());
             }
             _ => return MenuAction::Pass,
@@ -308,7 +319,7 @@ impl CommandMenu {
 
     pub fn update(&mut self, text: &str) {
         let prefix = text.trim_end_matches('\n');
-        self.open = prefix.starts_with('/') && !prefix.contains(' ');
+        self.open = prefix.starts_with('/') && !prefix.contains(char::is_whitespace);
         self.matches.clear();
         if self.open {
             self.matches
@@ -339,7 +350,14 @@ impl CommandMenu {
             }
             Some(KeyCode::Tab) => return self.complete(editor),
             Some(KeyCode::Enter) => {
-                let Some(&index) = self.matches.get(self.selected) else {
+                let input = editor.text().trim_end_matches('\n');
+                let Some(index) = self
+                    .matches
+                    .iter()
+                    .copied()
+                    .find(|&idx| self.all[idx].names().any(|name| name == input))
+                    .or_else(|| self.matches.get(self.selected).copied())
+                else {
                     return MenuAction::Pass;
                 };
                 let name = self.all[index].name.clone();
@@ -509,4 +527,45 @@ mod tests {
         assert!(cancelled.load(Ordering::Relaxed));
         assert!(files.is_empty());
     }
+}
+
+#[test]
+fn selected_paths_with_spaces_reach_attachment_detectors() {
+    use arbitrate_core::{filerefs, imgrefs};
+
+    let mut editor = Editor::default();
+    let mut menu = FileMenu::default();
+    editor.set("attach @".to_owned());
+    menu.install(vec!["样例 photo.png".into()], editor.text());
+    assert_eq!(
+        menu.key(
+            &mut editor,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        ),
+        MenuAction::Consumed
+    );
+    assert_eq!(
+        imgrefs::detect_with(editor.text(), |path| {
+            matches!(path, "样例 photo.png" | "photo.png")
+        }),
+        ["样例 photo.png"]
+    );
+    assert!(imgrefs::detect_with(editor.text(), |path| path == "photo.png").is_empty());
+
+    editor.set("read @".to_owned());
+    menu.install(vec!["team report.pdf".into()], editor.text());
+    assert_eq!(
+        menu.key(&mut editor, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+        MenuAction::Consumed
+    );
+    assert_eq!(
+        filerefs::detect_refs_with(editor.text(), |path| {
+            matches!(path, "team report.pdf" | "report.pdf")
+        }),
+        [filerefs::Ref {
+            path: "team report.pdf".into(),
+            rich: false,
+        }]
+    );
+    assert!(filerefs::detect_refs_with(editor.text(), |path| path == "report.pdf").is_empty());
 }

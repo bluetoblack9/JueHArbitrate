@@ -266,7 +266,7 @@ fn handle(
 fn wait_for_release((released, signal): &(Mutex<bool>, Condvar)) {
     let released = released.lock().unwrap();
     let _wait = signal
-        .wait_timeout_while(released, Duration::from_secs(5), |released| !*released)
+        .wait_timeout_while(released, Duration::from_secs(15), |released| !*released)
         .unwrap();
 }
 

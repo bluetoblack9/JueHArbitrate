@@ -84,7 +84,7 @@ fn seed(root: &TempRoot, model: &str) -> String {
     id
 }
 
-fn no_save(provider: &str, existing: bool) {
+fn no_save(provider: &str, existing: bool, interactive: bool) {
     let root = TempRoot::new(provider);
     let cwd = root.project_canonical("cwd");
     fs::write(cwd.join("pic.png"), STANDARD.decode(PNG).unwrap()).unwrap();
@@ -98,29 +98,57 @@ fn no_save(provider: &str, existing: bool) {
     ];
     let snapshot = || dirs.each_ref().map(|d| snapshot_tree(d));
     let before = snapshot();
+    let legacy = cwd.join(".seek");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(
+        legacy.join("config.json"),
+        br#"{"default_provider":"unsupported"}"#,
+    )
+    .unwrap();
+    fs::write(legacy.join("AGENTS.md"), "LEGACY_PROMPT_MUST_BE_IGNORED").unwrap();
+    let legacy_before = snapshot_tree(&legacy);
     assert!(before.iter().all(|tree| tree.is_some() == existing));
     let release = Arc::new((Mutex::new(deep), Condvar::new()));
-    let inference = MockHttp::start(vec![Reply::SseAfterRelease {
+    let mut replies = vec![Reply::SseAfterRelease {
         release: release.clone(),
         body: DONE.into(),
-    }]);
+    }];
+    if interactive {
+        replies.push(if deep {
+            Reply::Json {
+                status: 200,
+                body: json!({"choices":[{"message":{"role":"assistant","content":"summary"}}]})
+                    .to_string(),
+            }
+        } else {
+            Reply::Sse {
+                chunks: vec![DONE.into()],
+                delay_ms: 0,
+            }
+        });
+        replies.push(Reply::Sse {
+            chunks: vec![DONE.into()],
+            delay_ms: 0,
+        });
+    }
+    let inference = MockHttp::start(replies);
     let catalog = MockHttp::start(vec![Reply::Json {
         status: 401,
         body: "{}".into(),
     }]);
-    let mut args = vec![
-        "-no-save",
-        "-no-suggest",
-        "-json",
-        "-provider",
-        provider,
-        "-p",
-        "inspect @pic.png and @file.pdf",
-    ];
+    let mut args = vec!["-no-save", "-no-suggest", "-provider", provider];
+    if !interactive {
+        args.extend(["-json", "-p", "inspect @pic.png and @file.pdf"])
+    }
     if let Some(id) = &id {
         args.extend(["-resume", id]);
     }
     let mut cmd = host::command(&root, &inference, &args);
+    if interactive {
+        cmd.env("TEST_TTY","1").env("SEEK_AUTO_SKILL_DISTILL","1")
+           .env("SEEK_KEYLOG",dirs[2].join("keys.log"))
+           .env("TEST_INPUT","inspect @pic.png and @file.pdf\n/branch\n/distill\n/distill --dry-run\n/checkpoints\n/compact\n/new\nafter reset\n/exit");
+    }
     if cfg!(windows) || deep {
         cmd.env("TEST_HOOK_CHILD", "1");
     }
@@ -150,10 +178,18 @@ fn no_save(provider: &str, existing: bool) {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(snapshot(), before);
+    assert_eq!(snapshot_tree(&legacy), legacy_before);
     assert_eq!(catalog.requests.lock().unwrap().len(), usize::from(!deep));
     let requests = inference.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), if interactive { 3 } else { 1 }, "{out:?}");
+    if interactive {
+        assert!(requests[1].body.contains("Summarise the conversation"));
+        assert!(requests[2].body.contains("after reset"));
+        assert!(!requests[2].body.contains("inspect @pic.png"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("--resume"));
+    }
     let request = &requests[0].body;
+    assert!(!request.contains("LEGACY_PROMPT_MUST_BE_IGNORED"));
     assert!(!request.contains("EXCLUDED_TAIL"));
     if existing {
         assert!(String::from_utf8_lossy(&out.stderr).contains("uncommitted tail"));
@@ -173,13 +209,22 @@ fn no_save(provider: &str, existing: bool) {
 #[test]
 fn opencode_refreshes_without_writing_empty_or_populated_trees() {
     for existing in [false, true] {
-        no_save("opencode", existing)
+        no_save("opencode", existing, false)
     }
 }
 #[test]
 fn deepseek_inlines_images_without_writing_empty_or_populated_trees() {
     for existing in [false, true] {
-        no_save("deepseek", existing)
+        no_save("deepseek", existing, false)
+    }
+}
+
+#[test]
+fn inline_no_save_preserves_all_three_trees_through_attachments_and_switches() {
+    for provider in ["deepseek", "opencode"] {
+        for existing in [false, true] {
+            no_save(provider, existing, true)
+        }
     }
 }
 
@@ -322,5 +367,45 @@ fn catalogue_gate_distinguishes_hot_expired_disabled_and_custom_label() {
         } else {
             assert_eq!(saved, snapshot)
         }
+    }
+}
+
+#[test]
+fn image_annotations_cannot_add_a_document_named_inside_the_image_path() {
+    let root = TempRoot::new("inline-quoted-image");
+    let cwd = root.project_canonical("cwd");
+    fs::write(
+        cwd.join("a report.pdf pic.png"),
+        STANDARD.decode(PNG).unwrap(),
+    )
+    .unwrap();
+    fs::write(cwd.join("report.pdf"), b"%PDF-1.4").unwrap();
+    fs::write(cwd.join("pic.png"), b"unrelated").unwrap();
+    for interactive in [true, false] {
+        let server = MockHttp::start(vec![Reply::Sse {
+            chunks: vec![DONE.into()],
+            delay_ms: 0,
+        }]);
+        let prompt = r#"inspect @"a report.pdf pic.png""#;
+        let mut args = vec!["-provider", "deepseek", "-no-save", "-no-suggest"];
+        if !interactive {
+            args.extend(["-p", prompt]);
+        }
+        let mut command = host::command(&root, &server, &args);
+        if interactive {
+            command
+                .env("TEST_TTY", "1")
+                .env("TEST_INPUT", format!("{prompt}\n/exit"));
+        }
+        let out = command.env("DEEPSEEK_API_KEY", "fixture").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let body = &requests[0].body;
+        assert!(body.contains(&format!("data:image/png;base64,{PNG}")));
+        assert!(
+            !body.contains("[file: report.pdf"),
+            "image marker was parsed as input"
+        );
     }
 }

@@ -267,18 +267,20 @@ M3
 |---|---|---|
 | `arbitrate-tui::ports::UpgradeService` | `UpgradeService` trait（`channel_configured`、`is_dev_build`、`check`、`run`、`load_check_cache`、`save_check_cache`） | 由根包 `src/upgrade/` 实现并注入，保证 CLI 与 TUI 共享同一 `RELEASE-CHANNEL.json` 与 24h 缓存身份，且 TUI 测试全离线 |
 | `arbitrate-tui::ports::M4Slots` | `GoalPanelProvider`、`SubagentPanelProvider`、`WorktreePanelProvider`、`CronBadgeProvider`、`SessionNotifier`（均以 `Option<Arc<dyn ...>>` 持有） | M3 全部传 `None`；`/goal`、`/agents`、`/worktrees` 与状态栏徽章统一走占位 trait，M4 零侵入注入 |
-| `arbitrate-tui::ports` | `AgentHandle`（`prompt`、`prompt_files`、`messages`、`reset`、`summarise`、`set_model`、`set_effort`、`set_mode_label`、`attach_predicted_next`、`record_prediction`、`cancel`、`wait_idle`）、`SubcommandRunner`、`TuiOptions` | 生产由 Plan 5 适配 `SessionRuntime`，测试由内存替身驱动 `TestBackend`。TUI 不跨 await 持有 `&mut Agent`。流关闭后等待 `wait_idle` 再派发下一轮。`SubcommandRunner` 捕获 `skill`、`memory`、`hooks` 的 stdout/stderr。 |
-| `arbitrate-tui::run` | `run(model::Startup, run::Runtime, loop_driver::LoopChannels)`、`ports::Host` | 启动快照优先使用显式轮次和工具计数，保留子会话的零值。宿主按图片、文件顺序展开附件，提供剪贴板、预测快照、轮次与用量读数，处理模式切换、撤销预批准和交互意图。Plan 5 注入真实宿主并接入根 CLI。 |
+| `arbitrate-tui::ports` | `AgentHandle`（`prompt`、`prompt_files`、`messages`、`reset`、`summarise`、`set_model`、`set_effort`、`set_mode_label`、`attach_predicted_next`、`record_prediction`、`cancel`、`wait_idle`）、`Host::sync_idle`、`IdleSync` | 根 CLI 通过 `SessionHost` 适配 `SessionRuntime`，用可克隆的 `AgentControl` 在会话锁之外取消、读取轮次版本及等待空闲。TUI 不跨 await 持有 `&mut Agent`。流关闭后，宿主等待空闲并应用待生效设置，再由 `IdleSync` 将实际模型、effort 和同步错误反馈给 TUI。同步失败时停止派发待提交的下一轮。 |
+| `arbitrate-tui::ports` | `TuiOptions`、`Host::command`、`CommandRequest`、`CommandResult`、`SubcommandRunner` | 交互命令通过宿主异步执行，结果由主循环按请求编号接收。`SubcommandRunner` 捕获 `skill`、`memory`、`hooks` 的 stdout/stderr。测试可注入内存替身驱动 `TestBackend`。 |
+| `arbitrate-tui::run` | `run(model::Startup, run::Runtime, loop_driver::LoopChannels)`、`ports::Host` | 根 CLI 注入宿主、升级服务及子命令执行器，并在创建会话前接入工具审批、单条与批量问答和记忆观察结果通道。启动快照优先使用显式轮次和工具计数，保留子会话的零值。宿主按图片、文件顺序展开附件，提供剪贴板、预测快照、轮次与用量读数，处理模式切换、撤销预批准和交互意图。 |
 | `arbitrate-tui::ports::Prediction` | `Prediction::detached`、`PredictionToken { session_id, turn_version }` | 宿主从 `SessionRuntime::history_snapshot` 取快照，释放会话锁后预测。主循环核对会话、轮次与编辑状态，单次调用 `AgentHandle::record_prediction`，由宿主复核并完成必要的持久化与内存附加。主循环不另调 `attach_predicted_next`。已开始的回写须等到确认后再提交、切会话或退出。 |
 | `arbitrate-tui::clipimage` | `grab(ctx, GrabOptions)`、`default_grab_command_for(os)`、`read_clipboard_text(ctx)` | 零 C FFI 平台命令协议；`--no-save` 使用系统临时目录中的专用子目录 |
 | `arbitrate-agent::skilldistill` | `mechanical_gate`、`parse_skill_candidates`、`verify_evidence`、`check_novelty`、`nearest_skill`、`Distiller`（复用 `distill::ChatClient`）、`AutoHook`（实现 `hooks::Observer<SessionStartEvent>`，通过 `Registry::register_session_start` 注册，复用 `DraftStore::strengthen_draft`） | 归 `arbitrate-agent` 保持 `state` 无网络/provider；`nearest_skill` 供 `src/cli/subcommands/skill.rs` 复用 |
-| `arbitrate-agent::session`（M3.0 最小扩展） | `SessionRuntime` 支持新建、分支、压缩、预测回写及记忆与检查点访问 | 统一管理 `D08` 单写者锁、活动会话身份和退出清理。`/new` 结束旧会话，释放旧锁并热重载 `skills` |
+| `arbitrate-agent::session` | `SessionRuntime`、`ManualDistill` | 统一管理 `D08` 单写者锁、活动会话身份和退出清理。`/new` 结束旧会话，释放旧锁并热重载 `skills`。`SessionRuntime::manual_distill` 为两种手动提炼模式检查会话空闲、账本可用及可写项目记忆和 DeepSeek 记忆提炼能力，提供记忆及可选的技能提炼资源。宿主捕获命令所需快照后释放会话锁，按 §1 执行审阅或预览。 |
 | `arbitrate-core::pathop`（M3.0 最小扩展） | `clean_windows` 保护 UNC `\\<host>\<share>` 卷根免被 `..` 弹出 | 收口 UNC 与 Windows PATH 的 Unicode 大小写比较，不改变既有 POSIX / 盘符行为 |
 
 **会话切换（S4、D3 共用）**
 
 - 持久化时先保存父会话完整历史。`/branch` 复制历史，`/compact` 的子会话仅保留摘要消息对和系统上下文。两者生成新 ID，关联父 ID，子会话轮数与工具调用数从零开始。
 - 子会话由自己的 `SessionWriter` 持锁保存。保存成功后再切换活动会话与检查点并释放父锁。失败时保留父会话及其完整历史，禁止用摘要覆盖父文件。
+- 交互宿主在会话操作成功后清除旧会话的按工具类别授权和 Plan 批量预批准，再发布会话快照。`/branch` 保留当前计划步骤，`/new` 与 `/compact` 清除步骤。切换失败时保留原有授权。
 - `--no-save` 下拒绝 `/branch`。`/compact` 只替换内存历史，仍按 §1 计费并调用 `Tracker::seal()`。
 
 ---

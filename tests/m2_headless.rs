@@ -127,13 +127,13 @@ fn empty_stdin_resume_leaves_session_file_untouched() {
 }
 
 #[test]
-fn bare_interactive_wizard_gate_and_tui_stub() {
+fn bare_interactive_wizard_gate_and_terminal_entry() {
     use std::io::Write;
     use std::process::Stdio;
 
     let server = MockHttp::start(vec![]);
 
-    // 1. Malformed config.json skips wizard and hits TUI stub.
+    // 1. Malformed config.json skips the wizard and cannot supply a key.
     let root = TempRoot::new("tui-malformed");
     let home = root.path.join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -145,10 +145,7 @@ fn bare_interactive_wizard_gate_and_tui_stub() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("interactive TUI is not yet implemented"),
-        "{err}"
-    );
+    assert!(err.contains("no DeepSeek API key"), "{err}");
     assert!(!err.contains("arbitrate setup"), "{err}");
     assert_eq!(std::fs::read(home.join("config.json")).unwrap(), b"{");
 
@@ -165,17 +162,22 @@ fn bare_interactive_wizard_gate_and_tui_stub() {
             cmd.env(k, v);
         }
         let out = cmd.output().unwrap();
-        assert_eq!(out.status.code(), Some(1), "{label}");
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            err.contains("interactive TUI is not yet implemented"),
-            "{label}: {err}"
+        assert_eq!(
+            out.status.code(),
+            Some(if extra_env.is_some() { 0 } else { 1 }),
+            "{label}"
         );
+        let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.contains("arbitrate setup"), "{label}: {err}");
-        assert!(!root.path.join("home").exists(), "{label}");
+        if extra_env.is_some() {
+            assert!(err.contains("arbitrate --resume"), "{err}");
+        } else {
+            assert!(err.contains("no DeepSeek API key"), "{err}");
+            assert!(!root.path.join("home").exists(), "{label}");
+        }
     }
 
-    // 3. Clean TTY runs wizard, persists config.json, then exits 1 with TUI stub.
+    // 3. A clean TTY must start with the provider saved by the wizard.
     let root = TempRoot::new("tui-wizard-save");
     let mut child = host::command(&root, &server, &[])
         .env("TEST_TTY", "1")
@@ -191,13 +193,10 @@ fn bare_interactive_wizard_gate_and_tui_stub() {
         .write_all(b"6\nglm-secret\n")
         .unwrap();
     let out = child.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("arbitrate setup"), "{err}");
-    assert!(
-        err.contains("interactive TUI is not yet implemented"),
-        "{err}"
-    );
+    assert!(err.contains("arbitrate --resume"), "{err}");
     let saved = arbitrate_core::config::load_from(&root.path.join("home/config.json")).unwrap();
     assert_eq!(saved.default_provider, "glm");
     assert_eq!(saved.providers["glm"].api_key, "glm-secret");

@@ -422,3 +422,620 @@ fn short_view_keeps_approval_visible_above_the_editor_and_status() {
     h.render();
     assert!(h.render_to_string().contains("approve?"));
 }
+
+#[test]
+fn unknown_slash_never_reaches_the_agent_and_plain_text_still_does() {
+    let mut h = harness(Startup {
+        commands: vec![MenuCommand {
+            name: "/help".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    h.send(paste("/helpp sensitive"));
+    let result = h.send(key(KeyCode::Enter));
+    assert!(matches!(&result[..], [Effect::Commit(_)]), "{result:?}");
+    assert!(!h.model().busy());
+    h.send(paste("explain /helpp"));
+    assert!(
+        matches!(&h.send(key(KeyCode::Enter))[..], [Effect::Prepare(_, s)] if s.text == "explain /helpp")
+    );
+}
+
+fn product() -> TestHarness<Model> {
+    harness(Startup {
+        interactive: true,
+        ..Default::default()
+    })
+}
+fn submit(h: &mut TestHarness<Model>, line: &str) -> Vec<Effect> {
+    h.send(paste(line));
+    h.send(key(KeyCode::Enter))
+}
+
+#[test]
+fn product_routes_exact_alias_before_highlight_and_guards_idle_commands() {
+    let mut h = product();
+    assert!(matches!(&submit(&mut h, "/q")[..], [Effect::Quit]));
+    let mut h = product();
+    assert!(matches!(
+        &submit(&mut h, "/plan")[..],
+        [Effect::ChangeMode(Mode::Analyze)]
+    ));
+    assert!(matches!(&submit(&mut h, "chat")[..], [Effect::Prepare(..)]));
+    for cmd in [
+        "/setup", "/clear", "/new", "/distill", "/compact", "/branch", "/upgrade",
+    ] {
+        let effects = submit(&mut h, cmd);
+        assert!(
+            matches!(&effects[..], [Effect::Commit(_)]),
+            "{cmd}: {effects:?}"
+        );
+        assert_eq!(h.model().target(), Target::Chat);
+    }
+    assert!(submit(&mut h, "/keys").is_empty());
+    assert_eq!(h.model().target(), Target::Help);
+    h.send(key(KeyCode::Down));
+    assert_eq!(h.model().target(), Target::Help);
+    h.send(key(KeyCode::Char('a')));
+    assert_eq!(h.model().target(), Target::Chat);
+    assert_eq!(h.model().editor.text(), "");
+}
+
+#[test]
+fn product_picker_backspace_reopens_primary_menu_and_setup_masks_secret() {
+    let mut h = product();
+    h.send(paste("/memory "));
+    assert_eq!(h.model().target(), Target::Picker);
+    h.send(key(KeyCode::Backspace));
+    assert_eq!(h.model().target(), Target::Chat);
+    assert_eq!(h.model().editor.text(), "/memory");
+    h.send(key(KeyCode::Esc));
+    h.send(paste("/setup"));
+    h.send(key(KeyCode::Enter));
+    assert_eq!(h.model().target(), Target::Picker);
+    h.send(key(KeyCode::Enter));
+    assert_eq!(h.model().target(), Target::Secret);
+    h.send(paste("TEST_PRIVATE_KEY"));
+    assert!(h.render());
+    assert!(!format!("{:?}", h.screen_buffer()).contains("TEST_PRIVATE_KEY"));
+    let fx = h.send(key(KeyCode::Enter));
+    assert!(!fx.is_empty());
+    assert!(!format!("{fx:?}").contains("TEST_PRIVATE_KEY"));
+    assert_eq!(h.model().target(), Target::Chat);
+    assert_eq!(h.model().editor.text(), "");
+}
+
+#[test]
+fn plan_steps_render_without_committing_and_disappear_after_leaving() {
+    use arbitrate_tools::tools::plan::{Status, Step};
+    let mut h = product();
+    let effects = submit(&mut h, "plan it");
+    let [Effect::Prepare(id, _)] = effects.as_slice() else {
+        panic!()
+    };
+    h.send(Msg::Prepared(*id, Ok(Default::default())));
+    h.send(Msg::Started(*id, Ok("plan it".into())));
+    h.send(Msg::ModeChanged(Mode::Execute, Ok(())));
+    let effects = h.send(
+        CoreMsg::AgentEvent(arbitrate_agent::Event::PlanStepUpdated {
+            steps: vec![Step {
+                text: "active-task".into(),
+                status: Status::InProgress,
+            }],
+            current_idx: 0,
+        })
+        .into(),
+    );
+    assert!(effects.is_empty());
+    h.render();
+    let visible = |h: &TestHarness<Model>| {
+        h.screen_buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+    assert!(visible(&h).contains("active-task"));
+    h.send(Msg::ModeChanged(Mode::Ask, Ok(())));
+    h.render();
+    assert!(!visible(&h).contains("active-task"));
+}
+
+#[test]
+fn abandoned_review_cannot_steer_a_later_prompt_or_reopen_a_picker() {
+    use arbitrate_tui::{ports::CommandResult, review::Outcome};
+    let mut h = product();
+    let effects = submit(&mut h, "/code-review --fix main");
+    let [Effect::Command(id, _)] = effects.as_slice() else {
+        panic!("{effects:?}")
+    };
+    let effects = submit(&mut h, "different task");
+    assert!(effects.iter().any(|e| matches!(e, Effect::Prepare(..))));
+    let late = h.send(Msg::CommandDone(
+        *id,
+        Ok(CommandResult::Review(Outcome::Prompt {
+            text: "obsolete".into(),
+            notice: None,
+        })),
+    ));
+    assert!(late.is_empty(), "{late:?}");
+    assert_eq!(h.model().target(), Target::Chat);
+}
+
+#[test]
+fn old_distillation_result_is_inert_after_new_user_input() {
+    let mut h = product();
+    let work = submit(&mut h, "/distill");
+    let [Effect::Command(id, _), Effect::Command(..)] = work.as_slice() else {
+        panic!("{work:?}")
+    };
+    submit(&mut h, "new request");
+    assert!(
+        h.send(Msg::CommandDone(*id, Err("old error".into())))
+            .is_empty()
+    );
+}
+
+#[test]
+fn review_branch_escape_keeps_stream_and_chat_draft_intact() {
+    use arbitrate_tui::{
+        menu::Choice,
+        ports::{CommandResult, Prepared},
+        review::Outcome,
+    };
+    let mut h = product();
+    // Enter Phase::Streaming first so Esc in branch entry is tested during an active stream.
+    let fx = submit(&mut h, "active turn");
+    let [Effect::Prepare(turn_id, _)] = fx.as_slice() else {
+        panic!("{fx:?}")
+    };
+    h.send(Msg::Prepared(*turn_id, Ok(Prepared::default())));
+    h.send(Msg::Started(*turn_id, Ok("active turn".into())));
+    assert!(h.model().busy());
+
+    let work = submit(&mut h, "/code-review thorough --comment");
+    let [Effect::Command(id, _)] = work.as_slice() else {
+        panic!()
+    };
+    h.send(paste("draft"));
+    h.send(Msg::CommandDone(
+        *id,
+        Ok(CommandResult::Review(Outcome::Choices(vec![Choice {
+            id: "type-branch".into(),
+            description: "branch".into(),
+        }]))),
+    ));
+    h.send(key(KeyCode::Enter));
+    assert_eq!(h.model().target(), Target::Branch);
+    h.send(paste("branch-a"));
+    let fx = h.send(key(KeyCode::Esc));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Cancel)));
+    assert!(h.model().busy());
+    assert_eq!(h.model().editor.text(), "draft");
+}
+
+#[test]
+fn session_switch_is_a_barrier_for_review_paste_and_exit() {
+    use arbitrate_tui::ports::CommandResult;
+    let mut h = product();
+    let review = submit(&mut h, "/review main");
+    let [Effect::Command(old, _)] = review.as_slice() else {
+        panic!()
+    };
+    let switch = submit(&mut h, "/new");
+    let [Effect::CancelCommand(expired), Effect::Command(id, _)] = switch.as_slice() else {
+        panic!("{switch:?}")
+    };
+    assert_eq!(expired, old);
+    h.send(paste("unexpected"));
+    assert!(h.model().editor.text().is_empty());
+    assert!(
+        h.send(Msg::CommandDone(*old, Err("late".into())))
+            .is_empty()
+    );
+    let stop = h.send(CoreMsg::ExternalCancel.into());
+    assert!(
+        matches!(stop.as_slice(),[Effect::CancelCommand(n)] if n==id),
+        "{stop:?}"
+    );
+    let switch = CommandResult::Switch(
+        Box::new(Startup {
+            interactive: true,
+            ..Default::default()
+        }),
+        vec![],
+    );
+    let done = h.send(Msg::CommandDone(*id, Ok(switch)));
+    assert!(done.iter().any(|e| matches!(e, Effect::Clear)));
+    assert!(matches!(done.last(), Some(Effect::Quit)));
+}
+#[test]
+fn cancelled_compaction_waits_for_failure_before_unlocking_input() {
+    let mut h = product();
+    let switch = submit(&mut h, "/compact");
+    let [Effect::Command(id, _)] = switch.as_slice() else {
+        panic!()
+    };
+    assert!(matches!(h.send(key(KeyCode::Esc)).as_slice(),[Effect::CancelCommand(n)] if n==id));
+    h.send(paste("discarded"));
+    assert!(h.model().editor.text().is_empty());
+    assert!(matches!(
+        h.send(Msg::CommandDone(*id, Err("cancelled".into())))
+            .as_slice(),
+        [Effect::Commit(_)]
+    ));
+    h.send(paste("next"));
+    assert_eq!(h.model().editor.text(), "next");
+}
+
+#[test]
+fn product_overlays_resize_and_restore_the_active_plan_in_both_themes() {
+    use arbitrate_agent::distill::Candidate;
+    use arbitrate_tools::{
+        callbacks::{ApprovalRequest, AskQuestion, QuestionOption},
+        tools::plan::{Status, Step},
+    };
+    use arbitrate_tui::{
+        elm::{PendingApproval, PendingBatchAsk},
+        markdown::ThemeKind,
+        ports::CommandResult,
+    };
+    use tokio::sync::oneshot;
+    fn check(h: &mut TestHarness<Model>, expected: &str, hidden: &str) {
+        for width in [40, 80, 120, 40] {
+            h.resize(width, 18);
+            h.send(CoreMsg::Resize { width, height: 18 }.into());
+            h.render();
+            h.assert_no_line_overflow();
+            let screen = h.render_to_string();
+            assert!(
+                screen.contains(expected) && !screen.contains(hidden),
+                "{expected} {width}: {screen}"
+            );
+        }
+    }
+    for theme in [ThemeKind::Dark, ThemeKind::Light] {
+        let mut h = harness(Startup {
+            interactive: true,
+            theme: Some(theme),
+            plan: Some((
+                vec![Step {
+                    text: "active-plan 中文".into(),
+                    status: Status::InProgress,
+                }],
+                Some(0),
+            )),
+            ..Default::default()
+        });
+        h.model_mut().start.status.mode = Mode::Execute;
+        check(&mut h, "active-plan", "review-entry");
+        submit(&mut h, "/help commands");
+        check(&mut h, "/branch", "active-plan");
+        h.send(key(KeyCode::Esc));
+        let (reply, _rx) = oneshot::channel();
+        h.send(
+            CoreMsg::ApprovalRequested(PendingApproval {
+                request: ApprovalRequest {
+                    kind: "edit".into(),
+                    path: Some("file.txt".into()),
+                    command: None,
+                    diff: Some("--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+新".into()),
+                    summary: "Confirm edit".into(),
+                },
+                reply,
+            })
+            .into(),
+        );
+        check(&mut h, "edit", "active-plan");
+        h.send(key(KeyCode::Esc));
+        let (reply, _batch) = oneshot::channel();
+        h.send(
+            CoreMsg::BatchAskRequested(PendingBatchAsk {
+                questions: vec![AskQuestion {
+                    id: "q".into(),
+                    header: None,
+                    prompt: "Choose 中文".into(),
+                    multi_select: false,
+                    options: vec![QuestionOption {
+                        id: "one".into(),
+                        label: "One".into(),
+                        preview: Some("preview 中文".into()),
+                        description: None,
+                    }],
+                }],
+                reply,
+                progress: Default::default(),
+            })
+            .into(),
+        );
+        check(&mut h, "Choose", "active-plan");
+        h.send(key(KeyCode::Esc));
+        let fx = submit(&mut h, "/distill");
+        let [Effect::Command(id, _), ..] = fx.as_slice() else {
+            panic!("{fx:?}")
+        };
+        h.send(Msg::CommandDone(
+            *id,
+            Ok(CommandResult::Memory(vec![Candidate {
+                name: "review-entry".into(),
+                tagline: "中文".into(),
+                content: "long body".repeat(40),
+                tags: vec![],
+            }])),
+        ));
+        check(&mut h, "review-entry", "active-plan");
+        h.send(key(KeyCode::Char('q')));
+        check(&mut h, "active-plan", "review-entry");
+    }
+}
+
+#[test]
+fn a_queued_turn_waits_for_the_help_panel_to_close() {
+    let mut h = product();
+    let effects = submit(&mut h, "first");
+    let [Effect::Prepare(id, _)] = effects.as_slice() else {
+        panic!()
+    };
+    h.send(Msg::Prepared(*id, Ok(Default::default())));
+    h.send(Msg::Started(*id, Ok("first".into())));
+    submit(&mut h, "queued");
+    submit(&mut h, "/keys");
+    assert_eq!(h.model().target(), Target::Help);
+    let fx = h.send(Msg::Idle(2));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Prepare(..))));
+    let fx = h.send(key(KeyCode::Esc));
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e,Effect::Prepare(_,s) if s.text=="queued"))
+    );
+}
+
+#[test]
+fn review_completion_queries_on_space_and_tab_but_never_submits_by_itself() {
+    use arbitrate_tui::{
+        menu::Choice,
+        ports::{CommandRequest, CommandResult},
+        review::Outcome,
+    };
+    for code in [KeyCode::Char(' '), KeyCode::Tab] {
+        let mut h = product();
+        h.send(paste("/review"));
+        let fx = h.send(key(code));
+        let [Effect::Command(id, CommandRequest::Review(_))] = fx.as_slice() else {
+            panic!("{fx:?}")
+        };
+        let choices = || {
+            Ok(CommandResult::Review(Outcome::Choices(vec![Choice {
+                id: "branch:main".into(),
+                description: "main".into(),
+            }])))
+        };
+        h.send(Msg::CommandDone(*id, choices()));
+        assert_eq!(h.model().target(), Target::Picker);
+        let next = h.send(key(KeyCode::Enter));
+        assert!(
+            matches!(next.as_slice(),[Effect::Command(_,CommandRequest::Review(request))] if request.target==arbitrate_tui::review::Target::Branch("main".into()))
+        );
+        assert!(h.model().editor.text().is_empty());
+        let mut h = product();
+        let fx = h.send(paste("/review "));
+        let [Effect::Command(id, _)] = fx.as_slice() else {
+            panic!()
+        };
+        h.send(key(KeyCode::Backspace));
+        assert!(h.send(Msg::CommandDone(*id, choices())).is_empty());
+        assert_eq!(h.model().target(), Target::Chat);
+        let fx = h.send(key(KeyCode::Char(' ')));
+        let [Effect::Command(id, _)] = fx.as_slice() else {
+            panic!()
+        };
+        let generic = Outcome::Prompt {
+            text: "fallback".into(),
+            notice: None,
+        };
+        assert!(
+            h.send(Msg::CommandDone(*id, Ok(CommandResult::Review(generic))))
+                .is_empty()
+        );
+        assert!(!h.model().busy());
+    }
+}
+#[test]
+fn settings_during_attachment_preparation_wait_until_dispatch_or_cancellation() {
+    use arbitrate_tui::msg::Setting;
+    for cancelled in [true, false] {
+        let mut h = product();
+        let fx = submit(&mut h, "look at @photo.png");
+        let [Effect::Prepare(id, _)] = fx.as_slice() else {
+            panic!()
+        };
+        let fx = submit(&mut h, "/model other-model");
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Set(_))), "{fx:?}");
+        let next = if cancelled {
+            h.send(key(KeyCode::Esc))
+        } else {
+            let effects = h.send(Msg::Prepared(*id, Ok(Default::default())));
+            assert!(matches!(effects.as_slice(), [Effect::Dispatch(..)]));
+            h.send(Msg::Started(*id, Ok("look".into())))
+        };
+        assert!(
+            next.iter()
+                .any(|e| matches!(e,Effect::Set(Setting::Model(value)) if value=="other-model")),
+            "{next:?}"
+        );
+    }
+}
+
+#[test]
+fn switching_sessions_retains_a_running_upgrade_and_its_single_completion() {
+    use arbitrate_tui::{ports::CommandResult, render::Block};
+    let mut h = product();
+    let work = submit(&mut h, "/upgrade --dry-run");
+    let [_, Effect::Command(id, _)] = work.as_slice() else {
+        panic!()
+    };
+    let switch = submit(&mut h, "/new");
+    let [Effect::Command(sid, _)] = switch.as_slice() else {
+        panic!()
+    };
+    let next = Startup {
+        interactive: true,
+        session_id: "new".into(),
+        ..Default::default()
+    };
+    let fx = h.send(Msg::CommandDone(
+        *sid,
+        Ok(CommandResult::Switch(Box::new(next), vec![])),
+    ));
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e,Effect::CancelCommand(n) if n==id))
+    );
+    assert!(matches!(
+        submit(&mut h, "/upgrade").as_slice(),
+        [Effect::Commit(_)]
+    ));
+    let done = || {
+        Msg::CommandDone(
+            *id,
+            Ok(CommandResult::Blocks(vec![Block::Notice("done".into())])),
+        )
+    };
+    assert!(matches!(h.send(done()).as_slice(),[Effect::Commit(Block::Notice(s))] if s=="done"));
+    assert!(h.send(done()).is_empty());
+}
+
+#[test]
+fn delayed_distillation_never_intercepts_secret_input() {
+    use arbitrate_tui::ports::CommandResult;
+    let mut h = product();
+    let distill = submit(&mut h, "/distill");
+    let [Effect::Command(id, _), _] = distill.as_slice() else {
+        panic!()
+    };
+    submit(&mut h, "/setup");
+    h.send(key(KeyCode::Enter));
+    assert_eq!(h.model().target(), Target::Secret);
+    h.send(Msg::CommandDone(
+        *id,
+        Ok(CommandResult::Memory(vec![
+            arbitrate_agent::distill::Candidate {
+                name: "review".into(),
+                tagline: "test".into(),
+                content: "note".into(),
+                tags: vec![],
+            },
+        ])),
+    ));
+    assert_eq!(h.model().target(), Target::Secret);
+    h.model_mut().start.log_keys = true;
+    assert!(h.send(key(KeyCode::Char('y'))).is_empty());
+}
+
+#[test]
+fn inline_picker_renders_the_active_input_row_and_keeps_narrow_overlays_within_width() {
+    let mut h = harness(Startup {
+        interactive: true,
+        ..Default::default()
+    });
+    h.resize(40, 14);
+    h.send(
+        CoreMsg::Resize {
+            width: 40,
+            height: 14,
+        }
+        .into(),
+    );
+    h.send(paste("/memory "));
+    assert_eq!(h.model().target(), Target::Picker);
+    h.render();
+    h.assert_no_line_overflow();
+    let screen = h.render_to_string();
+    assert!(
+        screen.contains("▌ /memory "),
+        "inline picker must show active editor row:\n{screen}"
+    );
+    h.send(key(KeyCode::Esc));
+    h.model_mut().editor.set(String::new());
+
+    submit(&mut h, "/setup");
+    h.send(key(KeyCode::Enter));
+    assert_eq!(h.model().target(), Target::Secret);
+    h.send(paste(&"x".repeat(60)));
+    h.render();
+    h.assert_no_line_overflow();
+    let secret_screen = h.render_to_string();
+    assert!(secret_screen.contains("▌ •••"), "{secret_screen}");
+    h.send(key(KeyCode::Esc));
+}
+
+#[test]
+fn bare_hooks_defaults_to_list_subcommand() {
+    use arbitrate_tui::ports::CommandRequest;
+    let mut h = product();
+    let fx = submit(&mut h, "/hooks");
+    assert!(
+        matches!(
+            fx.as_slice(),
+            [Effect::Command(_, CommandRequest::Buffered { verb, args })]
+                if verb == "hooks" && args == &["list"]
+        ),
+        "{fx:?}"
+    );
+}
+
+#[test]
+fn after_prepare_settings_flush_before_queued_turn_when_prepare_fails() {
+    use arbitrate_tui::msg::Setting;
+    let mut h = product();
+    let first = submit(&mut h, "first");
+    let [Effect::Prepare(id1, _)] = first.as_slice() else {
+        panic!("{first:?}")
+    };
+    submit(&mut h, "second");
+    assert!(submit(&mut h, "/model next-model").is_empty());
+    let fx = h.send(Msg::Prepared(*id1, Err("attachment failed".into())));
+    let set_pos = fx
+        .iter()
+        .position(|e| matches!(e, Effect::Set(Setting::Model(m)) if m == "next-model"));
+    let prep_pos = fx.iter().position(|e| matches!(e, Effect::Prepare(..)));
+    assert!(
+        matches!((set_pos, prep_pos), (Some(s), Some(p)) if s < p),
+        "expected Effect::Set before queued Effect::Prepare: {fx:?}"
+    );
+}
+
+#[test]
+fn idle_sync_error_reconciles_status_and_blocks_queued_prepare() {
+    use arbitrate_tui::{
+        ports::{IdleSync, Prepared},
+        render::Block,
+    };
+    let mut h = product();
+    let fx = submit(&mut h, "first");
+    let [Effect::Prepare(id, _)] = fx.as_slice() else {
+        panic!("{fx:?}")
+    };
+    h.send(Msg::Prepared(*id, Ok(Prepared::default())));
+    h.send(Msg::Started(*id, Ok("first".into())));
+    submit(&mut h, "queued");
+    h.model_mut().start.status.model = "wrong-model".into();
+    let fx = h.send(Msg::IdleSynced(
+        2,
+        IdleSync {
+            model: "real-model".into(),
+            effort: "max".into(),
+            error: Some("invalid model".into()),
+        },
+    ));
+    assert_eq!(h.model().start.status.model, "real-model");
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::Commit(Block::Error(s)) if s.contains("invalid model")))
+    );
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::Prepare(..))),
+        "must not dispatch queued turn with mismatched model: {fx:?}"
+    );
+}

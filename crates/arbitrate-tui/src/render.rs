@@ -29,6 +29,7 @@ pub enum Block {
         name: String,
         text: String,
     },
+    Output(String),
     Notice(String),
     Error(String),
 }
@@ -68,6 +69,7 @@ impl Block {
                 lines.extend(render_markdown(&sanitize(text), width, theme));
                 lines
             }
+            Self::Output(text) => plain_lines(text, width, palette.text),
             Self::Notice(text) => plain_lines(text, width, palette.muted),
             Self::Error(text) => plain_lines(text, width, palette.error),
         }

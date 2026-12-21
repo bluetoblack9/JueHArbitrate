@@ -200,6 +200,13 @@ fn github_tokens_and_asset_paths() {
 }
 
 mod native;
+mod roundtrip;
+
+#[tokio::test]
+#[ignore = "builds two complete offline CLI copies, run explicitly on Windows CI"]
+async fn native_release_roundtrip() {
+    roundtrip::verify().await;
+}
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -327,7 +334,7 @@ fn fixture(os: &'static str, arch: &'static str, bytes: &[u8], fault: Fault) -> 
             let mut request = String::new();
             loop {
                 let mut line = String::new();
-                if reader.read_line(&mut line).unwrap() == 0 {
+                if !matches!(reader.read_line(&mut line), Ok(n) if n > 0) {
                     return;
                 }
                 if line == "\r\n" {
@@ -896,4 +903,32 @@ async fn unconfigured_and_forbidden_channels_never_probe() {
     assert_eq!(service.probe_on_start(signal).await, None);
     assert!(server.requests.lock().unwrap().is_empty());
     assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn tui_receives_only_download_progress_and_owns_the_final_outcome() {
+    let (_server, mut service) = mock_release("linux", "x86_64", b"new");
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("demo");
+    std::fs::write(&path, "old").unwrap();
+    service.current = "0.1.0";
+    service.target = Some(path);
+    let messages = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = messages.clone();
+    let service =
+        service.with_download_progress(move |line| sink.lock().unwrap().push(line.into()));
+    let result = service
+        .run(
+            UpgradeRunOpts {
+                dry_run: true,
+                allow_dev: true,
+            },
+            CancelSource::new().1,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, UpgradeOutcome::DryRunVerified { .. }));
+    let messages = messages.lock().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].contains("arbitrate_1.2.3_linux_amd64.tar.gz"));
 }

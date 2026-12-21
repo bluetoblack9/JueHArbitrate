@@ -191,6 +191,42 @@ pub struct PredictionPrep {
     pub turn_version: u64,
 }
 
+/// Lock-free cancellation, turn version, and idle synchronization handle cloned from [`Agent`].
+#[derive(Clone)]
+pub struct AgentControl {
+    shared: Arc<Shared>,
+}
+
+impl AgentControl {
+    pub fn cancel(&self) {
+        if let Some(a) = self.shared.active.lock().unwrap().as_ref() {
+            a.source.cancel();
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.shared.active.lock().unwrap().is_some()
+    }
+
+    pub fn turn_version(&self) -> u64 {
+        self.shared
+            .turn_version
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.shared.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_active() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 pub struct Agent {
     pub(crate) cfg: AgentConfig,
     shared: Arc<Shared>,
@@ -198,6 +234,12 @@ pub struct Agent {
     live_model: Option<Arc<RwLock<String>>>,
 }
 impl Agent {
+    /// Returns a lock-free handle for cancellation, turn version reads, and idle waits.
+    pub fn control(&self) -> AgentControl {
+        AgentControl {
+            shared: self.shared.clone(),
+        }
+    }
     /// Checks prediction eligibility and prepares an owned history snapshot without holding
     /// `&mut Agent` across the remote prediction request.
     pub fn prepare_prediction(&self) -> Result<Option<PredictionPrep>, String> {
@@ -259,13 +301,7 @@ impl Agent {
         Ok(prediction)
     }
     pub async fn wait_idle(&self) {
-        loop {
-            let notified = self.shared.idle.notified();
-            if !self.is_active() {
-                return;
-            }
-            notified.await;
-        }
+        self.control().wait_idle().await;
     }
     pub fn new(mut cfg: AgentConfig, history: Vec<Message>) -> Self {
         cfg.sync_settings();

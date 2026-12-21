@@ -263,6 +263,10 @@ fn binary_help_obeys_fixture_scan_cases_and_streams() {
             assert_eq!(result.status.code(), Some(0), "{case}");
             assert!(result.stderr.is_empty(), "{case}");
             assert!(stdout.contains("arbitrate 0.1.0"), "{case}");
+            assert!(
+                stdout
+                    .contains("interactive by default, print mode with -p, -json, or piped stdin")
+            );
             for flag in EXPECTED_FLAGS {
                 assert!(
                     stdout

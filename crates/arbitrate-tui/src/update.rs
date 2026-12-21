@@ -36,8 +36,19 @@ impl Model {
             return fx;
         }
         match action {
+            Deferred::Command(text) if self.start.interactive => fx.extend(self.command(text)),
             Deferred::Command(text) => fx.push(Effect::Intent(Intent::Command(text))),
-            Deferred::Quit => fx.push(Effect::Quit),
+            Deferred::Quit => {
+                self.ui.clear_secret();
+                // A switch may commit just before it sees cancellation. Use the
+                // acknowledged session for the exit summary and resume command.
+                if let Some(id) = self.ui.switch_id() {
+                    self.deferred = Some(Deferred::Quit);
+                    fx.push(Effect::CancelCommand(id));
+                } else {
+                    fx.push(Effect::Quit)
+                }
+            }
             Deferred::Switch(s) => {
                 if matches!(self.phase, Phase::Streaming) {
                     self.deferred = Some(Deferred::Switch(s));
@@ -48,6 +59,9 @@ impl Model {
                     fx.push(Effect::Cancel)
                 }
                 let mut new = Self::new(*s);
+                if self.start.interactive {
+                    fx.extend(self.ui.transfer_globals(&mut new.ui))
+                }
                 new.seq = self.seq;
                 new.now = self.now;
                 new.width = self.width;
@@ -55,7 +69,57 @@ impl Model {
                 *self = new;
                 fx.extend(self.scan());
             }
+            Deferred::ProductSwitch {
+                mut start,
+                clear,
+                warnings,
+            } => {
+                if matches!(self.phase, Phase::Streaming) {
+                    self.deferred = Some(Deferred::ProductSwitch {
+                        start,
+                        clear,
+                        warnings,
+                    });
+                    fx.push(Effect::Cancel);
+                    return fx;
+                }
+                if self.busy() {
+                    fx.push(Effect::Cancel)
+                }
+                start.theme = self.start.theme;
+                start.legacy = self.start.legacy;
+                start.log_keys = self.start.log_keys;
+                start.status.upgrade.clone_from(&self.start.status.upgrade);
+                start.status.unix_seconds = self.start.status.unix_seconds;
+                start.keys = Some(self.keys.clone());
+                let mut recall = std::mem::take(&mut self.editor);
+                let reasoning = self.show_reasoning;
+                let mut new = Self::new(*start);
+                if self.start.interactive {
+                    fx.extend(self.ui.transfer_globals(&mut new.ui))
+                }
+                new.seq = self.seq;
+                new.now = self.now;
+                new.width = self.width;
+                new.height = self.height;
+                new.show_reasoning = reasoning;
+                if clear {
+                    fx.push(Effect::Clear);
+                } else {
+                    recall.set(String::new());
+                    new.editor = recall;
+                }
+                *self = new;
+                fx.extend(self.scan());
+                fx.extend(
+                    warnings
+                        .into_iter()
+                        .map(|s| Effect::Commit(Block::Notice(s))),
+                );
+            }
             Deferred::Send(s) => {
+                fx.extend(self.ui.after_prepare.drain(..).map(Effect::Set));
+                fx.extend(self.ui.expire_queries());
                 let id = self.next_id();
                 self.phase = Phase::Preparing(id, s.clone());
                 self.interrupted = false;
@@ -66,7 +130,7 @@ impl Model {
         }
         fx
     }
-    fn idle(&mut self, version: u64) -> Vec<Effect> {
+    fn idle(&mut self, version: u64, sync: Option<crate::ports::IdleSync>) -> Vec<Effect> {
         if !matches!(self.phase, Phase::Streaming) {
             return vec![];
         }
@@ -79,12 +143,28 @@ impl Model {
             .into_iter()
             .map(Effect::Commit)
             .collect();
+        let mut sync_failed = false;
+        if let Some(sync) = sync {
+            self.start.status.model = sync.model;
+            self.start.status.effort = sync.effort;
+            if let Some(err) = sync.error {
+                sync_failed = true;
+                fx.push(Effect::Commit(Block::Error(err)));
+            }
+        }
         if let Some(action) = self.deferred.take() {
             fx.extend(self.defer(action));
             return fx;
         }
-        let was_steer = self.steer.is_some();
-        if self.interrupted {
+        if sync_failed {
+            if let Some(pending) = self.steer.take().or_else(|| self.queue.take()) {
+                self.queue = None;
+                if self.editor.text().is_empty() && self.target() == Target::Chat {
+                    fx.extend(self.stop_capture());
+                    self.restore(pending);
+                }
+            }
+        } else if self.interrupted {
             fx.push(Effect::Commit(Block::Notice("↰ interrupted".into())));
             if self.editor.text().is_empty()
                 && self.target() == Target::Chat
@@ -93,15 +173,8 @@ impl Model {
                 fx.extend(self.stop_capture());
                 self.restore(last);
             }
-        } else if let Some(s) = self.steer.take().or_else(|| self.queue.take()) {
-            let notice = if was_steer {
-                "↪ steered".to_owned()
-            } else {
-                format!("↪ {}", crate::key_handler::preview(&s.text))
-            };
-            self.queue = None;
-            fx.push(Effect::Commit(Block::Notice(notice)));
-            fx.extend(self.defer(Deferred::Send(s)));
+        } else if self.queue.is_some() || self.steer.is_some() {
+            fx.extend(self.resume_queue());
         } else if self.finished
             && self.suggestible
             && !self.stream.failed
@@ -127,14 +200,30 @@ impl Model {
     fn failure(&mut self, s: Submission, why: String) -> Vec<Effect> {
         self.phase = Phase::Idle;
         let mut fx = vec![Effect::Commit(Block::Error(why))];
+        fx.extend(self.ui.after_prepare.drain(..).map(Effect::Set));
         if self.editor.text().is_empty() && self.target() == Target::Chat {
             fx.extend(self.stop_capture());
             self.restore(s);
         }
-        if let Some(next) = self.steer.take().or_else(|| self.queue.take()) {
-            self.queue = None;
-            fx.extend(self.defer(Deferred::Send(next)));
+        fx.extend(self.resume_queue());
+        fx
+    }
+    fn resume_queue(&mut self) -> Vec<Effect> {
+        if self.busy() || self.target() != Target::Chat || self.deferred.is_some() {
+            return vec![];
         }
+        let steering = self.steer.is_some();
+        let Some(s) = self.steer.take().or_else(|| self.queue.take()) else {
+            return vec![];
+        };
+        self.queue = None;
+        let notice = if steering {
+            "↪ steered".to_owned()
+        } else {
+            format!("↪ {}", crate::key_handler::preview(&s.text))
+        };
+        let mut fx = vec![Effect::Commit(Block::Notice(notice))];
+        fx.extend(self.defer(Deferred::Send(s)));
         fx
     }
     fn agent_event(&mut self, event: Event) -> Vec<Effect> {
@@ -182,12 +271,23 @@ impl Model {
     }
     fn transition(&mut self, msg: Msg) -> Vec<Effect> {
         use CoreMsg as C;
-        if matches!(self.deferred, Some(Deferred::Quit))
-            && !matches!(msg, Msg::Recorded(..) | Msg::Failed(_))
-        {
-            return vec![];
+        if matches!(self.deferred, Some(Deferred::Quit)) {
+            match msg {
+                Msg::CommandDone(id, result) if self.ui.switch_id() == Some(id) => {
+                    self.deferred = None;
+                    let mut fx = self.completed(id, result);
+                    fx.push(Effect::Quit);
+                    return fx;
+                }
+                Msg::Recorded(..) | Msg::Failed(_) => {}
+                _ => return vec![],
+            }
         }
         match msg {
+            Msg::UpgradeHint(tag) => self.start.status.upgrade = tag,
+            Msg::CommandDone(id, result) => return self.completed(id, result),
+            Msg::Observed(result) => return vec![Effect::Commit(crate::observe::notice(result))],
+            Msg::SettingChanged(setting, result) => return self.setting_changed(setting, result),
             Msg::Start => return self.scan(),
             Msg::Time(now, utc) => {
                 self.now = now;
@@ -198,7 +298,10 @@ impl Model {
             Msg::PlanPanel(lines) => self.plan_panel = lines,
             Msg::Panel(target, lines) => return self.panel(target, lines),
             Msg::Switch(start) => return self.defer(Deferred::Switch(start)),
-            Msg::Failed(err) => return vec![Effect::Commit(Block::Error(err)), Effect::Quit],
+            Msg::Failed(err) => {
+                self.ui.clear_secret();
+                return vec![Effect::Commit(Block::Error(err)), Effect::Quit];
+            }
             Msg::Scanned(id, paths) if self.scan == id => {
                 self.paths.install(paths, self.editor.text())
             }
@@ -206,6 +309,7 @@ impl Model {
             Msg::ModeChanged(mode, result) => match result {
                 Ok(()) => {
                     self.start.status.mode = mode;
+                    self.stream.batch_approval = None;
                     self.stream.plan_steps.clear();
                     self.plan_panel.clear();
                     if mode != Mode::Execute {
@@ -290,7 +394,8 @@ impl Model {
                     self.suggestion = p.value;
                 }
             }
-            Msg::Idle(version) => return self.idle(version),
+            Msg::Idle(version) => return self.idle(version, None),
+            Msg::IdleSynced(version, sync) => return self.idle(version, Some(sync)),
             Msg::Core(core) => match core {
                 C::Key(k) => return self.key(k),
                 C::Paste(text) => return self.paste(text),
@@ -299,11 +404,21 @@ impl Model {
                     self.height = height;
                 }
                 C::AgentEvent(e) => return self.agent_event(e),
-                C::StreamEnded => return self.idle(self.start.turn_version),
+                C::StreamEnded => return self.idle(self.start.turn_version, None),
                 C::ExternalCancel => return self.defer(Deferred::Quit),
                 C::BackgroundNotice(s) => return vec![Effect::Commit(Block::Notice(s))],
                 C::M4Wake(w) => return vec![Effect::Commit(Block::Notice(w.summary))],
                 C::ApprovalRequested(_) | C::SingleAskRequested(_) | C::BatchAskRequested(_) => {
+                    if self.start.interactive {
+                        self.ui.modals.push(core);
+                        return self
+                            .ui
+                            .modals
+                            .take_replies()
+                            .into_iter()
+                            .map(Effect::Reply)
+                            .collect();
+                    }
                     return vec![Effect::Intent(Intent::Callback(core))];
                 }
                 C::BannerTick if self.welcome() => self.frame = (self.frame + 1).min(4),
@@ -318,7 +433,33 @@ impl AppModel for Model {
     type Msg = Msg;
     type Effect = Effect;
     fn update(&mut self, msg: Msg) -> Vec<Effect> {
-        self.transition(msg)
+        let target = self.target();
+        let dismissed = self.ui.modals.prune();
+        let mut fx = if dismissed
+            && matches!(target, Target::Approval | Target::Single | Target::Batch)
+            && matches!(msg, Msg::Core(CoreMsg::Key(_) | CoreMsg::Paste(_)))
+        {
+            // A dismissed request still owned this input when it was drawn.
+            vec![]
+        } else {
+            self.transition(msg)
+        };
+        if !self.ui.after_prepare.is_empty()
+            && (!matches!(self.phase, Phase::Preparing(..) | Phase::Starting(..))
+                || fx
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Cancel | Effect::Quit)))
+        {
+            fx.splice(..0, self.ui.after_prepare.drain(..).map(Effect::Set));
+        }
+        if target != self.target() {
+            fx.extend(self.stop_capture());
+            fx.extend(self.invalidate());
+            if !fx.iter().any(|effect| matches!(effect, Effect::Quit)) {
+                fx.extend(self.resume_queue());
+            }
+        }
+        fx
     }
     fn desired_height(&self, width: u16, max_height: u16) -> u16 {
         self.layout(width, max_height).0.len() as u16

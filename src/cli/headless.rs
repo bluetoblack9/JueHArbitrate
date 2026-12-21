@@ -71,6 +71,8 @@ impl CheckpointSink for Warnings {
 /// Overrides for embedded hosts. Production uses the selected provider's endpoint.
 #[derive(Default)]
 pub struct Host {
+    /// Embedded terminal input. The executable always uses the native terminal.
+    pub terminal_script: Option<Vec<String>>,
     pub endpoint: Option<reqwest::Url>,
     pub catalog: Option<CatalogClient>,
     pub terminal: Option<bool>,
@@ -110,6 +112,10 @@ pub async fn run(flags: Flags) -> i32 {
     let watcher = source.clone();
     let (stop, done) = tokio::sync::oneshot::channel();
     let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let force_exit = |code| {
+        arbitrate_tui::terminal::restore_terminal_best_effort();
+        std::process::exit(code)
+    };
     let thread = std::thread::spawn(move || -> io::Result<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -133,7 +139,7 @@ pub async fn run(flags: Flags) -> i32 {
                     }
                 },
                 || watcher.cancel(),
-                |code| std::process::exit(code),
+                force_exit,
             )
             .await;
             #[cfg(windows)]
@@ -141,7 +147,7 @@ pub async fn run(flags: Flags) -> i32 {
                 done,
                 async || interrupt.recv().await.map(|()| 130),
                 || watcher.cancel(),
-                |code| std::process::exit(code),
+                force_exit,
             )
             .await;
             Ok(())
@@ -168,7 +174,7 @@ pub async fn run_with(flags: Flags, host: Host, source: &CancelSource) -> i32 {
         Err(e) => return super::fail(e),
     };
     let path = paths.root().join(config::FILENAME);
-    let cfg = config::load_from(&path);
+    let mut cfg = config::load_from(&path);
     if !super::uses_headless(&flags, tty) {
         if !flags.no_save
             && flags.provider.is_empty()
@@ -180,27 +186,35 @@ pub async fn run_with(flags: Flags, host: Host, source: &CancelSource) -> i32 {
                     .filter(|line| !line.is_empty())
             };
             if let Err(e) = setup::wizard(&path, read, &mut io::stderr(), |key| {
-                setup::ping(key, cancel.clone())
+                setup::ping(key, cancel.clone(), host.endpoint.clone())
             })
             .await
             {
                 return super::fail(e);
             }
         }
-        return super::fail("interactive TUI is not yet implemented");
+        if host.terminal_script.is_none()
+            && cfg.is_ok()
+            && let Err(e) = super::pathprompt::maybe_windows_path_prompt(&flags, tty, &path, || {
+                cancel.is_cancelled()
+            })
+        {
+            return super::fail(e);
+        }
+        cfg = config::load_from(&path);
     }
     let cfg = cfg.unwrap_or_default();
-    let mut built = match provider::build(&flags, &cfg, &env, host.endpoint) {
+    let built = match provider::build(&flags, &cfg, &env, host.endpoint.clone()) {
         Ok(b) => b,
         Err(e) => return super::fail(e),
     };
     let refresh = Refresh::start(
         &paths,
-        built.catalog_key.take(),
+        built.catalog_key.clone(),
         !flags.no_save,
-        host.catalog,
+        host.catalog.clone(),
     );
-    let result = execute(flags, tty, &paths, cfg, built, source, host.hook_executor).await;
+    let result = execute(flags, tty, &paths, cfg, built, source, host).await;
     if let Some(task) = refresh {
         task.finish().await;
     }
@@ -373,13 +387,14 @@ async fn execute(
     cfg: Config,
     built: BuiltProvider,
     source: &CancelSource,
-    hook_executor: Option<Arc<dyn ProcessExecutor>>,
+    host: Host,
 ) -> Result<i32, String> {
     let cancel = &source.signal();
+    let interactive = !super::uses_headless(&flags, tty);
     if flags.prompt.is_empty() && !tty {
         flags.prompt = trust::input(cancel, false).map_err(describe)?
     }
-    if flags.prompt.is_empty() {
+    if !interactive && flags.prompt.is_empty() {
         return Err("empty prompt (pass -p or pipe text on stdin)".into());
     }
     let cwd =
@@ -397,6 +412,8 @@ async fn execute(
     config.safety_level = cfg.safety_check_level().into();
     let pref = if flags.yolo {
         Preference::Yolo
+    } else if interactive {
+        Preference::Ask
     } else {
         Preference::Deny
     };
@@ -412,7 +429,7 @@ async fn execute(
     if flags.plan {
         builder.policy.set_workflow(Workflow::PlanAnalyze)
     }
-    if let Some(executor) = hook_executor {
+    if let Some(executor) = host.hook_executor {
         builder.executor = executor;
     }
     builder.explicit_plan = explicit_plan;
@@ -426,9 +443,11 @@ async fn execute(
         &storage,
         &cwd,
         flags.keep_checkpoints,
-        built.label,
+        built.label.clone(),
         warnings.clone(),
     );
+    let channels =
+        interactive.then(|| super::tui_host::Channels::install(&mut builder, cancel.clone()));
     let mut runtime = match builder.start_detailed(storage, cancel).await {
         Ok(runtime) => runtime,
         Err(SessionStartError::UnknownTools(e)) => {
@@ -440,6 +459,30 @@ async fn execute(
     for message in &runtime.diagnostics {
         eprintln!("{message}")
     }
+    if let Some(channels) = channels {
+        let options = super::tui_host::Options {
+            root: paths.root().to_owned(),
+            cwd,
+            provider: built.label,
+            catalog_key: built.catalog_key,
+            catalog: host.catalog,
+            script: host.terminal_script,
+            no_save: flags.no_save,
+            keep: flags.keep_checkpoints,
+            theme: flags.theme,
+            resumed: flags.cont || !flags.resume.is_empty(),
+            suggest,
+            warnings: warnings.clone(),
+        };
+        arbitrate_core::i18n::set_default(Some(arbitrate_core::i18n::Bundle::new(
+            &arbitrate_core::i18n::resolve(&cfg.language),
+        )));
+        let result = super::tui_host::run(options, runtime, channels).await;
+        for warning in warnings.0.lock().unwrap().drain(..) {
+            eprintln!("{warning}")
+        }
+        return result.map(|()| 0);
+    }
     let dir = paths.project_assets(&cwd);
     let (text, images) = vision::route(
         &cwd,
@@ -447,7 +490,7 @@ async fn execute(
         &flags.model,
         &flags.prompt,
     );
-    let (text, files) = runtime.router.route(cancel, &text).await;
+    let (text, files) = runtime.router.route_into(cancel, &flags.prompt, text).await;
     flags.plan = runtime.bridge.policy.workflow() != Workflow::None;
     let result = drive(
         io::stdout(),
