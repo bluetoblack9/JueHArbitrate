@@ -229,6 +229,44 @@ fn inline_no_save_preserves_all_three_trees_through_attachments_and_switches() {
 }
 
 #[test]
+fn inline_no_save_reports_unavailable_commands_without_inference() {
+    let root = TempRoot::new("inline-no-save-unavailable");
+    let inference = MockHttp::start(vec![]);
+    for (command, notice) in [
+        ("/branch", "/branch is unavailable when --no-save is active"),
+        (
+            "/distill",
+            "writable project memory is unavailable in this session",
+        ),
+        (
+            "/distill --dry-run",
+            "writable project memory is unavailable in this session",
+        ),
+        ("/checkpoints", "checkpoints unavailable in this session"),
+    ] {
+        let output = host::command(
+            &root,
+            &inference,
+            &["--no-save", "-no-suggest", "-provider", "deepseek"],
+        )
+        .env("DEEPSEEK_API_KEY", "fixture")
+        .env("TEST_TTY", "1")
+        .env("TEST_INPUT", format!("@scrollback\n{command}\n/exit"))
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{command}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        // The 80-column terminal can wrap a diagnostic in the middle of a word.
+        let displayed = stdout.lines().collect::<String>();
+        assert!(displayed.contains(notice), "{command}: {stdout}");
+        assert!(
+            inference.requests.lock().unwrap().is_empty(),
+            "{command} submitted a model request"
+        );
+    }
+}
+
+#[test]
 fn project_trust_is_separate_per_domain_and_requires_interactive_text() {
     for (answers, terminal, extra, hooks, mcp) in [
         ("y\nn\n", true, "", true, false),

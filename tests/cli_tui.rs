@@ -10,12 +10,20 @@ fn interactive_entry_runs_commands_and_shuts_down_without_writing_ephemeral_stat
     let out = host::command(&root, &server, &["-no-save", "-provider", "openai"])
         .env("OPENAI_API_KEY", "fixture")
         .env("TEST_TTY", "1")
-        .env("TEST_INPUT", "/diagnose\n/skills --used\n/exit")
+        .env(
+            "TEST_INPUT",
+            "@scrollback\n/model refresh\n/diagnose\n/skills --used\n/exit",
+        )
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(!err.contains("--resume"));
+    let screen = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        screen.contains("model refresh requires OpenCode"),
+        "{screen}"
+    );
     assert!(!root.path.join("home").exists());
     assert!(!root.path.join("sessions").exists());
     assert!(!root.project("cwd").join(".arbitrate").exists());
@@ -52,6 +60,70 @@ fn interactive_bad_config_uses_environment_and_never_rewrites_invalid_bytes() {
 fn reply() -> support::mock_http::Reply {
     support::mock_http::Reply::Sse{chunks:vec!["data: {\"choices\":[{\"delta\":{\"content\":\"reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()],delay_ms:0}
 }
+#[test]
+fn model_refresh_updates_the_next_picker_and_preserves_it_on_failure() {
+    use arbitrate_llm::opencatalog;
+    use support::mock_http::Reply;
+
+    let root = TempRoot::new("inline-model-refresh");
+    // A fresh cache prevents startup discovery from consuming a manual refresh.
+    let paths = arbitrate_core::paths::Paths::from_root(root.path.join("home"));
+    let path = opencatalog::cache_path(&paths);
+    let mut cached = opencatalog::embedded();
+    cached.fetched_at = Some(arbitrate_state::atomic::unix_now_secs() as u64);
+    opencatalog::save_cached(&path, &cached).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let catalog = MockHttp::start(vec![
+        Reply::Json {
+            status: 200,
+            body: r#"{"data":[{"id":"new-chat","type":"chat","api":{"chat-completions":{}}}]}"#
+                .into(),
+        },
+        Reply::Json {
+            status: 401,
+            body: "{}".into(),
+        },
+    ]);
+    let inference = MockHttp::start(vec![reply(), reply(), reply()]);
+    // A blank line accepts the highlighted row. Reset the model before the
+    // second picker so a stale current selection cannot mask a lost catalogue.
+    let script = "@scrollback\n/model ReFrEsH\nbefore picking\n/model\n\nafter picking\n\
+                  /model initial\n/model refresh\n/model\n\nafter failure\n/exit";
+    let output = host::command(
+        &root,
+        &inference,
+        &[
+            "-provider",
+            "opencode",
+            "-model",
+            "initial",
+            "-no-save",
+            "-no-suggest",
+        ],
+    )
+    .env("OPENCODE_API_KEY", "fixture")
+    .env("SEEK_OPENCODE_CATALOG", "1")
+    .env("TEST_CATALOG", format!("http://{}/models", catalog.addr))
+    .env("TEST_TTY", "1")
+    .env("TEST_INPUT", script)
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let screen = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        screen.contains("refreshed 1") && screen.contains("401"),
+        "{screen}"
+    );
+    assert_eq!(catalog.requests.lock().unwrap().len(), 2);
+    let requests = inference.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3, "{screen}");
+    for (request, expected) in requests.iter().zip(["initial", "new-chat", "new-chat"]) {
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["model"], expected, "{screen}");
+    }
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
 #[test]
 fn interactive_dialogue_changes_model_and_forks_the_committed_history() {
     let root = TempRoot::new("inline-fork");
