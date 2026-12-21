@@ -1,5 +1,7 @@
 use arbitrate_core::{imgrefs, types::ImagePart};
 use arbitrate_state::assets::{self, AssetsError};
+use arbitrate_tools::cancel::CancelSignal;
+use arbitrate_tui::ports::{Prepared, Submission};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{fmt::Write, path::Path};
 
@@ -161,4 +163,78 @@ fn route_markers_degradations_and_no_save_inline() {
     assert_eq!(human_bytes(2048), "2 KiB");
     assert_eq!(human_bytes(3 << 20), "3.0 MiB");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+pub(super) fn expand(
+    cwd: &Path,
+    assets: Option<&Path>,
+    model: &str,
+    input: Submission,
+    cancel: &CancelSignal,
+) -> Result<Prepared, String> {
+    if cancel.is_cancelled() {
+        return Err("cancelled".into());
+    }
+    let mut typed = input.text.clone();
+    let mut end = typed.len();
+    for (range, _) in input.images.iter().rev() {
+        if range.is_empty() || range.end > end || typed.get(range.clone()).is_none() {
+            return Err("invalid image range".into());
+        }
+        end = range.start;
+        typed.replace_range(range.clone(), " ");
+    }
+    let (routed, mut images) = route(cwd, assets, model, &typed);
+    let mut text = input.text;
+    text.push_str(&routed[typed.len()..]);
+    for (_, path) in input.images {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let note = match attach(&path, &name, assets, model) {
+            Ok((note, part)) => {
+                images.push(part);
+                note
+            }
+            Err(e) => e,
+        };
+        text.push_str(&format!("\n[image: {name} — {note}]"));
+    }
+    Ok(Prepared {
+        document_source: (typed != text).then_some(typed),
+        text,
+        images,
+        files: vec![],
+    })
+}
+
+#[test]
+fn pasted_image_ranges_preserve_multibyte_text_and_do_not_duplicate_typed_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("粘贴 1.png");
+    std::fs::write(&path, b"pasted").unwrap();
+    std::fs::write(dir.path().join("typed.png"), b"typed").unwrap();
+    let text = "请看 @typed.png 和 @typed.png 结束";
+    let at = text.rfind("@typed.png").unwrap();
+    let range = at..at + "@typed.png".len();
+    let mut input = Submission {
+        text: text.into(),
+        images: vec![(range.clone(), path.clone())],
+    };
+    let (stop, signal) = arbitrate_tools::cancel::CancelSource::new();
+    let route = |s| expand(dir.path(), None, "deepseek-flash", s, &signal);
+    let out = route(input.clone()).unwrap();
+    assert!(out.text.starts_with(text));
+    assert_eq!(out.images.len(), 2, "{}", out.text);
+    assert!(
+        out.images
+            .iter()
+            .all(|image| image.asset.is_empty() && image.url.starts_with("data:image/png;base64,"))
+    );
+    assert!(out.text.contains("粘贴 1.png"));
+    input.images.push((range, path));
+    assert!(route(input).is_err());
+    stop.cancel();
+    assert!(route(Default::default()).is_err());
 }

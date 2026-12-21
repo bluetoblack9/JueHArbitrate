@@ -59,6 +59,7 @@ pub struct Stream {
     pub stats: Stats,
     pub plan_steps: Vec<Step>,
     pub plan_current: isize,
+    pub(crate) batch_approval: Option<bool>,
     pub bytes: usize,
     pub started: Option<Duration>,
     pub failed: bool,
@@ -74,6 +75,7 @@ impl Default for Stream {
             stats: Stats::default(),
             plan_steps: Vec::new(),
             plan_current: -1,
+            batch_approval: None,
             bytes: 0,
             started: None,
             failed: false,
@@ -88,6 +90,7 @@ impl Default for Stream {
 impl Stream {
     pub fn start(&mut self, now: Duration) {
         self.started = Some(now);
+        self.batch_approval = None;
         self.bytes = 0;
         self.failed = false;
         self.last_message = None;
@@ -269,11 +272,15 @@ impl Stream {
                     })
                     .collect();
                 self.plan_current = -1;
-                return vec![Block::Notice(
-                    "▸ plan approved — write/edit/bash now ask per call".into(),
-                )];
+                let label = match self.batch_approval.take() {
+                    Some(true) => "▸ plan approved — auto-approve per active step",
+                    Some(false) => "▸ plan approved — ask per call",
+                    None => "▸ plan approved",
+                };
+                return vec![Block::Notice(label.into())];
             }
             Event::PlanProposalAdjustRequested { feedback } => {
+                self.batch_approval = None;
                 *mode = Mode::Analyze;
                 let mut notice = "▸ plan rejected — re-thinking".to_owned();
                 if !feedback.is_empty() {
@@ -282,6 +289,7 @@ impl Stream {
                 return vec![Block::Notice(notice)];
             }
             Event::PlanProposalCancelled => {
+                self.batch_approval = None;
                 *mode = Mode::Ask;
                 self.plan_steps.clear();
                 self.plan_current = -1;

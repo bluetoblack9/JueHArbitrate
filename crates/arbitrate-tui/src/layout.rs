@@ -22,6 +22,38 @@ impl Model {
         let status = &self.start.status;
         let (mut input, x, y) = self.editor.layout(width);
         let target = self.target();
+        if self.ui.target() == Some(target) && !self.panels.contains_key(&target) {
+            let panel_height = height.saturating_sub(2).max(1);
+            let mut lines = self.overlay(width, panel_height);
+            lines.truncate(panel_height.into());
+            for line in &mut lines {
+                for span in &mut line.spans {
+                    if span.content.chars().any(char::is_control) {
+                        span.content = sanitize(&span.content).replace('\n', " ").into();
+                    }
+                }
+            }
+            let cy = lines.len() as u16;
+            let inline_picker = target == Target::Picker && self.ui.inline();
+            if height >= 3 {
+                lines.push(if inline_picker {
+                    input.get(usize::from(y)).cloned().unwrap_or_default()
+                } else {
+                    Line::styled("─".repeat(width.into()), palette.muted)
+                });
+            }
+            if height >= 2 {
+                lines.push(status.render(width, theme, self.start.usage, &self.stream, self.now))
+            }
+            let (cx, cursor_y) = if inline_picker {
+                (x, cy)
+            } else if let Some(pos) = self.ui.overlay_cursor(target, width, lines.len() as u16) {
+                pos
+            } else {
+                (0, cy)
+            };
+            return (lines, cx, cursor_y);
+        }
         if self.editor.text().is_empty() && target == Target::Chat {
             let hint = placeholder::select(
                 status.mode,
@@ -107,6 +139,28 @@ impl Model {
             ));
         }
         rows.extend(self.plan_panel.clone());
+        if status.mode == crate::model::Mode::Execute && self.plan_panel.is_empty() {
+            use arbitrate_tools::tools::plan::Status;
+            for (idx, step) in self.stream.plan_steps.iter().enumerate() {
+                let marker = match step.status {
+                    Status::Pending => "○",
+                    Status::InProgress => "◉",
+                    Status::Completed => "✓",
+                    Status::Skipped => "–",
+                };
+                let active = self.stream.plan_current == idx as isize;
+                let arrow = if active { "›" } else { " " };
+                rows.push(truncate_line(
+                    &format!("{arrow} {marker} {}. {}", idx + 1, step.text),
+                    width,
+                    if active {
+                        Default::default()
+                    } else {
+                        palette.muted
+                    },
+                ));
+            }
+        }
         let mut view = self.view();
         view.width = width;
         rows.extend(self.stream.preview(self.now, view));

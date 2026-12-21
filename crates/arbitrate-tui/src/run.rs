@@ -32,6 +32,10 @@ use tokio::{
 };
 
 pub struct Runtime {
+    /// Optional acknowledgement for a paced input source (one submission at a time).
+    pub(crate) input_ack: Option<std::sync::mpsc::Sender<()>>,
+    pub observations:
+        Option<tokio::sync::mpsc::Receiver<arbitrate_agent::memory_hook::ObserveResult>>,
     pub options: TuiOptions,
     pub host: Arc<dyn Host>,
     pub slot: TurnCancelSlot,
@@ -43,6 +47,8 @@ impl Runtime {
     pub fn new(options: TuiOptions, host: Arc<dyn Host>, slot: TurnCancelSlot) -> Self {
         let epoch = Instant::now();
         Self {
+            observations: None,
+            input_ack: None,
             options,
             host,
             slot,
@@ -196,6 +202,7 @@ pub async fn run(
 
 #[derive(Default)]
 struct Jobs {
+    commands: std::collections::BTreeMap<u64, CancelSource>,
     tasks: JoinSet<Msg>,
     active: Option<ActiveTurn>,
     prepare: Option<CancelSource>,
@@ -216,10 +223,16 @@ impl Jobs {
         }
     }
     fn stop(&mut self) {
+        self.cancel_commands();
         self.stop_scan();
         cancel(&mut self.capture);
         cancel(&mut self.prepare);
         cancel(&mut self.prediction)
+    }
+    fn cancel_commands(&mut self) {
+        for (_, source) in std::mem::take(&mut self.commands) {
+            source.cancel();
+        }
     }
     fn flush<B: Backend>(
         &mut self,
@@ -250,6 +263,63 @@ impl Jobs {
     ) -> io::Result<Option<Msg>> {
         let host = &rt.host;
         match fx {
+            Effect::Reply(reply) => reply.send(),
+            Effect::Set(setting) => {
+                use crate::msg::Setting;
+                let result = match &setting {
+                    Setting::Model(id) => rt.options.agent.set_model(id),
+                    Setting::Effort(value) => rt.options.agent.set_effort(value),
+                };
+                return Ok(Some(Msg::SettingChanged(setting, result)));
+            }
+            Effect::CancelCommand(id) => {
+                if let Some(source) = self.commands.remove(&id) {
+                    source.cancel();
+                }
+            }
+            Effect::Command(id, request) => {
+                let (source, signal) = cancel_signal.child();
+                self.commands.insert(id, source);
+                let host = host.clone();
+                let runner = rt.options.subcommands.clone();
+                let upgrade = rt.options.upgrade.clone();
+                self.tasks.spawn(async move {
+                    use crate::ports::{CommandRequest, CommandResult};
+                    let result = match request {
+                        CommandRequest::Buffered { verb, args } => match runner {
+                            None => Err("subcommand runner unavailable".into()),
+                            Some(runner) => {
+                                let out = runner.run_captured(&verb, &args).await;
+                                Ok(CommandResult::Blocks(out.into_blocks()))
+                            }
+                        },
+                        CommandRequest::Upgrade(opts) => match upgrade {
+                            None => Err("upgrade unavailable".into()),
+                            Some(service) => service
+                                .run(opts, signal)
+                                .await
+                                .map(|out| {
+                                    use crate::ports::UpgradeOutcome::*;
+                                    let text = match out {
+                                        AlreadyLatest { current } => {
+                                            format!("already up to date ({current})")
+                                        }
+                                        DryRunVerified { from, to } => {
+                                            format!("verified {from} → {to} (dry run)")
+                                        }
+                                        Upgraded { from, to } => {
+                                            format!("upgraded {from} → {to}, restart arbitrate")
+                                        }
+                                    };
+                                    CommandResult::Blocks(vec![Block::Notice(text)])
+                                })
+                                .map_err(|e| e.to_string()),
+                        },
+                        other => host.command(other, signal).await,
+                    };
+                    Msg::CommandDone(id, result)
+                });
+            }
             Effect::Quit => unreachable!(),
             Effect::Commit(b) => self.pending.push_back(b),
             Effect::Clear => terminal.clear_visible().map_err(backend_error)?,
@@ -302,7 +372,9 @@ impl Jobs {
                 });
             }
             Effect::Dispatch(id, p) => {
-                let source = self.prepare.take().expect("dispatch follows preparation");
+                let Some(source) = self.prepare.take() else {
+                    return Ok(Some(Msg::Started(id, Err("cancelled".into()))));
+                };
                 let signal = rt.slot.current();
                 let result = if signal.is_cancelled() {
                     Err("cancelled".into())
@@ -383,11 +455,19 @@ fn interval(period: Duration) -> Interval {
 pub async fn drive<B: Backend>(
     terminal: &mut InlineTerminal<B>,
     model: &mut Model,
-    rt: Runtime,
+    mut rt: Runtime,
     mut channels: LoopChannels,
     out: &mut impl Write,
 ) -> io::Result<()> {
     let mut jobs = Jobs::default();
+    let mut observations = rt.observations.take();
+    let mut awaiting_ack = false;
+    let (stop_probe, signal) = channels.external_cancel.child();
+    if model.start.interactive {
+        let host = rt.host.clone();
+        jobs.tasks
+            .spawn(async move { Msg::UpgradeHint(host.upgrade_hint(signal).await) });
+    }
     let mut external = false;
     let mut status = interval(channels.status_bar_period);
     let mut animation = None;
@@ -420,7 +500,7 @@ pub async fn drive<B: Backend>(
                     animation = period.map(interval);
                     previous = period;
                 }
-                let Some(msg) = loop_driver::select_message(
+                let next_msg = loop_driver::select_message(
                     &mut channels,
                     &mut jobs.active,
                     &mut jobs.tasks,
@@ -429,9 +509,19 @@ pub async fn drive<B: Backend>(
                     &mut external,
                     true,
                     |e| Msg::Failed(e.to_string()),
-                )
-                .await
-                else {
+                );
+                let result = if let Some(receiver) = &mut observations {
+                    tokio::select! {
+                        msg=next_msg=>msg,
+                        notice=receiver.recv()=>match notice {
+                            Some(value)=>Some(Msg::Observed(value)),
+                            None=>{observations=None; None}
+                        }
+                    }
+                } else {
+                    next_msg.await
+                };
+                let Some(msg) = result else {
                     continue;
                 };
                 msg
@@ -441,25 +531,36 @@ pub async fn drive<B: Backend>(
                 let host = rt.host.clone();
                 jobs.tasks.spawn(async move {
                     agent.wait_idle().await;
-                    Msg::Idle(host.turn_version())
+                    let version = host.turn_version();
+                    match host.sync_idle() {
+                        Some(sync) => Msg::IdleSynced(version, sync),
+                        None => Msg::Idle(version),
+                    }
                 });
                 continue;
             }
             if let Msg::Failed(e) = msg {
                 return Err(io::Error::other(e));
             }
+            if let Msg::CommandDone(id, _) = &msg {
+                jobs.commands.remove(id);
+            }
             let (now, utc) = (rt.clock)();
-            model.update(Msg::Time(now, utc));
+            model.now = now;
+            model.start.status.unix_seconds = utc;
             let size = terminal.terminal_size().map_err(backend_error)?;
             model.width = size.width;
             model.height = size.height;
             if let Some(usage) = rt.host.usage() {
-                model.update(Msg::Usage(usage));
+                model.start.usage = usage;
             }
             if let Msg::Predicted(id, _) | Msg::Recorded(id, _) = &msg
                 && model.prediction.as_ref().is_some_and(|p| p.id == *id)
             {
                 model.start.turn_version = rt.host.turn_version();
+            }
+            if rt.input_ack.is_some() && matches!(&msg, Msg::Core(CoreMsg::Key(_))) {
+                awaiting_ack = true;
             }
             let mut effects = VecDeque::from(model.update(msg));
             let mut quit = false;
@@ -486,11 +587,24 @@ pub async fn drive<B: Backend>(
                 break;
             }
             loop_driver::render_model(terminal, model).map_err(backend_error)?;
+            if awaiting_ack
+                && jobs.commands.is_empty()
+                && model.deferred.is_none()
+                && (!model.busy() || model.ui.modals.target().is_some())
+                && let Some(tx) = &rt.input_ack
+            {
+                let _ = tx.send(());
+                awaiting_ack = false;
+            }
         }
         Ok(())
     }
     .await;
+    model.ui.modals.clear();
+    model.ui.clear_secret();
     jobs.stop();
+    stop_probe.cancel();
+    drop(observations);
     loop_driver::shutdown(
         &mut channels,
         &mut jobs.active,

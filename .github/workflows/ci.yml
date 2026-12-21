@@ -17,6 +17,16 @@ jobs:
       - run: cargo fmt --check --all
       - run: cargo clippy --workspace --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Replace a running Windows CLI and restart the new version
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $results = cargo test --locked -p arbitrate --lib upgrade::tests::native_release_roundtrip -- --ignored --exact
+          $code = $LASTEXITCODE
+          $results
+          if ($code -ne 0 -or @($results -match '^test result: ok\. 1 passed; 0 failed;').Count -ne 1) {
+            throw 'Expected exactly one passing native release roundtrip'
+          }
       - name: Install cargo-deny (Linux only)
         if: matrix.os == 'ubuntu-latest'
         uses: taiki-e/install-action@v2

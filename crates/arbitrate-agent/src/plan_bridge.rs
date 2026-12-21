@@ -65,6 +65,12 @@ impl PlanBridge {
     pub fn interrupt(&self) {
         self.policy.set_pre_approved(false);
     }
+    /// Revoke per-step batch pre-approval when switching sessions (e.g. `/branch`)
+    /// without erasing the active plan steps.
+    pub fn revoke_batch(&self) {
+        self.state.lock().unwrap().batch = false;
+        self.policy.set_pre_approved(false);
+    }
     /// Reset session-scoped plan steps, batch mode, pending events, and temporary
     /// pre-approvals while preserving the user's permission preference and workflow.
     pub fn reset(&self) {

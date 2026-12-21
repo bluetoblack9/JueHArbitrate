@@ -206,3 +206,99 @@ pub fn buffer_to_lines(buf: &Buffer) -> Vec<String> {
 pub fn buffer_to_string(buf: &Buffer) -> String {
     buffer_to_lines(buf).join("\n")
 }
+
+/// Run the regular entry point with a scripted reader and no operating-system terminal.
+/// A line of the form `@key x` sends one character key without submitting text.
+/// The `@scrollback` directive appends terminal history and visible rows on exit.
+pub async fn run_script(
+    start: crate::model::Startup,
+    mut runtime: crate::run::Runtime,
+    channels: crate::loop_driver::LoopChannels,
+    script: Vec<String>,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    use crate::loop_driver::{BlockingInputSource, InputPoll, TerminalInput};
+    use crossterm::event::{KeyCode, KeyEvent};
+    struct Script {
+        queue: std::collections::VecDeque<TerminalInput>,
+        ready: std::sync::mpsc::Receiver<()>,
+        waiting: bool,
+    }
+    impl BlockingInputSource for Script {
+        fn poll_next(&mut self, timeout: std::time::Duration) -> InputPoll {
+            if self.waiting {
+                match self.ready.recv_timeout(timeout) {
+                    Ok(()) => self.waiting = false,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return InputPoll::Timeout,
+                    Err(_) => return InputPoll::Closed,
+                }
+            }
+            let Some(event) = self.queue.pop_front() else {
+                return InputPoll::Closed;
+            };
+            self.waiting = matches!(&event, TerminalInput::Key(_));
+            InputPoll::Ready(event)
+        }
+    }
+    let mut events = std::collections::VecDeque::new();
+    let mut capture_scrollback = false;
+    for line in script {
+        if line == "@scrollback" {
+            capture_scrollback = true;
+            continue;
+        }
+        if let Some(key) = line.strip_prefix("@key ")
+            && let [key] = key.as_bytes()
+            && key.is_ascii_graphic()
+        {
+            events.push_back(TerminalInput::Key(KeyEvent::from(KeyCode::Char(
+                char::from(*key),
+            ))));
+            continue;
+        }
+        if !line.is_empty() {
+            events.push_back(TerminalInput::Paste(line))
+        }
+        events.push_back(TerminalInput::Key(KeyEvent::from(KeyCode::Enter)));
+    }
+    let theme = start.theme.unwrap_or(crate::markdown::ThemeKind::Dark);
+    let (tx, ready) = std::sync::mpsc::channel();
+    runtime.input_ack = Some(tx);
+    let mut backend = None;
+    crate::run::run_with(
+        start,
+        runtime,
+        channels,
+        Script {
+            queue: events,
+            ready,
+            waiting: false,
+        },
+        move || (theme, vec![]),
+        || 80,
+        || {
+            let terminal =
+                InlineTerminal::from_backend(TestBackend::new(80, 24), 1).expect("TestBackend");
+            if capture_scrollback {
+                backend = Some(terminal.shared_backend().clone());
+            }
+            Ok(terminal)
+        },
+        out,
+        err,
+    )
+    .await?;
+    if let Some(backend) = backend {
+        backend.with(|backend| {
+            let rows = buffer_to_lines(backend.scrollback())
+                .into_iter()
+                .chain(buffer_to_lines(backend.buffer()));
+            for row in rows {
+                writeln!(out, "{}", row.trim_end())?;
+            }
+            Ok::<(), std::io::Error>(())
+        })?;
+    }
+    Ok(())
+}

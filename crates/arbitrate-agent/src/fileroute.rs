@@ -26,6 +26,7 @@ impl CostSink for TrackerCostSink {
 }
 
 /// Resolves references relative to the session project directory.
+#[derive(Clone)]
 pub struct Router {
     cwd: PathBuf,
     assets: Option<PathBuf>,
@@ -52,10 +53,20 @@ impl Router {
 
     /// Preserves the input bytes and appends a marker for each detected reference.
     pub async fn route(&self, cancel: &CancelSignal, text: &str) -> (String, Vec<FilePart>) {
-        let references = detect_refs_with(text, |literal| {
+        self.route_into(cancel, text, text.to_owned()).await
+    }
+
+    /// Detect documents only in user input. Image annotations in the
+    /// outgoing prompt can themselves contain filenames.
+    pub async fn route_into(
+        &self,
+        cancel: &CancelSignal,
+        source: &str,
+        mut routed: String,
+    ) -> (String, Vec<FilePart>) {
+        let references = detect_refs_with(source, |literal| {
             std::fs::metadata(self.cwd.join(literal)).is_ok_and(|metadata| metadata.is_file())
         });
-        let mut routed = String::from(text);
         let mut files = Vec::new();
         if !references.is_empty() {
             routed.push('\n');

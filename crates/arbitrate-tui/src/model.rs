@@ -23,6 +23,10 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 #[derive(Clone, Default)]
 pub struct Startup {
+    /// Install the product command registry and handle modal input locally.
+    pub interactive: bool,
+    pub skills: Arc<arbitrate_state::skill::SkillSet>,
+    pub plan: Option<(Vec<arbitrate_tools::tools::plan::Step>, Option<usize>)>,
     pub session_id: String,
     pub turn_version: u64,
     pub history: Vec<Message>,
@@ -52,6 +56,11 @@ pub(crate) enum Deferred {
     Send(Submission),
     Command(String),
     Switch(Box<Startup>),
+    ProductSwitch {
+        start: Box<Startup>,
+        clear: bool,
+        warnings: Vec<String>,
+    },
     Quit,
 }
 pub(crate) struct PredictionState {
@@ -61,6 +70,7 @@ pub(crate) struct PredictionState {
     pub value: Option<String>,
 }
 pub struct Model {
+    pub(crate) ui: crate::interaction::Interaction,
     pub start: Startup,
     pub editor: Editor,
     pub stream: Stream,
@@ -93,7 +103,10 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(start: Startup) -> Self {
+    pub fn new(mut start: Startup) -> Self {
+        if start.interactive {
+            start.commands = crate::commands::menu_commands();
+        }
         let (turns, tools) = start.counts.unwrap_or_else(|| {
             start
                 .history
@@ -102,6 +115,10 @@ impl Model {
                 .fold((0, 0), |(n, k), m| (n + 1, k + m.tool_calls.len()))
         });
         let mut stream = Stream::default();
+        if let Some((steps, active)) = &start.plan {
+            stream.plan_steps.clone_from(steps);
+            stream.plan_current = active.map_or(-1, |i| i as isize);
+        }
         stream.stats = Stats::new(turns, tools, start.resumed);
         let commands = CommandMenu::new(start.commands.clone());
         let keys = start
@@ -109,6 +126,7 @@ impl Model {
             .clone()
             .unwrap_or_else(|| Arc::new(KeyMap::new_default()));
         Self {
+            ui: Default::default(),
             start,
             editor: Editor::default(),
             stream,
@@ -147,7 +165,14 @@ impl Model {
         self.start.theme.unwrap_or(ThemeKind::Dark)
     }
     pub fn target(&self) -> Target {
-        self.panels.keys().next().copied().unwrap_or(Target::Chat)
+        self.panels
+            .keys()
+            .next()
+            .copied()
+            .into_iter()
+            .chain(self.ui.target())
+            .min()
+            .unwrap_or(Target::Chat)
     }
     pub(crate) fn next_id(&mut self) -> u64 {
         self.seq += 1;

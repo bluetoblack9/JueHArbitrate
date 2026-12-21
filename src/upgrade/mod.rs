@@ -25,7 +25,11 @@ pub fn cleanup_stale_old() {
 }
 
 pub const IS_RELEASE_BUILD: bool = cfg!(arbitrate_release);
-type Progress = Arc<dyn Fn(&str) + Send + Sync>;
+type Sink = Arc<dyn Fn(&str) + Send + Sync>;
+enum Progress {
+    All(Sink),
+    Download(Sink),
+}
 
 pub struct Upgrader {
     channel: Result<Channel, UpgradeError>,
@@ -78,7 +82,16 @@ impl Upgrader {
         }
     }
     pub fn with_progress(mut self, notify: impl Fn(&str) + Send + Sync + 'static) -> Self {
-        self.progress = Some(Arc::new(notify));
+        self.progress = Some(Progress::All(Arc::new(notify)));
+        self
+    }
+
+    /// Interactive clients already present the start and the typed run outcome.
+    pub(crate) fn with_download_progress(
+        mut self,
+        notify: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        self.progress = Some(Progress::Download(Arc::new(notify)));
         self
     }
 
@@ -94,7 +107,7 @@ impl Upgrader {
     }
 
     fn notify(&self, line: String) {
-        if let Some(sink) = &self.progress {
+        if let Some(Progress::All(sink)) = &self.progress {
             sink(&line);
         }
     }
@@ -160,11 +173,13 @@ impl Upgrader {
             release.assets.as_deref().unwrap_or_default(),
         )?;
         let asset = selection.archive;
-        self.notify(format!(
-            "upgrade: {from} → {tag} ({}, {})",
-            asset.name,
-            human_bytes(asset.size)
-        ));
+        if let Some(Progress::All(sink) | Progress::Download(sink)) = &self.progress {
+            sink(&format!(
+                "upgrade: {from} → {tag} ({}, {})",
+                asset.name,
+                human_bytes(asset.size)
+            ));
+        }
         let archive = self
             .http
             .download(&dir, c, &tag, asset, selection.checksum, &cancel)

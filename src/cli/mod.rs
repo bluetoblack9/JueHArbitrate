@@ -10,6 +10,10 @@ pub mod pathprompt;
 pub mod provider;
 pub mod resume;
 mod setup;
+mod tui_distill;
+mod tui_host;
+mod tui_review;
+pub mod tui_session;
 pub mod upgrade;
 
 use arbitrate_state::{atomic::format_rfc3339_utc, session::Store};

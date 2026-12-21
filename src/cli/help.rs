@@ -17,7 +17,7 @@ pub(super) fn usage() -> String {
         "{VERSION} — terminal coding agent
 
 Usage:
-  arbitrate [flags]             print mode with -p, -json, or piped stdin
+  arbitrate [flags]             interactive by default, print mode with -p, -json, or piped stdin
   arbitrate <command> [args]    run a command
 
 Commands:

@@ -139,6 +139,25 @@ pub struct CapturedOutput {
     pub error: Option<String>,
 }
 
+impl CapturedOutput {
+    pub fn into_blocks(self) -> Vec<crate::render::Block> {
+        use crate::render::Block;
+        let mut blocks = Vec::new();
+        let stdout = self.stdout.trim_end_matches(['\r', '\n']);
+        let stderr = self.stderr.trim_end_matches(['\r', '\n']);
+        if !stdout.is_empty() {
+            blocks.push(Block::Output(stdout.into()))
+        }
+        if !stderr.is_empty() {
+            blocks.push(Block::Notice(stderr.into()))
+        }
+        if let Some(e) = self.error {
+            blocks.push(Block::Error(e))
+        }
+        blocks
+    }
+}
+
 /// Buffered runner for CLI leaf subcommands (`skill`, `memory`, `hooks`) safe under raw mode.
 pub trait SubcommandRunner: Send + Sync {
     fn run_captured<'a>(
@@ -231,6 +250,8 @@ pub struct Submission {
 #[derive(Clone, Debug, Default)]
 pub struct Prepared {
     pub text: String,
+    /// Original input with pasted image ranges masked, before host annotations.
+    pub document_source: Option<String>,
     pub images: Vec<ImagePart>,
     pub files: Vec<FilePart>,
 }
@@ -277,9 +298,30 @@ impl Prediction {
     }
 }
 
+/// Synchronized runtime settings returned after a turn finishes and becomes idle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleSync {
+    pub model: String,
+    pub effort: String,
+    pub error: Option<String>,
+}
+
 /// Host callbacks are short synchronous transitions unless explicitly asynchronous.
 /// Prediction preparation must release the session lock before returning.
 pub trait Host: Send + Sync {
+    fn sync_idle(&self) -> Option<IdleSync> {
+        None
+    }
+    fn upgrade_hint(&self, _cancel: CancelSignal) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn command(
+        &self,
+        _request: CommandRequest,
+        _cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<CommandResult, String>> {
+        Box::pin(async { Err("command unavailable".into()) })
+    }
     fn expand_images(
         &self,
         input: Submission,
@@ -321,4 +363,73 @@ pub trait Host: Send + Sync {
     fn intent(&self, _intent: crate::msg::Intent) -> Option<crate::msg::Msg> {
         None
     }
+}
+
+pub(crate) fn zeroize_string(secret: &mut String) {
+    // SAFETY: writing zeroes to owned UTF-8 bytes produces valid all-NUL UTF-8
+    // before `clear()` resets the length to 0.
+    unsafe {
+        for byte in secret.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    secret.clear();
+}
+
+pub struct Secret(pub String);
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// Owned requests keep terminal state and session locks out of asynchronous jobs.
+#[derive(Debug)]
+pub enum CommandRequest {
+    Setup {
+        provider: String,
+        key: Secret,
+    },
+    Language(String),
+    Buffered {
+        verb: String,
+        args: Vec<String>,
+    },
+    Session(&'static str),
+    RefreshModels,
+    Diagnose {
+        mode: crate::model::Mode,
+        theme: crate::markdown::ThemeKind,
+    },
+    Checkpoint {
+        verb: &'static str,
+        args: Vec<String>,
+    },
+    SkillsUsed,
+    Upgrade(UpgradeRunOpts),
+    Review(crate::review::Request),
+    DistillMemory,
+    DistillSkills {
+        preview: bool,
+    },
+    Save(Box<crate::distill_modal::DistillSave>),
+}
+
+pub enum CommandResult {
+    Review(crate::review::Outcome),
+    Blocks(Vec<crate::render::Block>),
+    Switch(Box<crate::model::Startup>, Vec<String>),
+    Submit(String),
+    Memory(Vec<arbitrate_agent::distill::Candidate>),
+    Skills(
+        Vec<arbitrate_agent::skilldistill::SkillCandidate>,
+        Vec<arbitrate_agent::skilldistill::Rejection>,
+    ),
+    Saved(Option<std::path::PathBuf>),
 }

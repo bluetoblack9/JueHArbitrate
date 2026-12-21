@@ -715,6 +715,7 @@ async fn real_driver_expands_structured_images_before_files_then_dispatches_once
                 assert_eq!(input.text, "@a b.png @c.txt");
                 Ok(Prepared {
                     text: "@c.txt".into(),
+                    document_source: None,
                     images: vec![ImagePart {
                         asset: "a b.png".into(),
                         ..Default::default()
@@ -881,5 +882,129 @@ fn oversized_scrollback_preserves_the_batch_boundary_and_last_line() {
         assert_eq!(rows.len(), 830);
         assert_eq!(&rows[818..821], &["row-0818", "row-0819", "row-0820"]);
         assert_eq!(rows.last(), Some(&"row-0829"));
+    });
+}
+
+#[test]
+fn buffered_subcommand_distinguishes_output_diagnostics_and_error() {
+    use arbitrate_tui::{ports::CapturedOutput, render::Block};
+    let capture = CapturedOutput {
+        stdout: "out\r\n".into(),
+        stderr: "warning\n".into(),
+        error: Some("failure".into()),
+    };
+    assert_eq!(
+        capture.into_blocks(),
+        vec![
+            Block::Output("out".into()),
+            Block::Notice("warning".into()),
+            Block::Error("failure".into())
+        ]
+    );
+    assert!(CapturedOutput::default().into_blocks().is_empty());
+}
+
+#[tokio::test]
+async fn observations_deliver_notices_and_exit_cleanly_while_sender_and_modal_remain_live() {
+    use arbitrate_agent::memory_hook::{ObserveOutcome, ObserveResult};
+    use arbitrate_tools::callbacks::ApprovalRequest;
+    use arbitrate_tui::{elm::PendingApproval, test_driver::buffer_to_string};
+
+    let agent = Arc::new(Agent {
+        requests: mpsc::unbounded_channel().0,
+        log: Default::default(),
+        writes: None,
+    });
+    let (_root, signal) = CancelSource::new();
+    let (obs_tx, obs_rx) = mpsc::channel(8);
+    let mut rt = Runtime::new(
+        TuiOptions::new(agent.clone()),
+        agent,
+        TurnCancelSlot::new(signal.clone()),
+    );
+    rt.observations = Some(obs_rx);
+    let mut channels = LoopChannels::minimal(signal);
+    let (appr_tx, appr_rx) = mpsc::channel(4);
+    channels.approval_rx = Some(appr_rx);
+    let (term_tx, term_rx) = mpsc::channel(8);
+    channels.terminal_rx = Some(term_rx);
+
+    obs_tx
+        .send(ObserveResult {
+            name: "saved-note".into(),
+            tagline: "saved tagline".into(),
+            outcome: ObserveOutcome::Saved,
+        })
+        .await
+        .unwrap();
+    obs_tx
+        .send(ObserveResult {
+            name: "confirmed-note".into(),
+            tagline: "confirmed tagline".into(),
+            outcome: ObserveOutcome::Confirmed,
+        })
+        .await
+        .unwrap();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    appr_tx
+        .send(PendingApproval {
+            request: ApprovalRequest {
+                kind: "bash".into(),
+                path: None,
+                command: None,
+                diff: None,
+                summary: "pending".into(),
+            },
+            reply: reply_tx,
+        })
+        .await
+        .unwrap();
+    // Keep obs_tx and appr_tx alive across drive() exit (simulating SessionRuntime::shutdown
+    // running only after drive() returns), dropping term_tx only after drive() has consumed
+    // both observations and queued the pending approval inside model.ui.modals.
+    let close_term = {
+        let obs_tx = obs_tx.clone();
+        let appr_tx = appr_tx.clone();
+        tokio::spawn(async move {
+            for _ in 0..200 {
+                if obs_tx.capacity() == obs_tx.max_capacity()
+                    && appr_tx.capacity() == appr_tx.max_capacity()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(term_tx);
+        })
+    };
+
+    let mut model = Model::new(Startup {
+        interactive: true,
+        ..Default::default()
+    });
+    let mut terminal = InlineTerminal::from_backend(TestBackend::new(80, 12), 1).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        drive(&mut terminal, &mut model, rt, channels, &mut vec![]),
+    )
+    .await
+    .expect("drive must not deadlock waiting on live observation sender or modal")
+    .unwrap();
+    close_term.await.unwrap();
+    // Pending modal reply sender must have been dropped on shutdown so waiters wake.
+    assert!(reply_rx.await.is_err());
+    drop(obs_tx);
+    drop(appr_tx);
+
+    terminal.shared_backend().with(|backend| {
+        let out = format!(
+            "{}\n{}",
+            buffer_to_string(backend.scrollback()),
+            buffer_to_string(backend.buffer())
+        );
+        assert!(out.contains("saved tagline"), "{out}");
+        assert!(out.contains("confirmed-note"), "{out}");
+        assert!(out.contains("memory_remember"), "{out}");
     });
 }

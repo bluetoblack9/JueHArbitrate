@@ -27,11 +27,24 @@ pub fn needed(cfg: &Config, env: EnvLookup<'_>) -> bool {
         .all(|(id, _, _)| config::key_for_with(cfg, id, env).is_empty())
 }
 
-pub async fn ping(key: String, cancel: CancelSignal) -> Result<(), String> {
+pub async fn ping(
+    key: String,
+    cancel: CancelSignal,
+    endpoint: Option<reqwest::Url>,
+) -> Result<(), String> {
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
-    let client = Client::new(key).map_err(|e| e.to_string())?;
+    let client = match endpoint {
+        Some(url) => Client::with_options(
+            key,
+            url,
+            Duration::from_secs(10),
+            reqwest::Client::builder().no_proxy(),
+        ),
+        None => Client::new(key),
+    }
+    .map_err(|e| e.to_string())?;
     let request = ChatRequest {
         model: MODEL_V41_FLASH.into(),
         messages: vec![Message {
@@ -47,13 +60,13 @@ pub async fn ping(key: String, cancel: CancelSignal) -> Result<(), String> {
         cancel.cancelled().await;
         tx.send_replace(true);
     });
-    let result = tokio::time::timeout(Duration::from_secs(10), client.chat(&request, &mut rx))
-        .await
-        .map_err(|_| "verification timed out")?
-        .map(|_| ())
-        .map_err(|e| e.to_string());
+    let result =
+        tokio::time::timeout(Duration::from_secs(10), client.chat(&request, &mut rx)).await;
     forward.abort();
     result
+        .map_err(|_| "verification timed out")?
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 pub async fn wizard<F: Future<Output = Result<(), String>>>(
@@ -226,6 +239,6 @@ async fn wizard_propagates_save_error_and_ping_respects_cancel() {
 
     let (source, signal) = arbitrate_tools::cancel::CancelSource::new();
     source.cancel();
-    let err = ping("sk-test".into(), signal).await.unwrap_err();
+    let err = ping("sk-test".into(), signal, None).await.unwrap_err();
     assert_eq!(err, "cancelled");
 }

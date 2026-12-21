@@ -1,0 +1,420 @@
+#[path = "support/host.rs"]
+mod host;
+mod support;
+use support::{TempRoot, mock_http::MockHttp};
+
+#[test]
+fn interactive_entry_runs_commands_and_shuts_down_without_writing_ephemeral_state() {
+    let root = TempRoot::new("inline-no-save");
+    let server = MockHttp::start(vec![]);
+    let out = host::command(&root, &server, &["-no-save", "-provider", "openai"])
+        .env("OPENAI_API_KEY", "fixture")
+        .env("TEST_TTY", "1")
+        .env("TEST_INPUT", "/diagnose\n/skills --used\n/exit")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(!err.contains("--resume"));
+    assert!(!root.path.join("home").exists());
+    assert!(!root.path.join("sessions").exists());
+    assert!(!root.project("cwd").join(".arbitrate").exists());
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn interactive_bad_config_uses_environment_and_never_rewrites_invalid_bytes() {
+    let root = TempRoot::new("inline-bad-config");
+    let server = MockHttp::start(vec![]);
+    let home = root.path.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.json"), b"{").unwrap();
+    let out = host::command(&root, &server, &[])
+        .env("OPENAI_API_KEY", "fixture")
+        .env("TEST_TTY", "1")
+        .env("TEST_INPUT", "@scrollback\n/diagnose\n/exit")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("arbitrate --resume"), "{err}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    for text in [
+        "provider: OpenAI",
+        "config unavailable",
+        "Redact sensitive paths",
+    ] {
+        assert!(stdout.contains(text), "{stdout}");
+    }
+    assert_eq!(std::fs::read(home.join("config.json")).unwrap(), b"{");
+}
+
+fn reply() -> support::mock_http::Reply {
+    support::mock_http::Reply::Sse{chunks:vec!["data: {\"choices\":[{\"delta\":{\"content\":\"reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()],delay_ms:0}
+}
+#[test]
+fn interactive_dialogue_changes_model_and_forks_the_committed_history() {
+    let root = TempRoot::new("inline-fork");
+    let server = MockHttp::start(vec![reply(), reply()]);
+    let out = host::command(&root, &server, &["-provider", "openai", "-model", "first"])
+        .env("OPENAI_API_KEY", "fixture")
+        .env("TEST_TTY", "1")
+        .env("TEST_INPUT", "before\n/branch\n/model second\nafter\n/exit")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "{err}");
+    for (req, model) in requests.iter().zip(["first", "second"]) {
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["model"], model);
+    }
+    let id = err
+        .split("arbitrate --resume ")
+        .nth(1)
+        .unwrap()
+        .split(')')
+        .next()
+        .unwrap();
+    let store = arbitrate_state::session::Store::at(root.path.join("sessions")).unwrap();
+    let child = store.load(id).unwrap().session;
+    assert_eq!(child.model, "second");
+    assert_eq!(child.turns, 1);
+    let parent = store.load(&child.parent_id).unwrap().session;
+    assert_eq!(parent.model, "first");
+    assert_eq!(parent.turns, 1);
+    assert!(child.messages.starts_with(&parent.messages));
+    assert!(store.open_for_resume(id).is_ok());
+}
+
+#[test]
+fn inline_setup_persists_only_the_selected_provider_and_preserves_chat_history() {
+    let root = TempRoot::new("inline-setup");
+    let server = MockHttp::start(vec![reply()]);
+    let out = host::command(&root, &server, &["-provider", "openai"])
+        .env("OPENAI_API_KEY", "fixture")
+        .env("TEST_TTY", "1")
+        .env(
+            "TEST_INPUT",
+            "/lang zh\n/setup\n\nfixture-private-key\nmessage\n/exit",
+        )
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let cfg = arbitrate_core::config::load_from(&root.path.join("home/config.json")).unwrap();
+    assert_eq!(cfg.language, "zh");
+    assert_eq!(cfg.providers["openai"].api_key, "fixture-private-key");
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].body.contains("fixture-private-key"));
+    assert!(!err.contains("fixture-private-key"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("fixture-private-key"));
+}
+
+#[test]
+fn first_run_deepseek_ping_and_continue_use_only_the_host_endpoint() {
+    use std::{io::Write, process::Stdio};
+    let root = TempRoot::new("inline-ping");
+    let server=MockHttp::start(vec![support::mock_http::Reply::Json{status:200,body:r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#.into()},reply()]);
+    let mut cmd = host::command(&root, &server, &["-theme", "light", "-plan"]);
+    let mut child = cmd
+        .env("TEST_TTY", "1")
+        .env("TEST_INPUT", "hello\n/exit")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"1\nsk-private-fixture\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && err.contains("  ok."), "{err}");
+    assert!(!err.contains("sk-private-fixture"));
+    let cfg = arbitrate_core::config::load_from(&root.path.join("home/config.json")).unwrap();
+    assert_eq!(cfg.default_provider, "deepseek");
+    let next = host::command(&root, &server, &["-continue", "-theme", "dark"])
+        .env("TEST_TTY", "1")
+        .output()
+        .unwrap();
+    assert!(next.status.success(), "{next:?}");
+    let err = String::from_utf8_lossy(&next.stderr);
+    assert!(!err.contains("arbitrate setup"));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let ping: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(ping["max_tokens"], 1);
+    assert_eq!(ping["messages"][0]["content"], "ping");
+    assert!(requests[1].body.contains("hello"));
+}
+
+const DISTILL_MODEL: &str = "deepseek-v4-pro";
+const SKILL_NAME: &str = "reconcile-widget-inventory";
+const EVIDENCE: &str = "Compare serialized widget counts with the shipping manifest.";
+const SKILL_BODY: &str = "Count each widget and compare the total with the shipping manifest.";
+const MEMORY_NAME: &str = "inventory-manifest-location";
+const MEMORY_BODY: &str = "The shipping team stores manifests in the blue cabinet.";
+
+struct DistillFixture {
+    root: TempRoot,
+    paths: arbitrate_core::paths::Paths,
+    project: std::path::PathBuf,
+    session_id: String,
+}
+
+impl DistillFixture {
+    fn new() -> Self {
+        use arbitrate_core::types::{Message, ToolCall};
+        use arbitrate_state::session::{Session, Store};
+
+        let root = TempRoot::new("inline-distill");
+        let project = root.project_canonical("cwd");
+        let paths = arbitrate_core::paths::Paths::from_root(root.path.join("home"));
+        let now = arbitrate_state::atomic::unix_now_secs();
+        let mut session = Session::new_at(
+            "deepseek-flash",
+            project.to_str().unwrap(),
+            "",
+            false,
+            false,
+            now,
+        )
+        .unwrap();
+        for step in 0..10 {
+            session.messages.push(Message {
+                role: "user".into(),
+                content: format!("{EVIDENCE} Step {step}."),
+                ..Default::default()
+            });
+            if step < 3 {
+                let id = format!("read-{step}");
+                session.messages.push(Message {
+                    role: "assistant".into(),
+                    tool_calls: vec![ToolCall {
+                        id: id.clone(),
+                        kind: "function".into(),
+                        name: "read".into(),
+                        arguments: "{}".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                session.messages.push(Message {
+                    role: "tool".into(),
+                    tool_call_id: id,
+                    content: "inventory report".into(),
+                    ..Default::default()
+                });
+            }
+            session.messages.push(Message {
+                role: "assistant".into(),
+                content: format!("Step {step} verified."),
+                ..Default::default()
+            });
+        }
+        let session_id = session.id.clone();
+        Store::at(root.path.join("sessions"))
+            .unwrap()
+            .create_committed_at(session, now)
+            .unwrap();
+        Self {
+            root,
+            paths,
+            project,
+            session_id,
+        }
+    }
+
+    fn run(&self, server: &MockHttp, script: &str) -> String {
+        let mut child = host::command(
+            &self.root,
+            server,
+            &[
+                "-provider",
+                "deepseek",
+                "-resume",
+                &self.session_id,
+                "-no-suggest",
+            ],
+        )
+        .env("DEEPSEEK_API_KEY", "fixture")
+        .env("SEEK_AUTO_DISTILL", "0")
+        .env("SEEK_SKILL_DISTILL_MODEL", DISTILL_MODEL)
+        .env("TEST_TTY", "1")
+        .env("TEST_INPUT", script)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+        let mut stdout_pipe = child.stdout.take().unwrap();
+        let mut stderr_pipe = child.stderr.take().unwrap();
+        let stdout_task = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut stdout_pipe, &mut buf).unwrap();
+            buf
+        });
+        let stderr_task = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut stderr_pipe, &mut buf).unwrap();
+            buf
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let status = child.wait().unwrap();
+                let stdout = String::from_utf8_lossy(&stdout_task.join().unwrap()).into_owned();
+                let stderr = String::from_utf8_lossy(&stderr_task.join().unwrap()).into_owned();
+                panic!(
+                    "script timed out: {script:?}\nstatus: {status:?}\nstdout: {stdout}\nstderr: {stderr}\nrequests: {}",
+                    server.requests.lock().unwrap().len()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let stdout = stdout_task.join().unwrap();
+        let stderr = stderr_task.join().unwrap();
+        assert!(
+            status.success(),
+            "status: {status:?}\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        String::from_utf8(stdout).unwrap()
+    }
+
+    fn distill_state(&self) -> std::collections::BTreeMap<std::path::PathBuf, support::FsEntry> {
+        let mut state = support::snapshot_tree(self.paths.root()).unwrap();
+        // Opening a writable project refreshes its manifest timestamp on every launch.
+        let manifest = self
+            .paths
+            .projects()
+            .join(self.project_memory().id())
+            .join("memory/manifest.json");
+        state.remove(manifest.strip_prefix(self.paths.root()).unwrap());
+        state
+    }
+
+    fn project_memory(&self) -> arbitrate_state::memory::ProjectMemory {
+        arbitrate_state::memory::ProjectMemory::load_read_only(&self.paths, &self.project)
+            .unwrap()
+            .unwrap()
+    }
+}
+
+fn distill_server() -> MockHttp {
+    use serde_json::{Value, json};
+    use support::mock_http::Reply;
+    MockHttp::start_with(|request| {
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        let user = body["messages"][1]["content"].as_str().unwrap();
+        let content = if system.contains("skill-distillation engine") && user.contains(EVIDENCE) {
+            json!([{
+                "name": SKILL_NAME,
+                "description": "Reconcile serialized widget counts before closing a shipment.",
+                "body": SKILL_BODY,
+                "evidence": [EVIDENCE],
+            }])
+        } else if system.contains("session-distillation engine") && user.contains(EVIDENCE) {
+            json!([{
+                "name": MEMORY_NAME,
+                "tagline": "Where to find the shipping manifests",
+                "content": MEMORY_BODY,
+                "tags": ["shipping"],
+            }])
+        } else {
+            return Reply::Json {
+                status: 400,
+                body: "{}".into(),
+            };
+        };
+        Reply::Json {
+            status: 200,
+            body: json!({
+                "id": "fixture",
+                "model": body["model"],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content.to_string()}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13}
+            })
+            .to_string(),
+        }
+    })
+}
+
+#[test]
+fn interactive_distill_dry_run_extracts_skills_without_writing() {
+    let fixture = DistillFixture::new();
+    let server = distill_server();
+    fixture.run(&server, "/exit");
+    let before = fixture.distill_state();
+    let project_before = support::snapshot_tree(&fixture.project);
+
+    let stdout = fixture.run(&server, "@scrollback\n/distill --dry-run\n/exit");
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let request: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(request["model"], DISTILL_MODEL);
+    assert!(requests[0].body.contains("skill-distillation engine"));
+    assert!(
+        stdout.contains("dry-run done: 1 draft(s) would be produced"),
+        "{stdout}"
+    );
+    assert!(stdout.contains(SKILL_BODY), "{stdout}");
+    assert_eq!(fixture.distill_state(), before);
+    assert_eq!(support::snapshot_tree(&fixture.project), project_before);
+}
+
+#[test]
+fn interactive_distill_saves_confirmed_memory_and_a_reviewable_skill_draft() {
+    use arbitrate_state::skillmgr::DraftStore;
+
+    let fixture = DistillFixture::new();
+    let server = distill_server();
+    let start = arbitrate_state::atomic::unix_now_secs();
+    fixture.run(&server, "/distill\n@key y\n@key y\n/exit");
+
+    let project = fixture.project_memory();
+    let memory = project
+        .get(MEMORY_NAME)
+        .expect("confirmed memory was not saved");
+    assert_eq!(memory.content, MEMORY_BODY);
+    assert!(!memory.auto_sourced);
+    let read = DraftStore::new(fixture.paths.user_skills(), None)
+        .read_draft(SKILL_NAME)
+        .expect("confirmed skill draft was not saved");
+    let parsed = arbitrate_state::skill::parse(&read.md, "draft").unwrap();
+    assert_eq!(parsed.body.trim(), SKILL_BODY);
+    let side = read.side.unwrap();
+    assert_eq!(side.status, "reviewable");
+    assert_eq!(side.recurrence, 1);
+    assert_eq!(side.suggested_scope, "project");
+    assert_eq!(side.evidence, [EVIDENCE]);
+    assert_eq!(side.sources.len(), 1);
+    assert_eq!(side.sources[0].session_id, fixture.session_id);
+    assert_eq!(side.sources[0].project_id, project.id());
+    assert!((start..=arbitrate_state::atomic::unix_now_secs()).contains(&side.sources[0].at));
+    assert_eq!(side.created_at, side.sources[0].at);
+    assert_eq!(side.updated_at, side.created_at);
+    let generator = side.generator.unwrap();
+    assert_eq!(generator.model, DISTILL_MODEL);
+    assert_eq!(
+        generator.prompt_rev,
+        arbitrate_agent::skilldistill::PROMPT_REV
+    );
+    assert_eq!(side.filter_trace.len(), 1);
+    assert_eq!(side.filter_trace[0].stage, "L2");
+    assert_eq!(side.filter_trace[0].verdict, "PASS");
+    assert!(!fixture.paths.user_skills().join(SKILL_NAME).exists());
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+}
