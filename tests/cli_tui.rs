@@ -84,11 +84,11 @@ fn model_refresh_updates_the_next_picker_and_preserves_it_on_failure() {
             body: "{}".into(),
         },
     ]);
-    let inference = MockHttp::start(vec![reply(), reply(), reply()]);
-    // A blank line accepts the highlighted row. Reset the model before the
-    // second picker so a stale current selection cannot mask a lost catalogue.
+    let inference = MockHttp::start(vec![reply(), reply(), reply(), reply()]);
+    // A blank line accepts the highlighted row. Probe the active model before
+    // each picker so a stale selection cannot mask a lost catalogue.
     let script = "@scrollback\n/model ReFrEsH\nbefore picking\n/model\n\nafter picking\n\
-                  /model initial\n/model refresh\n/model\n\nafter failure\n/exit";
+                  /model initial\n/model refresh\nbefore retrying picker\n/model\n\nafter failure\n/exit";
     let output = host::command(
         &root,
         &inference,
@@ -116,8 +116,9 @@ fn model_refresh_updates_the_next_picker_and_preserves_it_on_failure() {
     );
     assert_eq!(catalog.requests.lock().unwrap().len(), 2);
     let requests = inference.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3, "{screen}");
-    for (request, expected) in requests.iter().zip(["initial", "new-chat", "new-chat"]) {
+    let expected_models = ["initial", "new-chat", "initial", "new-chat"];
+    assert_eq!(requests.len(), expected_models.len(), "{screen}");
+    for (request, expected) in requests.iter().zip(expected_models) {
         let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
         assert_eq!(body["model"], expected, "{screen}");
     }
