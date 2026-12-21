@@ -36,9 +36,9 @@
 
 ## 收口补验
 
-补验提交 `0da5c5454602b833dee0c60129452c63ea55bfe3` 仅变更 Rust 测试。推送运行 `50818146315` 的 Linux、macOS 和 Windows 原生任务全部通过，含 Linux 依赖审计、musl 静态构建与 Windows 运行中升级、重启和清理。各平台任务编号见 [Plan 5 归档](archive/m3-plan5-tui-integration/README.md#原生-ci)。
+补验测试最终提交 `ccf9cc10a7183b4b05a7bca180db7e3749aa2814`。推送运行 `50821143304`（Windows 重跑通过）和 PR 运行 `50821159552` 的 Linux、macOS 和 Windows 原生任务均通过，含 Linux 依赖审计、musl 静态构建与 Windows 运行中升级、重启和清理。首次失败与复测记录见 [Plan 5 归档](archive/m3-plan5-tui-integration/README.md#原生-ci)。
 
-- `commands_test.go` 的 `TestModel_Refresh`、`TestModelChoices_LiveCatalogue` 对应 [cli_tui](../tests/cli_tui.rs)。用热缓存排除启动刷新，检查不支持的提供方提示、手动刷新后仍沿用当前模型、选择器重新读取新目录、失败后保留目录和无盘缓存字节不变。模型选择以回环推理请求中的实际 ID 为准。
+- `commands_test.go` 的 `TestModel_Refresh`、`TestModelChoices_LiveCatalogue` 对应 [cli_tui](../tests/cli_tui.rs)。用热缓存排除启动刷新，检查不支持的提供方提示、手动刷新后仍沿用当前模型、选择器重新读取新目录、失败后保留目录和无盘缓存字节不变。两次打开选择器前后分别核对回环推理请求中的实际模型 ID，依次为 `initial → new-chat → initial → new-chat`。
 - [cli_session_nosave](../tests/cli_session_nosave.rs) 逐一检查 `/branch`、`/distill`、`/distill --dry-run` 和 `/checkpoints` 的拒绝提示及零推理请求。与原有三目录快照分开验证。
 - [升级测试宿主](../src/upgrade/tests/roundtrip.rs) 可用 `--nocapture` 留存版本、哈希、进程状态和清理结果。测试专用源只作用于临时副本。
 
@@ -46,6 +46,6 @@
 
 macOS arm64，Rust 1.90.0。格式检查、工作区检查和 Clippy（`-D warnings`）通过。TUI 定向测试 206 项通过，默认与全特性依赖图测试各 9 项通过。单独运行原生升级测试，旧副本在试运行前后哈希一致，替换时旧进程仍在运行，释放请求后正常退出，新版报告 1.2.3 并正常重启。
 
-并发构建期间，CLI 定向测试曾出现 4 项 MCP 初始化超时。构建结束后 `cli_pathprompt`、`cli_session_nosave`、`cli_tui` 同组复测 25 项通过。首次工作区全测与随后单跑 `bgjob` 测试目标时，`four_concurrent_process_jobs_have_independent_pipe_eof` 分别在 job 1 和 job 3 观测到空输出与状态值 9。单例、分组并发、整组串行和整组并行复测均通过。保留原有超时、并发和断言，执行 `cargo test --workspace --locked --no-fail-fast -- -q` 完整复跑通过，`bgjob` 10 项全部通过。间歇失败的触发原因尚未确认。
+并发构建期间，CLI 定向测试曾出现 4 项 MCP 初始化超时。构建结束后 `cli_pathprompt`、`cli_session_nosave`、`cli_tui` 同组复测 25 项通过。首次工作区全测与随后单跑 `bgjob` 测试目标时，`four_concurrent_process_jobs_have_independent_pipe_eof` 分别在 job 1 和 job 3 观测到空输出与状态值 9。单例、分组并发、整组串行和整组并行复测均通过。保留原有超时、并发和断言，执行 `cargo test --workspace --locked --no-fail-fast -- -q` 完整复跑通过，`bgjob` 10 项全部通过。间歇失败的触发原因尚未确认。`ccf9cc1` 补充第二次选择前的模型断言后，本地重跑上述三个 CLI 目标，25 项通过。
 
 具体实现偏差见 [M3 §4](plans/m3-tui.md#4-与锁定上游的有意偏差总表)。M4 编排占位、M5 其他入口、M6 正式发布以及历史在线门控按[延后登记](deferred.md#m3-收口核对)追踪。
