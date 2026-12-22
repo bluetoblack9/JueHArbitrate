@@ -103,7 +103,7 @@ M2（状态 + 工具 + Headless Agent + 首个可用 CLI）全部 7 份子执行
 
 # M3 收口核对
 
-以 [M3 验收矩阵](m3-test-matrix.md) 和 [Plan 5 真实终端记录](archive/m3-plan5-tui-integration/README.md#真实终端手测) 为准。M3 尚未签收。以下区分已合入的实现、仍由 M3 负责的实测和后续阶段范围。
+M3 已于 2026-12-22 按[验收矩阵](m3-test-matrix.md)签收（补验 PR #26，合并 SHA `361cf2e`）。本次仅延后三平台真实终端手测，不阻塞 M4。
 
 | 来源 | 已合入的实现 | 验收边界 |
 | --- | --- | --- |
@@ -111,6 +111,8 @@ M2（状态 + 工具 + Headless Agent + 首个可用 CLI）全部 7 份子执行
 | M1、M2 | Inline TUI、权限与问答、剪贴板、模型选择及实时目录刷新、手动与自动技能提炼、草案相似度和差异 | 三平台终端交互待验。上表 9 项在线门控状态不变 |
 | M1、M2 | 共享升级服务、独立渠道、检查缓存、校验与替换 | 回环源与 Windows 原生 CI 已覆盖替换和重启。Linux 与 Windows 终端操作仍须单独取证 |
 
-M3 仍需完成 macOS 原生滚动与键位、Linux musl 交互和剪贴板降级、Windows Terminal 中文输入与 legacy conhost 守卫等手测。保留 [Plan 4](reviews/m3-plan4-tui-engine-code-review.md) 的剪贴板替身及 [Plan 5](reviews/m3-plan5-tui-integration-code-review.md) 的 MCP、后台任务间歇失败记录。复现时保留平台、并发负载、子进程启动时长和原始错误。
+- [ ] **TODO · M3 三平台真实终端手测（尚未执行）**。按 [Plan 5 手测清单](archive/m3-plan5-tui-integration/README.md#真实终端手测) 逐项核对 macOS 原生滚动、复制与键位，Linux musl、剪贴板降级与升级试运行，Windows Terminal 中文输入、conhost、首次 PATH 提示和运行中升级。将实测证据回填原清单，完成后再勾选本项。原生 CI 结果单独保留。
+
+保留 [Plan 4](reviews/m3-plan4-tui-engine-code-review.md) 的剪贴板替身及 [Plan 5](reviews/m3-plan5-tui-integration-code-review.md) 的 MCP、后台任务间歇失败记录。复现时保留平台、并发负载、子进程启动时长和原始错误。
 
 后续归属沿用 [M3 阶段边界](plans/m3-tui.md#1-阶段概述) 与 M2 移交清单。M4 接入目标循环、子代理、工作树、调度、徽章和通知。M5 接入远程协议、Web、运维命令和语音。M6 验证正式发布源与发布构建、在线前缀缓存、Rust 评测及存量上游归档清理。旧数据与配置兼容始终排除。

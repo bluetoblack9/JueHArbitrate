@@ -20,9 +20,13 @@
 
 `ccf9cc1` 补充第二次打开选择器前的实际模型断言，PR 运行 `50821159552` 三平台首次通过。推送运行 `50821143304` 的 Windows 任务 `156843728924` 首次在 `bgjob::foreground_head_tail_preservation_65k_overlap_and_128k_burst` 等待 65 KiB 输出进程 10 秒后仍为 `Running`，`cleanup_error=None`。同一提交仅重跑 Windows，任务 `156860750868` 通过工作区测试及运行中升级，三平台最终全部通过。未改动后台任务、超时或断言。
 
+收口补验由 PR #26 合入（合并提交 `361cf2e`）。合入后的 `main` 通过 Linux、macOS 和 Windows 三个平台的原生 CI（运行 `50835929579`）。macOS 首次未获分配运行器，重跑通过。
+
 ## 真实终端手测
 
-产品基线为 `main` 的 `22d1b91`。各项待验，M3 尚未签收。请按[冻结计划 E3](../../superpowers/plans/2026-12-20-m3-plan5-tui-integration.md#e3--运行与签收) 和 [M3.5](../../plans/m3-tui.md#m35-阶段验收rust-交互行为自升级与三平台手测门禁) 记录日期、OS 版本、架构、终端版本、实际构建 SHA、操作、实测结果和证据位置。遇阻时写明原因与复测条件。
+原清单的产品基线为 PR #25 合入后的 `main@22d1b91`。2026-12-22 收口时仅延后本节手测，清单各项均未实测。见[延后登记](../../deferred.md#m3-收口核对)。
+
+后续执行时按[冻结计划 E3](../../superpowers/plans/2026-12-20-m3-plan5-tui-integration.md#e3--运行与签收) 和 [M3.5](../../plans/m3-tui.md#m35-阶段验收rust-交互行为自升级与三平台手测门禁) 记录日期、OS 版本、架构、终端版本、实际构建 SHA、操作、实测结果和证据位置。遇阻时写明原因与复测条件。
 
 每个平台使用专用临时目录和可替换的原生可执行文件副本。将 `SEEK_HOME`、`SEEK_SESSIONS_DIR` 和当前项目分别指向临时目录内的独立目录，项目级数据留在该项目的 `.arbitrate`，证据也存入临时目录。普通 TUI 场景在真实终端启动 `arbitrate -provider compatible -base-url <回环模型地址> -model local`，用合成回复和测试图片。回环模型需返回足够填满滚动历史的中文与围栏代码块。Windows 输入行为依据本地锁定 Seek 提交 `cb27b90d` 的 `docs/guide-windows.md` 静态核对。
 
