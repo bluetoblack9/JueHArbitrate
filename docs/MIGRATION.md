@@ -21,7 +21,7 @@
 | **M5** | 表面与运维（`rpc`/`acp`/`controlplane`/`servecli`/`keyscli`/`dream`/`benchmark`） | 占位概要 | [plans/m5-surfaces.md](plans/m5-surfaces.md) |
 | **M6** | Rust 全量验收、缓存正对照与三平台发布构建 | 占位概要 | [plans/m6-acceptance-release.md](plans/m6-acceptance-release.md) |
 
-**当前开工入口**　[M4 编排阶段拆分](plans/m4-orchestration.md)。先核对 Plan 1 工作树的范围与回收边界，再编写具体执行计划。M3 三平台真实终端手测保留为 [TODO](deferred.md#m3-收口核对)，未实测，不阻塞 M4。
+**当前开工入口**　[M4 编排阶段拆分](plans/m4-orchestration.md)。Plan 1 工作树的集成状态与验收证据见[子计划进度](#33-m4)。M3 三平台真实终端手测保留为 [TODO](deferred.md#m3-收口核对)，未实测，不阻塞 M4。
 
 ## 2. 已签收模块映射（M0 + M1 + M2.0）
 
@@ -63,7 +63,7 @@
 
 | 子计划 | 主要 Rust 落点 | 状态 |
 | --- | --- | --- |
-| Plan 1 工作树 | `arbitrate-tools`、根 CLI、TUI 工作树面板 | 待编写 |
+| [Plan 1 工作树](superpowers/plans/2026-12-22-m4-plan1-worktree.md) | `arbitrate-core` 项目路径、`arbitrate-state` 归属记录与租约、`arbitrate-tools` 工作树管理与工具、`arbitrate-agent` 会话装配、根 CLI、TUI 工作树面板 | **CI 已通过（待合并，实现 SHA `6743c80`）** · [行为覆盖](superpowers/plans/2026-12-22-m4-plan1-worktree.md#3-行为覆盖记录) · [代码评审](reviews/m4-plan1-worktree-code-review.md) · [归档](archive/m4-plan1-worktree/README.md) |
 | Plan 2 代理定义与前台运行 | `arbitrate-core` 类型注册表、`arbitrate-tools`、`arbitrate-agent`、根 CLI | 待编写 |
 | Plan 3 后台、续作与交互 | `arbitrate-agent`、`arbitrate-tools`、根 CLI、TUI 子代理面板 | 待编写 |
 | Plan 4 目标循环与无人值守 | `arbitrate-agent`、根 CLI、TUI 目标控制 | 待编写 |
