@@ -183,6 +183,7 @@ async fn github_auth_probe_only_runs_auth_and_degrades_on_failure() {
         &source,
         r#"fn main(){
         let args=std::env::args().skip(1).collect::<Vec<_>>();
+        if args == ["--fixture-ready"] { return; }
         std::fs::write("gh.args",args.join("\n")+"\n").unwrap();
     }"#,
     )
@@ -195,6 +196,18 @@ async fn github_auth_probe_only_runs_auth_and_degrades_on_failure() {
         .status()
         .unwrap();
     assert!(status.success());
+    // First launch of a newly linked executable may wait for macOS validation.
+    // Complete fixture setup before exercising the real five-second probe.
+    #[cfg(target_os = "macos")]
+    {
+        let ready = std::process::Command::new(&gh)
+            .current_dir(dir.path())
+            .arg("--fixture-ready")
+            .status()
+            .unwrap();
+        assert!(ready.success());
+        assert!(!dir.path().join("gh.args").exists());
+    }
     let Outcome::Prompt { text, notice } = commands.review(request).await.unwrap() else {
         panic!("authenticated gh should produce a prompt");
     };

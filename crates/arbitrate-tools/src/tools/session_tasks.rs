@@ -1,4 +1,9 @@
-use tokio::sync::{oneshot, watch};
+use std::future::Future;
+
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
 
 use crate::cancel::{CancelSource, ExecContext};
 use crate::registry::ToolError;
@@ -10,7 +15,7 @@ struct Tasks {
     undelivered: Vec<String>,
 }
 
-/// Holds synchronous tool effects through completion even if their waiter is dropped.
+/// Holds tool effects through completion even if their waiter is dropped.
 #[derive(Default)]
 pub(super) struct SessionTasks {
     state: watch::Sender<Tasks>,
@@ -48,6 +53,36 @@ impl SessionTasks {
         operation: impl FnOnce(&ExecContext) -> Result<T, ToolError> + Send + 'static,
         success: impl FnOnce(&T) -> String + Send + 'static,
     ) -> Result<T, ToolError> {
+        self.track(
+            tool,
+            ctx,
+            |ctx| tokio::task::spawn_blocking(move || operation(&ctx)),
+            success,
+        )
+        .await
+    }
+
+    pub(super) async fn run_async<
+        T: Send + 'static,
+        F: Future<Output = Result<T, ToolError>> + Send + 'static,
+    >(
+        &self,
+        tool: &'static str,
+        ctx: &ExecContext,
+        operation: impl FnOnce(ExecContext) -> F,
+        success: impl FnOnce(&T) -> String + Send + 'static,
+    ) -> Result<T, ToolError> {
+        self.track(tool, ctx, |ctx| tokio::spawn(operation(ctx)), success)
+            .await
+    }
+
+    async fn track<T: Send + 'static>(
+        &self,
+        tool: &'static str,
+        ctx: &ExecContext,
+        spawn: impl FnOnce(ExecContext) -> JoinHandle<Result<T, ToolError>>,
+        success: impl FnOnce(&T) -> String + Send + 'static,
+    ) -> Result<T, ToolError> {
         let started = self.state.send_if_modified(|tasks| {
             if tasks.closed {
                 return false;
@@ -63,11 +98,11 @@ impl SessionTasks {
         let ctx = ctx.clone().with_call_cancel(signal);
         let state = self.state.clone();
         let (output, completed) = oneshot::channel();
-        let worker = tokio::task::spawn_blocking(move || operation(&ctx));
+        let worker = spawn(ctx);
         tokio::spawn(async move {
             let result = worker.await.unwrap_or_else(|error| {
                 Err(ToolError::Execution(format!(
-                    "{tool}: blocking task failed: {error}"
+                    "{tool}: effect task failed: {error}"
                 )))
             });
             let summary = match &result {

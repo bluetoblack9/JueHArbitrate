@@ -514,3 +514,175 @@ fn sigint_and_sigterm_cancel_active_stream_and_release_session_lock() {
         assert!(reopened.is_ok(), "{signal}: {:?}", reopened.err());
     }
 }
+
+#[test]
+fn non_git_worktree_tool_remains_selectable_and_reports_failure_to_the_model() {
+    let cli = Cli::new(vec![
+        tool("create", "enter_worktree", "{}", Value::Null),
+        text("handled", "stop", Value::Null),
+    ]);
+    let out = cli.run(&[
+        "-p",
+        "try",
+        "-json",
+        "-yolo",
+        "-tools",
+        "enter_worktree,exit_worktree",
+    ]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let lines = rows(&out);
+    let result = lines.iter().find(|row| row["type"] == "tool_end").unwrap();
+    assert!(
+        result["result"]
+            .as_str()
+            .unwrap()
+            .starts_with("[worktree: failed reason=create_error] "),
+        "{result:?}"
+    );
+    let request = cli.request(0);
+    let names: Vec<_> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["enter_worktree", "exit_worktree"]);
+}
+
+#[test]
+fn saved_startup_is_quiet_with_git_missing_from_path() {
+    let cli = Cli::new(vec![text("ready", "stop", Value::Null)]);
+    let empty_path = cli._root.project("empty-path");
+    let out = cli
+        .command(&["-p", "start", "-json"])
+        .env("PATH", empty_path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert_eq!(rows(&out).last().unwrap()["type"], "agent_end");
+    let request = cli.request(0);
+    let tools = request["tools"].as_array().unwrap();
+    for name in ["enter_worktree", "exit_worktree"] {
+        assert!(tools.iter().any(|tool| tool["function"]["name"] == name));
+    }
+}
+
+#[test]
+fn no_save_worktree_creation_and_cleanup_only_write_the_managed_worktree_state() {
+    let mut cli = Cli::new(vec![
+        tool(
+            "create",
+            "enter_worktree",
+            r#"{"branch":"fixture-worktree"}"#,
+            Value::Null,
+        ),
+        text("created", "stop", Value::Null),
+    ]);
+    let git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = support::isolated_command("git")
+            .current_dir(cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&cli.cwd, &["init", "-b", "main"]);
+    git(&cli.cwd, &["commit", "--allow-empty", "-m", "initial"]);
+    let base = git(&cli.cwd, &["rev-parse", "HEAD"]);
+    let sessions = cli._root.path.join("session-override");
+    let run = |cli: &Cli, tool_name| {
+        let out = cli
+            .command(&[
+                "-p",
+                "worktree",
+                "-json",
+                "-yolo",
+                "--no-save",
+                "-tools",
+                tool_name,
+            ])
+            .env("SEEK_SESSIONS_DIR", &sessions)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        assert!(!sessions.exists());
+        assert!(!cli.cwd.join(".arbitrate").exists());
+        assert_eq!(
+            std::fs::read_dir(&cli.home)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            ["projects"],
+        );
+        let project_dirs: Vec<_> = std::fs::read_dir(cli.home.join("projects"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(project_dirs.len(), 1);
+        assert_eq!(
+            std::fs::read_dir(&project_dirs[0])
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            ["worktrees"],
+        );
+        assert_eq!(git(&cli.cwd, &["branch", "--show-current"]), "main");
+        assert_eq!(git(&cli.cwd, &["rev-parse", "HEAD"]), base);
+        rows(&out)
+            .into_iter()
+            .find(|row| row["type"] == "tool_end")
+            .unwrap()["result"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let created = run(&cli, "enter_worktree");
+    let path = created
+        .strip_prefix("[worktree: created path=")
+        .and_then(|result| result.strip_suffix(&format!(" branch=fixture-worktree base={base}]")))
+        .unwrap_or_else(|| panic!("unexpected create result: {created}"));
+    let path = PathBuf::from(path);
+    assert!(path.exists());
+
+    let dirty = path.join("changes.txt");
+    std::fs::write(&dirty, "keep").unwrap();
+    let args = json!({"path": path, "if_dirty": "keep"}).to_string();
+    cli.server = MockHttp::start(vec![
+        tool("keep", "exit_worktree", &args, Value::Null),
+        text("kept", "stop", Value::Null),
+    ]);
+    assert_eq!(
+        run(&cli, "exit_worktree"),
+        format!(
+            "[worktree: kept path={} branch=fixture-worktree changes=1]",
+            path.display()
+        )
+    );
+    assert_eq!(std::fs::read_to_string(&dirty).unwrap(), "keep");
+    std::fs::remove_file(dirty).unwrap();
+
+    cli.server = MockHttp::start(vec![
+        tool("clean", "exit_worktree", &args, Value::Null),
+        text("cleaned", "stop", Value::Null),
+    ]);
+    assert_eq!(run(&cli, "exit_worktree"), "[worktree: cleaned]");
+    assert!(!path.exists());
+}

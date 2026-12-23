@@ -30,7 +30,7 @@ use arbitrate_state::{
     soul::Soul,
 };
 use arbitrate_tools::{
-    cancel::CancelSource,
+    cancel::{CancelSignal, CancelSource},
     permission::{Preference, Workflow},
     tools::{skill::Env, webfetch::WebFetchOptions},
 };
@@ -77,6 +77,8 @@ pub struct Host {
     pub catalog: Option<CatalogClient>,
     pub terminal: Option<bool>,
     pub hook_executor: Option<Arc<dyn ProcessExecutor>>,
+    /// Optional total budget for the two startup worktree cleanup passes.
+    pub worktree_gc_timeout: Option<Duration>,
 }
 
 async fn drive_signals(
@@ -459,6 +461,28 @@ async fn execute(
     for message in &runtime.diagnostics {
         eprintln!("{message}")
     }
+    if !flags.no_save
+        && let Some(manager) = &runtime.worktrees
+    {
+        for warning in worktree_startup_gc(
+            manager,
+            cancel,
+            host.worktree_gc_timeout.unwrap_or(Duration::from_secs(5)),
+        )
+        .await
+        {
+            eprintln!("{warning}");
+        }
+    }
+    if cancel.is_cancelled() {
+        for warning in runtime.shutdown().await {
+            eprintln!("{warning}");
+        }
+        for warning in warnings.0.lock().unwrap().drain(..) {
+            eprintln!("{warning}");
+        }
+        return Err("session start cancelled".into());
+    }
     if let Some(channels) = channels {
         let options = super::tui_host::Options {
             root: paths.root().to_owned(),
@@ -525,6 +549,27 @@ async fn execute(
         eprintln!("{warning}")
     }
     result.map(|()| 0)
+}
+
+async fn worktree_startup_gc(
+    manager: &arbitrate_tools::worktree::Manager,
+    cancel: &CancelSignal,
+    budget: Duration,
+) -> Vec<String> {
+    let (deadline, signal) = cancel.child();
+    let cleanup = manager.startup_gc(&signal);
+    tokio::pin!(cleanup);
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => cleanup.await,
+        warnings = &mut cleanup => warnings,
+        () = tokio::time::sleep(budget) => {
+            deadline.cancel();
+            let mut warnings = cleanup.await;
+            warnings.push("worktree: startup cleanup timed out".into());
+            warnings
+        }
+    }
 }
 
 fn progress(out: &mut impl Write, event: &Event) -> io::Result<()> {

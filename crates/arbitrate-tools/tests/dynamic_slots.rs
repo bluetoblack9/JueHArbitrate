@@ -71,6 +71,7 @@ fn full_m2_dependencies(
 ) -> BuiltinDependencies {
     let paths = Paths::from_root(cwd.join("config-dir"));
     BuiltinDependencies {
+        worktrees: None,
         ask_user: Arc::new(askuser::Policy::new(askuser::Mode::Disabled)),
         proposal_sink: Arc::new(DummySink),
         proposal: propose::Options::default(),

@@ -31,6 +31,9 @@ pub enum Kind {
     MemoryRemember,
     SkillInstall,
     Git,
+    EnterWorktree,
+    ExitWorktree,
+    DiscardWorktree,
 }
 
 impl Kind {
@@ -44,6 +47,9 @@ impl Kind {
             Self::MemoryRemember => "memory_remember",
             Self::SkillInstall => "skill_install",
             Self::Git => "git",
+            Self::EnterWorktree => "enter_worktree",
+            Self::ExitWorktree => "exit_worktree",
+            Self::DiscardWorktree => "discard_worktree",
         }
     }
 }
@@ -155,6 +161,26 @@ impl Action {
                 }
             }
             Kind::Git => "git".to_string(),
+            Kind::EnterWorktree => format!(
+                "create worktree ({})",
+                self.command.as_deref().unwrap_or("")
+            ),
+            Kind::ExitWorktree => format!(
+                "exit worktree ({}): {}",
+                self.command.as_deref().unwrap_or("keep"),
+                self.path
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(""))
+                    .display()
+            ),
+            Kind::DiscardWorktree => format!(
+                "exit worktree ({}): {}",
+                self.command.as_deref().unwrap_or("discard"),
+                self.path
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new(""))
+                    .display()
+            ),
         };
 
         ApprovalRequest {
@@ -999,7 +1025,13 @@ impl Policy {
         match action.kind {
             Kind::Write | Kind::Edit => true,
             Kind::Bash => !action.read_only,
-            Kind::Read | Kind::MemoryRemember | Kind::SkillInstall | Kind::Git => false,
+            Kind::Read
+            | Kind::MemoryRemember
+            | Kind::SkillInstall
+            | Kind::Git
+            | Kind::EnterWorktree
+            | Kind::ExitWorktree
+            | Kind::DiscardWorktree => false,
         }
     }
 
@@ -1105,6 +1137,9 @@ impl Policy {
                 "plan mode: bash is not allowed for this command — explore with read/grep/list_dir/git, or run a read-only inspector",
             )),
             Kind::Git => Ok(()),
+            Kind::EnterWorktree | Kind::ExitWorktree | Kind::DiscardWorktree => Err(
+                PermissionError::denied("worktree changes are unavailable during plan analysis"),
+            ),
             Kind::Write | Kind::Edit => Err(PermissionError::denied(format!(
                 "plan mode: {} is not allowed — produce a plan in your response instead",
                 action.kind.as_str()
@@ -1165,6 +1200,7 @@ impl Policy {
                 }
                 true
             }
+            Kind::EnterWorktree | Kind::ExitWorktree | Kind::DiscardWorktree => true,
             Kind::Git => false,
         };
 
@@ -1230,6 +1266,12 @@ impl Policy {
                 let src = action.display.skill_source.as_deref().unwrap_or("");
                 PermissionError::denied(format!(
                     "skill_install {name:?} from {src:?} is gated; re-run arbitrate with --yolo, or install the skill yourself with `arbitrate skill install {src}`"
+                ))
+            }
+            Kind::EnterWorktree | Kind::ExitWorktree | Kind::DiscardWorktree => {
+                PermissionError::denied(format!(
+                    "{} requires approval or --yolo",
+                    action.kind.as_str()
                 ))
             }
             _ => PermissionError::denied(format!(

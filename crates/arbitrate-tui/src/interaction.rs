@@ -39,6 +39,7 @@ enum Pending {
     Skills,
     Preview,
     ReviewMenu,
+    Worktrees,
     Review,
     Save,
     Upgrade,
@@ -125,6 +126,7 @@ impl Interaction {
                     | Pending::Preview
                     | Pending::Review
                     | Pending::ReviewMenu
+                    | Pending::Worktrees
             ) {
                 cancel.push(Effect::CancelCommand(*id));
                 false
@@ -448,6 +450,7 @@ impl Model {
             Request::DistillSkills { preview: false } => Pending::Skills,
             Request::DistillSkills { preview: true } => Pending::Preview,
             Request::Review(_) => Pending::Review,
+            Request::Worktrees => Pending::Worktrees,
             Request::Save(_) => Pending::Save,
             Request::Upgrade(_) => Pending::Upgrade,
             Request::Setup { .. } | Request::Language(_) | Request::RefreshModels => {
@@ -460,6 +463,16 @@ impl Model {
         } else {
             vec![]
         };
+        if matches!(pending, Pending::Worktrees) {
+            self.ui.jobs.retain(|id, job| {
+                if *job == Pending::Worktrees {
+                    effects.push(Effect::CancelCommand(*id));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         let id = self.next_id();
         self.ui.jobs.insert(id, pending);
         effects.push(Effect::Command(id, request));
@@ -685,7 +698,8 @@ impl Model {
                 Err(e) => error(e),
             },
             "/goal" if args.is_empty() || args == "clear" => notice("no active goal"),
-            "/goal" | "/worktrees" | "/agents" => notice(format!("{name} unavailable until M4")),
+            "/worktrees" => self.request(Request::Worktrees),
+            "/goal" | "/agents" => notice(format!("{name} unavailable until M4")),
             "/upgrade" => {
                 if self.ui.jobs.values().any(|p| *p == Pending::Upgrade) {
                     return notice("upgrade already in progress");

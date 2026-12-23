@@ -250,6 +250,10 @@ impl Paths {
         self.project_dir(abs).join("plans")
     }
 
+    pub fn project_worktrees(&self, abs: &Path) -> PathBuf {
+        self.project_dir(abs).join("worktrees")
+    }
+
     pub fn project_assets(&self, abs: &Path) -> PathBuf {
         self.project_dir(abs).join("assets")
     }

@@ -27,6 +27,7 @@ impl propose::Sink for Sink {
 fn dependencies(cwd: &Path, deepseek: bool, observe: bool) -> BuiltinDependencies {
     let paths = Paths::from_root(cwd.join("config-directory-for-test"));
     BuiltinDependencies {
+        worktrees: None,
         ask_user: Arc::new(askuser::Policy::new(askuser::Mode::Disabled)),
         proposal_sink: Arc::new(Sink),
         proposal: propose::Options::default(),
@@ -147,9 +148,17 @@ async fn shutdown_rejects_new_file_changes() {
 async fn all_builtin_schemas_and_meta() {
     let fixture = TestDirectory::new();
     let (_source, cancel) = CancelSource::new();
+    let mut deps = dependencies(&fixture.0, true, true);
+    deps.worktrees = Some(Arc::new(
+        arbitrate_tools::worktree::Manager::new(
+            &Paths::from_root(fixture.0.join("config-directory-for-test")),
+            &fixture.0,
+        )
+        .unwrap(),
+    ));
     let tools = assemble_session(
         Registry::new(),
-        dependencies(&fixture.0, true, true),
+        deps,
         SessionOptions::default(),
         None,
         &cancel,
@@ -161,6 +170,8 @@ async fn all_builtin_schemas_and_meta() {
         "ask_user",
         "bash",
         "edit",
+        "enter_worktree",
+        "exit_worktree",
         "fim_complete",
         "git",
         "grep",
@@ -458,4 +469,49 @@ impl Drop for TestDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[tokio::test]
+async fn worktree_names_require_trusted_registration_before_whitelisting() {
+    use arbitrate_tools::{tools::worktree::EnterWorktree, worktree::Manager};
+
+    let fixture = TestDirectory::new();
+    let paths = Paths::from_root(fixture.0.join("home"));
+    let manager = Arc::new(Manager::new(&paths, &fixture.0).unwrap());
+    let (_source, cancel) = CancelSource::new();
+    let options = || SessionOptions {
+        whitelist: "enter_worktree",
+        ..SessionOptions::default()
+    };
+
+    assert!(matches!(
+        assemble_session(
+            Registry::new(),
+            dependencies(&fixture.0, false, false),
+            options(),
+            None,
+            &cancel,
+        ).await,
+        Err(SessionToolError::UnknownTools { unknown, .. }) if unknown == ["enter_worktree"]
+    ));
+    let mut preinjected = Registry::new();
+    preinjected
+        .register(Arc::new(EnterWorktree::new(manager.clone())))
+        .unwrap();
+    assert!(matches!(
+        apply_tools_whitelist(&mut preinjected, "enter_worktree"),
+        Err(SessionToolError::UnknownTools { unknown, .. }) if unknown == ["enter_worktree"]
+    ));
+    let mut deps = dependencies(&fixture.0, false, false);
+    deps.worktrees = Some(manager.clone());
+    assert!(matches!(
+        assemble_session(preinjected, deps, options(), None, &cancel).await,
+        Err(SessionToolError::ReservedName(name)) if name == "enter_worktree"
+    ));
+    let mut deps = dependencies(&fixture.0, false, false);
+    deps.worktrees = Some(manager);
+    let tools = assemble_session(Registry::new(), deps, options(), None, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(tools.registry().names(), ["enter_worktree"]);
 }

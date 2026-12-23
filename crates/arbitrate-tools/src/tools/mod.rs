@@ -23,6 +23,7 @@ mod snapshotter;
 pub mod think;
 pub mod webfetch;
 pub mod websearch;
+pub mod worktree;
 pub mod write;
 
 pub use session::{

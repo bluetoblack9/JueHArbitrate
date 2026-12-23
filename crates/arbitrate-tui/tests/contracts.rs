@@ -12,7 +12,7 @@ use arbitrate_tui::ports::{
     AgentHandle, BoxFuture, CapturedOutput, CheckCacheEntry, CronBadgeProvider, GoalPanelProvider,
     M4Slots, PredictionToken, ReleaseInfo, SessionNotifier, SubagentPanelProvider,
     SubcommandRunner, TuiOptions, UpgradeError, UpgradeOutcome, UpgradeRunOpts, UpgradeService,
-    WorktreePanelProvider,
+    WorktreePanelProvider, WorktreeRow,
 };
 use arbitrate_tui::test_driver::TestHarness;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -232,8 +232,17 @@ impl WorktreePanelProvider for StubWorktrees {
     fn active_count(&self) -> usize {
         1
     }
-    fn render_panel(&self) -> String {
-        "worktree-1".into()
+    fn list(&self, cancel: CancelSignal) -> BoxFuture<'_, Result<Vec<WorktreeRow>, String>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            Ok(vec![WorktreeRow {
+                id: "worktree-1".into(),
+                branch: "feature".into(),
+                path: "/project/worktrees/worktree-1".into(),
+            }])
+        })
     }
 }
 
@@ -406,7 +415,15 @@ async fn ports_m4_slots_default_none_and_traits_are_object_safe() {
         Some("GOAL")
     );
     assert_eq!(opts.m4_slots.subagents.as_ref().unwrap().active_count(), 2);
-    assert_eq!(opts.m4_slots.worktrees.as_ref().unwrap().active_count(), 1);
+    let worktrees = opts.m4_slots.worktrees.as_ref().unwrap();
+    assert_eq!(worktrees.active_count(), 1);
+    let (cancel, signal) = CancelSource::new();
+    assert_eq!(
+        worktrees.list(signal.clone()).await.unwrap()[0].id,
+        "worktree-1"
+    );
+    cancel.cancel();
+    assert!(worktrees.list(signal).await.is_err());
     assert_eq!(
         opts.m4_slots.cron.as_ref().unwrap().badge_text().as_deref(),
         Some("CRON")
@@ -500,4 +517,127 @@ fn inherited_history_does_not_inflate_explicit_session_counts() {
         (0, 0)
     );
     assert!(!branch.start.resumed);
+}
+
+struct WorktreeHost;
+impl arbitrate_tui::ports::Host for WorktreeHost {}
+
+enum PanelFixture {
+    Empty,
+    Populated,
+    GitError,
+    Slow(Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl WorktreePanelProvider for PanelFixture {
+    fn active_count(&self) -> usize {
+        panic!("the disk panel must use async list, not the active snapshot");
+    }
+
+    fn list(&self, cancel: CancelSignal) -> BoxFuture<'_, Result<Vec<WorktreeRow>, String>> {
+        Box::pin(async move {
+            match self {
+                Self::Empty => Ok(vec![]),
+                Self::Populated => Ok(vec![
+                    WorktreeRow {
+                        id: "20260101-010101-111111".into(),
+                        branch: "old".into(),
+                        path: "/path with spaces/older".into(),
+                    },
+                    WorktreeRow {
+                        id: "20260102-010101-222222".into(),
+                        branch: "abcdefghijklmnopqrstuvwxyz0123456789".into(),
+                        path: "/path/newer".into(),
+                    },
+                ]),
+                Self::GitError => Err("git fixture failed".into()),
+                Self::Slow(observed) => {
+                    cancel.cancelled().await;
+                    observed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(vec![])
+                }
+            }
+        })
+    }
+}
+
+async fn worktrees_scrollback(provider: Option<PanelFixture>) -> String {
+    use arbitrate_tui::{
+        loop_driver::{LoopChannels, TurnCancelSlot},
+        model::Startup,
+        run::Runtime,
+        test_driver::run_script,
+    };
+    let (_source, signal) = CancelSource::new();
+    let mut options = TuiOptions::new(Arc::new(MemoryAgentHandle::new()));
+    options.m4_slots.worktrees =
+        provider.map(|fixture| Arc::new(fixture) as Arc<dyn WorktreePanelProvider>);
+    let runtime = Runtime::new(
+        options,
+        Arc::new(WorktreeHost),
+        TurnCancelSlot::new(signal.clone()),
+    );
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    run_script(
+        Startup {
+            interactive: true,
+            ..Startup::default()
+        },
+        runtime,
+        LoopChannels::minimal(signal),
+        ["@scrollback", "/worktrees ignored", "/exit"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        &mut stdout,
+        &mut stderr,
+    )
+    .await
+    .unwrap();
+    assert!(stderr.is_empty(), "{stderr:?}");
+    String::from_utf8(stdout).unwrap()
+}
+
+#[tokio::test]
+async fn worktrees_renders_provider_states_in_scrollback() {
+    let unavailable = worktrees_scrollback(None).await;
+    assert!(
+        unavailable.contains("/worktrees: unavailable"),
+        "{unavailable}"
+    );
+    let empty = worktrees_scrollback(Some(PanelFixture::Empty)).await;
+    assert!(empty.contains("no arbitrate-managed worktrees"), "{empty}");
+    let error = worktrees_scrollback(Some(PanelFixture::GitError)).await;
+    assert!(error.contains("/worktrees: git fixture failed"), "{error}");
+    let table = worktrees_scrollback(Some(PanelFixture::Populated)).await;
+    let newer = table
+        .find("20260102-010101-222222 abcdefghijklmnopqrstuvwxyz012…")
+        .unwrap();
+    let older = table.find("/path with spaces/older").unwrap();
+    assert!(
+        newer < older
+            && table.contains("WT-ID")
+            && table.contains("BRANCH")
+            && table.contains("PATH"),
+        "{table}"
+    );
+    assert!(table.contains("/path/newer"), "{table}");
+    assert!(
+        table.contains("git -C <path> status") && table.contains("arbitrate worktree gc"),
+        "{table}"
+    );
+}
+
+#[tokio::test]
+async fn worktrees_timeout_cancels_provider_before_reporting() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let observed = Arc::new(AtomicBool::new(false));
+    let screen = worktrees_scrollback(Some(PanelFixture::Slow(observed.clone()))).await;
+    assert!(observed.load(Ordering::SeqCst));
+    assert!(screen.contains("/worktrees: timed out"), "{screen}");
+    assert!(
+        !screen.contains("no arbitrate-managed worktrees"),
+        "{screen}"
+    );
 }

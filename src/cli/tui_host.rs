@@ -17,7 +17,7 @@ use arbitrate_state::{
     },
     skillstats,
 };
-use arbitrate_tools::{askuser, cancel::CancelSignal};
+use arbitrate_tools::{askuser, cancel::CancelSignal, worktree::Manager};
 use arbitrate_tui::{
     clipimage::{self, GrabOptions},
     loop_driver::{
@@ -29,6 +29,7 @@ use arbitrate_tui::{
     ports::{
         BoxFuture, CapturedOutput, Clipboard, CommandRequest as Request, CommandResult as Response,
         Host, IdleSync, Prediction, Prepared, SubcommandRunner, Submission, TuiOptions,
+        WorktreePanelProvider, WorktreeRow,
     },
     render::Block,
     run::Runtime,
@@ -100,6 +101,27 @@ struct Services {
     upgrader: Arc<Upgrader>,
     config_lock: tokio::sync::Mutex<()>,
 }
+struct Worktrees(Arc<Manager>);
+
+impl WorktreePanelProvider for Worktrees {
+    fn active_count(&self) -> usize {
+        self.0.list().len()
+    }
+
+    fn list(&self, cancel: CancelSignal) -> BoxFuture<'_, Result<Vec<WorktreeRow>, String>> {
+        Box::pin(async move {
+            self.0.list_from_disk(&cancel).await.map(|rows| {
+                rows.into_iter()
+                    .map(|row| WorktreeRow {
+                        id: row.id,
+                        branch: row.branch,
+                        path: row.path,
+                    })
+                    .collect()
+            })
+        })
+    }
+}
 pub(super) async fn run(
     mut options: Options,
     session: SessionRuntime,
@@ -146,6 +168,7 @@ pub(super) async fn run(
             clock: None,
         })))
     };
+    let worktrees = session.worktrees.clone();
     let session = Arc::new(SessionHost::new(
         session,
         template,
@@ -162,6 +185,8 @@ pub(super) async fn run(
     let protected = GrabOptions::from_env(&paths, &options.cwd, options.no_save).protected_dirs;
     let mut ports = TuiOptions::new(session.clone());
     ports.no_save = options.no_save;
+    ports.m4_slots.worktrees =
+        worktrees.map(|manager| Arc::new(Worktrees(manager)) as Arc<dyn WorktreePanelProvider>);
     ports.upgrade = Some(upgrader.clone());
     let host = Arc::new(Services {
         session: session.clone(),
@@ -440,7 +465,7 @@ impl Host for Services {
                     .await
                     .map_err(describe)?
                 }
-                Request::Upgrade(_) | Request::Buffered { .. } => {
+                Request::Upgrade(_) | Request::Buffered { .. } | Request::Worktrees => {
                     Err("invalid host request".into())
                 }
             }

@@ -491,3 +491,76 @@ fn interactive_distill_saves_confirmed_memory_and_a_reviewable_skill_draft() {
     assert!(!fixture.paths.user_skills().join(SKILL_NAME).exists());
     assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn worktrees_reports_git_error_in_scrollback() {
+    let root = TempRoot::new("inline-worktrees");
+    let server = MockHttp::start(vec![]);
+    let out = host::command(&root, &server, &["-no-save", "-provider", "openai"])
+        .env("OPENAI_API_KEY", "fixture")
+        .env("TEST_TTY", "1")
+        .env("TEST_INPUT", "@scrollback\n/worktrees ignored\n/exit")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let screen = String::from_utf8(out.stdout).unwrap();
+    assert!(!screen.contains("unavailable"), "{screen}");
+    assert!(
+        screen.contains("/worktrees: git worktree:") && screen.contains("not a git repository"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn worktrees_renders_managed_worktree_table_end_to_end() {
+    let root = TempRoot::new("inline-worktrees-table");
+    let cwd = root.project_canonical("cwd");
+    let paths = arbitrate_core::paths::Paths::from_root(root.path.join("home"));
+    for args in [
+        &["init", "-b", "main"][..],
+        &["commit", "--allow-empty", "-m", "initial"],
+    ] {
+        let out = support::isolated_command("git")
+            .current_dir(&cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let wt = rt.block_on(async {
+        let mgr = arbitrate_tools::worktree::Manager::new(&paths, &cwd).unwrap();
+        let (_, cancel) = arbitrate_tools::cancel::CancelSource::new();
+        mgr.create("tui-branch", "", &cancel).await.unwrap()
+    });
+
+    let server = MockHttp::start(vec![]);
+    let out = host::command(&root, &server, &["-no-save", "-provider", "openai"])
+        .env("OPENAI_API_KEY", "fixture")
+        .env("TEST_TTY", "1")
+        .env("TEST_INPUT", "@scrollback\n/worktrees\n/exit")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let screen = String::from_utf8(out.stdout).unwrap();
+    assert!(screen.contains("WT-ID"), "{screen}");
+    assert!(screen.contains(&wt.id), "{screen}");
+    assert!(screen.contains("tui-branch"), "{screen}");
+    assert!(screen.contains("arbitrate worktree gc"), "{screen}");
+}

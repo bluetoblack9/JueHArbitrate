@@ -76,6 +76,7 @@ impl Fixture {
         let ask = Arc::new(askuser::Policy::new(askuser::Mode::Ask));
         ask.set_batch_callback(Some(Arc::new(Picker(Mutex::new(answers.to_vec().into())))));
         let deps = BuiltinDependencies {
+            worktrees: None,
             ask_user: ask,
             proposal_sink: bridge.clone(),
             proposal: propose::Options {

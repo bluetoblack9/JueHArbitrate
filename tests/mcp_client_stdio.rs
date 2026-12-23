@@ -102,6 +102,7 @@ fn configure_recording_stdio_server(cwd: &Path) {
 
 fn session_dependencies(cwd: &Path, paths: &Paths) -> BuiltinDependencies {
     BuiltinDependencies {
+        worktrees: None,
         ask_user: Arc::new(askuser::Policy::new(askuser::Mode::Disabled)),
         proposal_sink: Arc::new(ProposalSink),
         proposal: Default::default(),

@@ -62,6 +62,9 @@ fn dispatch() {
             }),
             endpoint: Some(env::var("TEST_ENDPOINT").unwrap().parse().unwrap()),
             catalog,
+            worktree_gc_timeout: env::var("TEST_WORKTREE_GC_MS")
+                .ok()
+                .map(|value| Duration::from_millis(value.parse().unwrap())),
             terminal: Some(env::var_os("TEST_TTY").is_some()),
             hook_executor: env::var_os("TEST_HOOK_CHILD")
                 .map(|_| std::sync::Arc::new(HookChild) as std::sync::Arc<dyn ProcessExecutor>),
