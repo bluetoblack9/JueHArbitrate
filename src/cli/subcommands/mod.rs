@@ -3,11 +3,13 @@ mod hooks;
 mod memory;
 mod session;
 mod skill;
+mod worktree;
 
 pub async fn run(verb: &str, args: &[String]) -> i32 {
     let result = match verb {
         "skill" => skill::run(args),
         "hooks" => hooks::run(args).await,
+        "worktree" => worktree::run(args, &mut std::io::stdout(), &mut std::io::stderr()).await,
         "session" => session::run(args),
         "memory" => memory::run(args),
         "checkpoint" | "undo" | "redo" => checkpoint::run(verb, args),
@@ -32,6 +34,16 @@ pub async fn run_captured(verb: &str, args: &[String]) -> (String, String, Optio
                 (out, err, result.err())
             }))
             .await
+        }
+        "worktree" => {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let result = worktree::run(args, &mut out, &mut err).await;
+            (
+                String::from_utf8_lossy(&out).into_owned(),
+                String::from_utf8_lossy(&err).into_owned(),
+                result.err(),
+            )
         }
         "hooks" => {
             let is_async = matches!(
@@ -83,10 +95,15 @@ async fn finish_blocking(
     }
 }
 
-/// Parse signed, compound flag durations using exact integer nanoseconds.
 /// The storage clock has second resolution, rounding sub-second totals away from zero.
 pub fn duration(value: &str) -> Result<i64, String> {
-    const MAX_NANOS: u128 = i64::MAX as u128;
+    let nanos = duration_nanos(value)?;
+    let magnitude = nanos.unsigned_abs().div_ceil(1_000_000_000) as i64;
+    Ok(nanos.signum() * magnitude)
+}
+
+/// Parse signed, compound flag durations using exact integer nanoseconds.
+fn duration_nanos(value: &str) -> Result<i64, String> {
     const UNITS: [(&str, u128); 8] = [
         ("ns", 1),
         ("us", 1_000),
@@ -100,6 +117,7 @@ pub fn duration(value: &str) -> Result<i64, String> {
 
     let invalid = || format!("invalid duration {value:?}");
     let negative = value.starts_with('-');
+    let max_nanos = i64::MAX as u128 + u128::from(negative);
     let mut input = value.strip_prefix(['-', '+']).unwrap_or(value);
     if input == "0" {
         return Ok(0);
@@ -139,43 +157,25 @@ pub fn duration(value: &str) -> Result<i64, String> {
         input = &units[unit.len()..];
 
         let whole_nanos = int_part.checked_mul(scale).ok_or_else(invalid)?;
-        let mut frac_nanos: u128 = 0;
-        let mut frac_scale: u128 = 1;
-        let mut overflow = false;
-        for byte in frac_str.bytes() {
-            let digit = u128::from(byte - b'0');
-            if !overflow {
-                if let Some(next_scale) = frac_scale.checked_mul(10)
-                    && next_scale <= 1_000_000_000_000_000_000
-                {
-                    frac_nanos = frac_nanos * 10 + digit;
-                    frac_scale = next_scale;
-                } else {
-                    overflow = true;
-                }
-            }
-        }
-        let frac_part = if frac_nanos == 0 {
-            0
-        } else {
-            // Exact integer division matching Go's fractional-nanosecond truncation.
-            frac_nanos.checked_mul(scale).ok_or_else(invalid)? / frac_scale
-        };
+        // Carry from each fractional digit yields the truncated nanoseconds
+        // without accumulating an unbounded numerator or rounding the input.
+        let frac_part = frac_str.bytes().rev().fold(0, |carry, byte| {
+            (u128::from(byte - b'0') * scale + carry) / 10
+        });
         total_nanos = total_nanos
             .checked_add(whole_nanos)
             .and_then(|v| v.checked_add(frac_part))
             .ok_or_else(invalid)?;
-        if total_nanos > MAX_NANOS {
+        if total_nanos > max_nanos {
             return Err(invalid());
         }
     }
 
-    let rounded = if total_nanos == 0 {
-        0
+    Ok(if negative {
+        -(total_nanos as i128) as i64
     } else {
-        ((total_nanos - 1) / 1_000_000_000 + 1) as i64
-    };
-    Ok(if negative { -rounded } else { rounded })
+        total_nanos as i64
+    })
 }
 
 #[test]
@@ -190,4 +190,23 @@ fn durations_accept_compound_units_not_bare_integers() {
     assert!(duration(".").is_err());
     assert!(duration("42").is_err());
     assert!(duration("1d").is_err());
+}
+
+#[test]
+fn exact_durations_keep_subsecond_resolution_and_signed_bounds() {
+    for (input, nanos) in [
+        ("0", 0),
+        ("-1ns", -1),
+        ("1h30m0.000000001s", 5_400_000_000_001),
+        ("0.000000000277777777777777777778h", 1_000),
+        ("0.000000000000277777777777777777778h", 1),
+        ("168h", 604_800_000_000_000),
+        ("9223372036854775807ns", i64::MAX),
+        ("-9223372036854775808ns", i64::MIN),
+    ] {
+        assert_eq!(duration_nanos(input), Ok(nanos));
+    }
+    assert!(duration_nanos("9223372036854775808ns").is_err());
+    assert!(duration_nanos("-9223372036854775809ns").is_err());
+    assert!(duration_nanos("7d").is_err());
 }

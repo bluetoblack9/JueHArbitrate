@@ -166,6 +166,7 @@ pub struct SessionRuntime {
     pub id: String,
     pub diagnostics: Vec<String>,
     pub tools: Arc<SessionTools>,
+    pub worktrees: Option<Arc<arbitrate_tools::worktree::Manager>>,
     pub bridge: Arc<PlanBridge>,
     pub router: Router,
     memory: Arc<MemoryHook>,
@@ -497,7 +498,15 @@ impl<'a> SessionBuilder<'a> {
             });
             (writer, env_fn)
         });
+        let worktrees = match arbitrate_tools::worktree::Manager::new(self.paths, &self.cwd) {
+            Ok(manager) => Some(Arc::new(manager)),
+            Err(error) => {
+                diagnostics.push(format!("worktree: {error}"));
+                None
+            }
+        };
         let deps = tools::BuiltinDependencies {
+            worktrees: worktrees.clone(),
             ask_user: self.ask_user,
             proposal_sink: bridge.clone(),
             proposal: propose::Options {
@@ -635,6 +644,7 @@ impl<'a> SessionBuilder<'a> {
             id,
             diagnostics,
             tools,
+            worktrees,
             bridge,
             router,
             memory,
@@ -1379,6 +1389,9 @@ impl SessionRuntime {
         warnings.extend(self.agent.take_warnings().into_iter().map(|w| w.message));
         warnings.extend(self.warnings.lock().unwrap().drain(..));
         warnings.extend(self.tools.shutdown().await);
+        if let Some(manager) = &self.worktrees {
+            warnings.extend(manager.take_warnings());
+        }
         let active_cp = self.checkpoint_slot.read().unwrap().clone();
         if let Some(checkpoint) = active_cp
             && let Err(error) =

@@ -85,6 +85,7 @@ pub struct MemoryDependencies {
 
 /// Dependencies bound to a single session before tool assembly.
 pub struct BuiltinDependencies {
+    pub worktrees: Option<Arc<crate::worktree::Manager>>,
     pub ask_user: Arc<askuser::Policy>,
     pub proposal_sink: Arc<dyn propose::Sink>,
     pub proposal: propose::Options,
@@ -238,8 +239,14 @@ pub async fn assemble_session_with_slots(
         slots.checkpoint = None;
     }
     let tasks = Arc::new(SessionTasks::default());
+    let worktrees = deps.worktrees.is_some();
     register_builtins(&mut registry, deps, slots, &options, &tasks)
         .map_err(SessionToolError::Registration)?;
+    let authorized_worktree_names: &[&str] = if worktrees {
+        &[super::worktree::ENTER, super::worktree::EXIT]
+    } else {
+        &[]
+    };
     let (discovery, mcp_section) = if let Some(mcp) = mcp {
         let discovery = mcptool::load_servers(
             &mut registry,
@@ -263,8 +270,8 @@ pub async fn assemble_session_with_slots(
     } else {
         (mcptool::Discovery::default(), String::new())
     };
-    if let Err(error) =
-        check_cancel(cancel).and_then(|()| apply_tools_whitelist(&mut registry, options.whitelist))
+    if let Err(error) = check_cancel(cancel)
+        .and_then(|()| apply_whitelist(&mut registry, options.whitelist, authorized_worktree_names))
     {
         let _ = discovery.session.close().await;
         return Err(error);
@@ -293,6 +300,14 @@ fn check_cancel(cancel: &CancelSignal) -> Result<(), SessionToolError> {
 
 /// Validates every selection before filtering. Blank input keeps the full registry.
 pub fn apply_tools_whitelist(registry: &mut Registry, raw: &str) -> Result<(), SessionToolError> {
+    apply_whitelist(registry, raw, &[])
+}
+
+fn apply_whitelist(
+    registry: &mut Registry,
+    raw: &str,
+    authorized_names: &[&str],
+) -> Result<(), SessionToolError> {
     if registry.is_frozen() {
         return Err(SessionToolError::FrozenRegistry);
     }
@@ -303,7 +318,10 @@ pub fn apply_tools_whitelist(registry: &mut Registry, raw: &str) -> Result<(), S
         .collect();
     let unknown: Vec<String> = names
         .iter()
-        .filter(|&&name| RESERVED.contains(&name) || !registry.contains(name))
+        .filter(|&&name| {
+            (RESERVED.contains(&name) && !authorized_names.contains(&name))
+                || !registry.contains(name)
+        })
         .map(|&name| name.to_owned())
         .collect();
     if !unknown.is_empty() {
@@ -323,6 +341,14 @@ fn register_builtins(
     options: &SessionOptions<'_>,
     tasks: &Arc<SessionTasks>,
 ) -> Result<(), RegistryError> {
+    if let Some(manager) = deps.worktrees {
+        registry.register(Arc::new(
+            super::worktree::EnterWorktree::new(manager.clone()).with_session_tasks(tasks.clone()),
+        ))?;
+        registry.register(Arc::new(
+            super::worktree::ExitWorktree::new(manager).with_session_tasks(tasks.clone()),
+        ))?;
+    }
     let guard = Arc::new(RepeatGuard::new());
     let store = Arc::new(Store::new());
     let checkpoint = deps.bash.checkpoint.clone();

@@ -28,7 +28,7 @@ Commands:
   undo         undo file changes from a checkpoint
   redo         redo file changes from a checkpoint
   hooks        list, check, trust, and audit shell hooks
-  worktree     manage Git worktrees (planned)
+  worktree     manage Git worktrees
   cron         schedule prompts (planned)
   agents       manage typed-agent definitions (planned)
   keys         manage key bindings (planned)

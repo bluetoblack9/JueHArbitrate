@@ -5,6 +5,19 @@ use arbitrate_core::paths::{
 use std::path::{Path, PathBuf};
 
 #[test]
+fn worktree_roots_are_project_scoped_and_lazy() {
+    let base = std::env::temp_dir().join(format!("wt-paths-{}", std::process::id()));
+    let project = base.join("one/项目 name");
+    let a = Paths::from_root(base.join("A"));
+    let b = Paths::from_root(base.join("B"));
+    let dir = a.project_worktrees(&project);
+    assert_eq!(dir, a.project_dir(&project).join("worktrees"));
+    assert_ne!(dir, a.project_worktrees(&base.join("two/项目 name")));
+    assert_ne!(dir, b.project_worktrees(&project));
+    assert!(!base.exists());
+}
+
+#[test]
 fn home_resolution_precedence() {
     // 非空 SEEK_HOME 原样胜出（不规范化）
     assert_eq!(

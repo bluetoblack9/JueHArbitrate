@@ -3,13 +3,7 @@ use support::TempRoot;
 #[test]
 fn reserved_names_fail_before_any_session_or_request() {
     let tmp = TempRoot::new("tools");
-    for name in [
-        "agent",
-        "schedule_wakeup",
-        "enter_worktree",
-        "exit_worktree",
-        "bad_name",
-    ] {
+    for name in ["agent", "schedule_wakeup", "bad_name"] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_arbitrate"))
             .env_clear()
             .env("SEEK_HOME", tmp.user_root())

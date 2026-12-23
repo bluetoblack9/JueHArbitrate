@@ -56,7 +56,7 @@ fn version_and_short_circuit_priority() {
 
 #[test]
 fn pre_parse_stub_verbs_own_help() {
-    for verb in ["worktree", "cron", "agents", "keys", "serve"] {
+    for verb in ["cron", "agents", "keys", "serve"] {
         assert_stub(&[verb, "-h"], verb);
     }
 }
@@ -196,4 +196,19 @@ fn list_renders_sorted_session_headers_without_mutating_the_store() {
             .starts_with("warning: skipped unreadable session: bad:")
     );
     assert_eq!(support::snapshot_tree(store.dir()), before);
+}
+
+#[test]
+fn top_level_help_lists_worktree_as_available() {
+    let output = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        help.lines()
+            .find(|line| line.trim_start().starts_with("worktree")),
+        Some("  worktree     manage Git worktrees")
+    );
 }

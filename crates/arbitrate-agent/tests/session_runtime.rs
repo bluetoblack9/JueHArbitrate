@@ -305,14 +305,7 @@ async fn legacy_only_configuration_is_ignored_without_creating_new_paths() {
 async fn rejected_new_session_leaves_no_files() {
     use arbitrate_agent::session::SessionStartError;
 
-    for name in [
-        "unknown",
-        "agent",
-        "enter_worktree",
-        "exit_worktree",
-        "schedule_wakeup",
-        "read",
-    ] {
+    for name in ["unknown", "agent", "schedule_wakeup", "read"] {
         let dir = Dir::new();
         let paths = Paths::from_root(dir.0.join("home"));
         let store = Store::at(paths.sessions()).unwrap();
@@ -2777,4 +2770,124 @@ async fn session_switch_error_recovery_and_active_guards() {
     while rx.recv().await.is_some() {}
     assert!(!active_rt.agent.is_active());
     assert!(active_rt.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn worktree_tools_can_be_selected_in_a_non_git_project_without_saving() {
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("home"));
+    let (_, cancel) = CancelSource::new();
+    let mut builder = SessionBuilder::new(
+        &paths,
+        &dir.0,
+        Script::new(vec![]).config(),
+        Preference::Deny,
+        "date",
+    )
+    .unwrap();
+    builder.options.whitelist = "enter_worktree,exit_worktree";
+    let runtime = builder.start(Storage::Memory(None), &cancel).await.unwrap();
+    assert_eq!(
+        runtime.tools.registry().names(),
+        ["enter_worktree", "exit_worktree"]
+    );
+    assert!(runtime.shutdown().await.is_empty());
+    assert!(!paths.root().exists());
+}
+
+#[tokio::test]
+async fn worktree_manager_and_schemas_survive_session_switches_and_repo_types() {
+    let dir = Dir::new();
+    let git_dir = dir.0.join("git-project");
+    let non_git_dir = dir.0.join("plain-project");
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::fs::create_dir_all(&non_git_dir).unwrap();
+    for args in [
+        &["init", "-b", "main"][..],
+        &["commit", "--allow-empty", "-m", "initial"],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&git_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    }
+
+    let home = dir.0.join("home");
+    let (_, cancel) = CancelSource::new();
+    let start_schemas = |project: &std::path::Path, date: &'static str, disk: bool| {
+        let paths = Paths::from_root(home.clone());
+        let project = project.to_path_buf();
+        let cancel = cancel.clone();
+        async move {
+            let mut builder = SessionBuilder::new(
+                &paths,
+                &project,
+                Script::new(vec![]).config(),
+                Preference::Deny,
+                date,
+            )
+            .unwrap();
+            builder.options.whitelist = "enter_worktree,exit_worktree";
+            let storage = if disk {
+                let store = arbitrate_state::session::Store::at(paths.sessions()).unwrap();
+                let session =
+                    arbitrate_state::session::Session::new("model", "", "", false, false).unwrap();
+                Storage::Create { store, session }
+            } else {
+                Storage::Memory(None)
+            };
+            let rt = builder.start(storage, &cancel).await.unwrap();
+            let schemas: Vec<(String, String, String)> = rt
+                .tools
+                .registry()
+                .wire()
+                .iter()
+                .map(|s| {
+                    (
+                        s.name.clone(),
+                        s.description.clone(),
+                        serde_json::to_string(&s.schema).unwrap(),
+                    )
+                })
+                .collect();
+            (rt, schemas)
+        }
+    };
+
+    let (mut rt_git, git_schemas) = start_schemas(&git_dir, "2026-01-01", true).await;
+    let (rt_plain, plain_schemas) = start_schemas(&non_git_dir, "2027-06-06", false).await;
+    assert_eq!(git_schemas, plain_schemas);
+    assert!(rt_plain.shutdown().await.is_empty());
+
+    let mgr = rt_git.worktrees.clone().expect("worktree manager wired");
+    let wt = mgr.create("", "", &cancel).await.unwrap();
+    assert_eq!(mgr.list().len(), 1);
+
+    let forked = rt_git.fork_session(|_| None).await.unwrap();
+    assert_ne!(forked.active_id, forked.parent_id);
+    assert_eq!(rt_git.worktrees.as_ref().unwrap().list().len(), 1);
+
+    rt_git
+        .reset_for_new(&cancel, None, None, |_| None)
+        .await
+        .unwrap();
+    assert_eq!(rt_git.worktrees.as_ref().unwrap().list().len(), 1);
+
+    assert!(mgr.cleanup(&wt.path, "keep", &cancel).await.is_ok());
+    assert!(rt_git.shutdown().await.is_empty());
 }

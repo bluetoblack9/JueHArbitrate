@@ -11,3 +11,4 @@ pub mod skill_distill_state;
 pub mod skillmgr;
 pub mod skillstats;
 pub mod soul;
+pub mod worktree;

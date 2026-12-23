@@ -118,6 +118,7 @@ fn every_command_spelling_dispatches_locally_from_idle_and_streaming_input() {
                     "/undo" | "/redo" => " 记录.md -f",
                     "/distill" | "/upgrade" => " --dry-run",
                     "/lang" => " en",
+                    "/worktrees" => " ignored",
                     _ => "",
                 };
                 let text = format!("{spelling}{args}");
@@ -212,7 +213,8 @@ fn every_command_spelling_dispatches_locally_from_idle_and_streaming_input() {
                             };
                             matches!(fx, [Effect::Command(_, Request::Checkpoint { verb, args })] if *verb == name && args == expected)
                         }
-                        "/agents" | "/worktrees" => {
+                        "/worktrees" => matches!(fx, [Effect::Command(_, Request::Worktrees)]),
+                        "/agents" => {
                             matches!(fx, [Effect::Commit(Block::Notice(message))] if message.contains(name) && message.contains("M4"))
                         }
                         _ => panic!("missing dispatch expectation for {name}"),
@@ -493,4 +495,32 @@ fn help_scroll_stays_within_visible_bounds_after_resize() {
     assert_eq!(help.lines(5), full[..5]);
     assert!(!help.scroll(KeyCode::Char('x'), 5));
     assert!(help.lines(0).is_empty());
+}
+
+#[test]
+fn worktrees_discards_a_replaced_panel_result() {
+    let mut h = product(true);
+    let first = submit(&mut h, "/worktrees");
+    let [Effect::Command(old, CommandRequest::Worktrees)] = first.as_slice() else {
+        panic!("first worktree panel did not start");
+    };
+    let effects = submit(&mut h, "/worktrees");
+    let [
+        Effect::CancelCommand(cancelled),
+        Effect::Command(new, CommandRequest::Worktrees),
+    ] = effects.as_slice()
+    else {
+        panic!("replacement did not cancel old worktree panel: {effects:?}");
+    };
+    assert_eq!(cancelled, old);
+    let result = |message: &str| {
+        Ok(arbitrate_tui::ports::CommandResult::Blocks(vec![
+            Block::Notice(message.into()),
+        ]))
+    };
+    assert!(h.send(Msg::CommandDone(*old, result("stale"))).is_empty());
+    assert!(matches!(
+        h.send(Msg::CommandDone(*new, result("current"))).as_slice(),
+        [Effect::Commit(Block::Notice(message))] if message == "current"
+    ));
 }

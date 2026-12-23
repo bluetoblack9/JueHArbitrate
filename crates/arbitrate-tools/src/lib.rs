@@ -15,3 +15,4 @@ pub mod repeatguard;
 pub mod sandbox;
 pub mod spawner;
 pub mod tools;
+pub mod worktree;

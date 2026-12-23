@@ -473,7 +473,7 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
 
 ### 9.1 `--no-save` 自动写入禁令矩阵
 
-启用 `--no-save`（CLI `-no-save`）时，程序必须保证以下 7 类持久化目标的零自动落盘语义：
+启用 `--no-save`（CLI `-no-save`）时，程序必须保证以下持久化目标的零自动落盘语义：
 
 | 持久化目标 | `--no-save` 行为 | 允许的只读 / 内存操作 |
 |---|---|---|
@@ -483,6 +483,7 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
 | `<project-dir>/assets/` | 禁止落盘图片/文档资产 | 附件走内存态或行内降解注记 |
 | `trusted-projects.json` & `hooks-audit.jsonl` | 禁止写盘（不弹窗授权、不追加审计） | 只读查询既有授权 |
 | `opencode-catalog.json` | `Catalogue::refresh` 传 `cache_path = None` | 仅在内存中发布新快照 |
+| 工作树（M4） | 跳过启动救援与孤儿回收，不自动创建管理目录、锁、引用或记录 | 只读列表可用，明确获批的创建和退出按 D11 独立执行 |
 | 显式获批工具（如 `-yolo` 下 `write`/`edit`/`bash`）与已信任 hook 自身外部副作用 | 按各自权限/信任契约独立处理，不属产品自动持久化 | — |
 
 ### 9.2 M2.4 / M2.5 Linux musl CI 演进计划
@@ -492,3 +493,19 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
   1. 执行 `cargo build --bin arbitrate --locked --target x86_64-unknown-linux-musl`；
   2. 校验生成的 ELF 产物不包含 `PT_INTERP` 段、动态段不包含 `DT_NEEDED` 依赖（确保纯静态单二进制）；
   3. 直接运行 musl 产物执行 `-version` 冒烟检查并断言零退出码与版本输出。
+
+## §10 工作树归属与回收（M4 Plan 1）
+
+`Paths::project_worktrees` 指向项目域的 `worktrees/`。每棵树使用 UTC 时间和六位小写十六进制后缀组成的 `YYYYMMDD-HHMMSS-xxxxxx`。在同级 `.management/` 内按 §1 原子写入 `<id>.json`，工作树内不写管理标记。
+
+| 字段 | 约束 |
+| --- | --- |
+| `schema_version`、`id` | 版本 1，ID 与文件名一致 |
+| `project`、`common` | 项目与 Git 公共目录的规范绝对路径 |
+| `branch`、`automatic` | 创建分支和自动命名标记，只有自动分支才允许孤儿回收时删除 |
+| `base`、`pinned` | 初始提交 OID 及是否成功创建 `refs/arbitrate/worktrees/<id>` |
+| `exiting` | 显式退出清理已开始。重启回收仅在树与登记均已消失后补删匹配引用，保留分支 |
+
+活动期独占 `.management/<id>.lock`。keep 释放租约但保留记录，完成移除和引用收尾后删除 JSON。缺失、损坏、版本不支持或仓库身份不符时，磁盘列举仍以 Git 登记为准，禁止据此删除。锁文件按 D08 常驻，释放时显式解锁。
+
+丢弃前用 `refs/arbitrate/discarded/<UTC 时间>-<16 位小写十六进制>` 固定可恢复对象。状态根的 `worktree-locks/<规范公共目录 SHA-256>.lock` 在救援期间共享持有，回收用非阻塞独占锁。救援默认保留 48 小时，孤儿默认满 168 小时才检查。显式丢弃和普通移除沿用 Git 默认忽略规则，ignored 文件不在救援范围内。

@@ -223,7 +223,7 @@ pub(crate) const ALL: &[Command] = &[
     command(
         "/worktrees",
         "/worktrees",
-        "Managed worktree listing is planned for M4.",
+        "List managed Git worktrees, including those from prior sessions.",
     ),
     command(
         "/restore",

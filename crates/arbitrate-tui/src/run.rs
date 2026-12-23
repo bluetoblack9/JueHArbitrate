@@ -9,7 +9,7 @@ use crate::{
     markdown::ThemeKind,
     model::{Model, Startup},
     msg::{Effect, Msg},
-    ports::{Host, TuiOptions},
+    ports::{CommandResult, Host, TuiOptions, WorktreePanelProvider},
     render::Block,
     terminal::InlineTerminal,
 };
@@ -65,6 +65,64 @@ impl Runtime {
             keylog: None,
         }
     }
+}
+
+async fn worktree_panel(
+    provider: Option<&dyn WorktreePanelProvider>,
+    parent: CancelSignal,
+) -> Vec<Block> {
+    let Some(provider) = provider else {
+        return vec![Block::Notice(
+            "/worktrees: unavailable (worktree manager not wired)".into(),
+        )];
+    };
+    let (cancel, signal) = parent.child();
+    let list = provider.list(signal);
+    tokio::pin!(list);
+    let result = tokio::select! {
+        biased;
+        () = parent.cancelled() => {
+            cancel.cancel();
+            let _ = list.await;
+            return vec![];
+        }
+        () = tokio::time::sleep(Duration::from_secs(5)) => {
+            cancel.cancel();
+            let _ = list.await;
+            Err("timed out".into())
+        }
+        result = &mut list => result,
+    };
+    let mut rows = match result {
+        Ok(rows) if rows.is_empty() => {
+            return vec![Block::Notice(
+                "no arbitrate-managed worktrees — created by the agent tool with isolation=\"worktree\" or direct enter_worktree calls".into()
+            )];
+        }
+        Ok(rows) => rows,
+        Err(error) => return vec![Block::Error(format!("/worktrees: {error}"))],
+    };
+    rows.sort_by(|a, b| b.id.cmp(&a.id));
+    let mut lines = vec![format!("{:<22} {:<30} PATH", "WT-ID", "BRANCH")];
+    lines.extend(rows.into_iter().map(|row| {
+        format!(
+            "{:<22} {:<30} {}",
+            truncate_column(&row.id, 22),
+            truncate_column(&row.branch, 30),
+            row.path.display(),
+        )
+    }));
+    vec![
+        Block::Output(lines.join("\n")),
+        Block::Notice("tip: git -C <path> status for per-tree change counts; arbitrate worktree gc to prune rescue stashes".into()),
+    ]
+}
+
+fn truncate_column(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.into();
+    }
+    text.chars().take(width - 1).chain(['…']).collect()
 }
 
 type Probe = Box<dyn FnOnce() -> (ThemeKind, Vec<TerminalInput>) + Send>;
@@ -283,8 +341,9 @@ impl Jobs {
                 let host = host.clone();
                 let runner = rt.options.subcommands.clone();
                 let upgrade = rt.options.upgrade.clone();
+                let worktrees = rt.options.m4_slots.worktrees.clone();
                 self.tasks.spawn(async move {
-                    use crate::ports::{CommandRequest, CommandResult};
+                    use crate::ports::CommandRequest;
                     let result = match request {
                         CommandRequest::Buffered { verb, args } => match runner {
                             None => Err("subcommand runner unavailable".into()),
@@ -315,6 +374,9 @@ impl Jobs {
                                 })
                                 .map_err(|e| e.to_string()),
                         },
+                        CommandRequest::Worktrees => Ok(CommandResult::Blocks(
+                            worktree_panel(worktrees.as_deref(), signal).await,
+                        )),
                         other => host.command(other, signal).await,
                     };
                     Msg::CommandDone(id, result)

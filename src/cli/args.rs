@@ -33,7 +33,7 @@ impl FlagParser {
         Self::parse_with(args, specs, |_, _| Ok(()))
     }
 
-    fn parse_with(
+    pub(super) fn parse_with(
         args: &[String],
         specs: &[(&str, FlagKind)],
         mut validate_string: impl FnMut(&str, &str) -> Result<(), String>,

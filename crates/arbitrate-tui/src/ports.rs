@@ -179,10 +179,17 @@ pub trait SubagentPanelProvider: Send + Sync {
     fn render_panel(&self, include_all: bool) -> String;
 }
 
-/// M4 placeholder for `/worktrees` panel.
+/// Data rendered by the worktree panel, independent of the Git manager.
+pub struct WorktreeRow {
+    pub id: String,
+    pub branch: String,
+    pub path: std::path::PathBuf,
+}
+
 pub trait WorktreePanelProvider: Send + Sync {
+    /// Read the in-memory active snapshot without accessing disk.
     fn active_count(&self) -> usize;
-    fn render_panel(&self) -> String;
+    fn list(&self, cancel: CancelSignal) -> BoxFuture<'_, Result<Vec<WorktreeRow>, String>>;
 }
 
 /// M4 placeholder for scheduled routines / cron badge.
@@ -412,6 +419,7 @@ pub enum CommandRequest {
         args: Vec<String>,
     },
     SkillsUsed,
+    Worktrees,
     Upgrade(UpgradeRunOpts),
     Review(crate::review::Request),
     DistillMemory,

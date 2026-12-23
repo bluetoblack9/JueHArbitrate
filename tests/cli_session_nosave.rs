@@ -447,3 +447,319 @@ fn image_annotations_cannot_add_a_document_named_inside_the_image_path() {
         );
     }
 }
+
+#[test]
+fn worktree_startup_gc_skips_no_save_and_runs_for_a_saved_session() {
+    let root = TempRoot::new("worktree-startup-gc");
+    let cwd = root.project_canonical("cwd");
+    let paths = data(&root);
+    let sessions = root.path.join("session-override");
+    let controlled = [
+        paths.root().to_owned(),
+        sessions.clone(),
+        cwd.join(".arbitrate"),
+    ];
+    let git = |args: &[&str]| {
+        support::isolated_command("git")
+            .current_dir(&cwd)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let old = "refs/arbitrate/discarded/20000101-000000-0000000000000000";
+    let legacy = "refs/seek/discarded/20000101-000000-0000000000000000";
+    for args in [
+        &["init", "-b", "main"][..],
+        &["commit", "--allow-empty", "-m", "initial"],
+        &["update-ref", old, "HEAD"],
+        &["update-ref", legacy, "HEAD"],
+    ] {
+        let result = git(args);
+        assert!(result.status.success(), "{args:?}: {result:?}");
+    }
+    let run = |save: bool| {
+        let inference = MockHttp::start(vec![Reply::Sse {
+            chunks: vec![DONE.to_owned()],
+            delay_ms: 0,
+        }]);
+        let mut command = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"));
+        command
+            .env("SEEK_HOME", paths.root())
+            .env("SEEK_SESSIONS_DIR", &sessions)
+            .current_dir(&cwd)
+            .args([
+                "-provider",
+                "compatible",
+                "-base-url",
+                &format!("http://{}/chat", inference.addr),
+                "-model",
+                "local",
+                "-no-suggest",
+                "-p",
+                "startup",
+                "-json",
+            ]);
+        if !save {
+            command.arg("--no-save");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !save {
+            assert!(stderr.is_empty(), "{output:?}");
+        } else {
+            assert!(
+                stderr.contains("20000101-000001-123456") && stderr.contains("dirty"),
+                "{output:?}"
+            );
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                serde_json::from_str::<serde_json::Value>(line)
+                    .unwrap_or_else(|e| panic!("invalid NDJSON line {line:?}: {e}"));
+            }
+        }
+        assert_eq!(inference.requests.lock().unwrap().len(), 1);
+    };
+    let exists = |name: &str| {
+        git(&["show-ref", "--verify", "--quiet", name])
+            .status
+            .success()
+    };
+
+    // Both absent and preexisting controlled directories must survive the run unchanged.
+    assert_eq!(
+        controlled.each_ref().map(|path| snapshot_tree(path)),
+        [None, None, None]
+    );
+    run(false);
+    assert!(exists(old));
+    assert_eq!(
+        controlled.each_ref().map(|path| snapshot_tree(path)),
+        [None, None, None]
+    );
+    for path in &controlled {
+        fs::create_dir_all(path).unwrap();
+        fs::write(path.join("sentinel"), b"existing data").unwrap();
+    }
+    // Seed an expired clean orphan worktree and a dirty worktree decoy under the project root.
+    let wt_root = paths.project_worktrees(&cwd);
+    let mgmt = wt_root.join(".management");
+    fs::create_dir_all(&mgmt).unwrap();
+    let head = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let common = arbitrate_core::paths::canonical_project_root(&std::path::PathBuf::from(
+        String::from_utf8(git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout)
+            .unwrap()
+            .trim(),
+    ))
+    .unwrap();
+    let clean_id = "20000101-000000-abcdef";
+    let dirty_id = "20000101-000001-123456";
+    let clean_path = wt_root.join(clean_id);
+    let dirty_path = wt_root.join(dirty_id);
+    let clean_branch = format!("arbitrate/wt/{clean_id}");
+    let dirty_branch = format!("arbitrate/wt/{dirty_id}");
+    let clean_pin = format!("refs/arbitrate/worktrees/{clean_id}");
+    let dirty_pin = format!("refs/arbitrate/worktrees/{dirty_id}");
+    for (id, path, branch, pin) in [
+        (clean_id, &clean_path, &clean_branch, &clean_pin),
+        (dirty_id, &dirty_path, &dirty_branch, &dirty_pin),
+    ] {
+        let added = git(&[
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            path.to_str().unwrap(),
+            &head,
+        ]);
+        assert!(added.status.success(), "{added:?}");
+        assert!(git(&["update-ref", pin, &head]).status.success());
+        let record = arbitrate_state::worktree::Record {
+            schema_version: 1,
+            id: id.to_owned(),
+            project: cwd.clone(),
+            common: common.clone(),
+            branch: branch.clone(),
+            automatic: true,
+            base: head.clone(),
+            pinned: true,
+            exiting: false,
+        };
+        let lease = arbitrate_state::worktree::Lease::acquire(&mgmt, id, true)
+            .unwrap()
+            .expect("orphan decoy lease");
+        lease.save(&record).unwrap();
+    }
+    fs::write(dirty_path.join("uncommitted.txt"), b"keep me").unwrap();
+
+    let clean_branch_ref = format!("refs/heads/{clean_branch}");
+    let dirty_branch_ref = format!("refs/heads/{dirty_branch}");
+    let before = controlled.each_ref().map(|path| snapshot_tree(path));
+    run(false);
+    assert!(exists(old));
+    assert!(exists(&clean_pin));
+    assert!(exists(&clean_branch_ref));
+    assert!(clean_path.is_dir());
+    assert!(dirty_path.is_dir());
+    assert_eq!(
+        controlled.each_ref().map(|path| snapshot_tree(path)),
+        before
+    );
+
+    run(true);
+    assert!(!exists(old));
+    assert!(exists(legacy));
+    assert!(!clean_path.exists());
+    assert!(!exists(&clean_pin));
+    assert!(!exists(&clean_branch_ref));
+    assert!(!mgmt.join(format!("{clean_id}.json")).exists());
+    assert!(dirty_path.is_dir());
+    assert!(exists(&dirty_pin));
+    assert!(exists(&dirty_branch_ref));
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_startup_gc_deadline_cancels_git_and_continues_to_inference() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempRoot::new("worktree-startup-gc-deadline");
+    let bin = root.project("bin");
+    let git = bin.join("git");
+    fs::write(&git, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let inference = MockHttp::start(vec![Reply::Sse {
+        chunks: vec![DONE.to_owned()],
+        delay_ms: 0,
+    }]);
+    let output = host::command(
+        &root,
+        &inference,
+        &[
+            "-provider",
+            "compatible",
+            "-base-url",
+            "http://127.0.0.1:1/chat",
+            "-model",
+            "local",
+            "-no-suggest",
+            "-p",
+            "startup",
+            "-json",
+        ],
+    )
+    .env("PATH", bin)
+    .env("TEST_WORKTREE_GC_MS", "80")
+    .output()
+    .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("worktree: startup cleanup timed out")
+    );
+    assert_eq!(inference.requests.lock().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_startup_gc_session_cancel_shuts_down_and_skips_inference() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let root = TempRoot::new("worktree-startup-gc-cancel");
+    let cwd = root.project_canonical("cwd");
+    let home = root.path.join("home");
+    let sessions = root.path.join("sessions");
+    let hook = project_hooks_toml(&cwd);
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    let hook_bytes =
+        b"[[session_end]]\nname='shutdown-marker'\ncommand='printf finished > shutdown-marker'\n";
+    fs::write(&hook, hook_bytes).unwrap();
+    let digest = format!("{:x}", Sha256::digest(hook_bytes));
+    TrustStore::new(&data(&root))
+        .approve(Scope::Hooks, &cwd, &digest, unix_now_secs())
+        .unwrap();
+    let bin = root.project("bin");
+    let ready = root.path.join("git-started");
+    let git = bin.join("git");
+    fs::write(
+        &git,
+        format!("#!/bin/sh\n: > '{}'\nexec /bin/sleep 30\n", ready.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let inference = MockHttp::start(vec![Reply::Sse {
+        chunks: vec![DONE.to_owned()],
+        delay_ms: 0,
+    }]);
+    let child = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+        .env("SEEK_HOME", &home)
+        .env("SEEK_SESSIONS_DIR", &sessions)
+        .env(
+            "PATH",
+            std::env::join_paths([bin.as_path(), std::path::Path::new("/bin")]).unwrap(),
+        )
+        .current_dir(&cwd)
+        .args([
+            "-provider",
+            "compatible",
+            "-base-url",
+            &format!("http://{}/chat", inference.addr),
+            "-model",
+            "local",
+            "-no-suggest",
+            "-p",
+            "startup",
+            "-json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "fake git never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let kill = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("session start cancelled"),
+        "{output:?}"
+    );
+    assert!(inference.requests.lock().unwrap().is_empty());
+
+    // The hook distinguishes runtime shutdown from process exit alone.
+    assert_eq!(fs::read(cwd.join("shutdown-marker")).unwrap(), b"finished");
+    // The exited CLI must also leave a resumable session.
+    let store = arbitrate_state::session::Store::at(&sessions).unwrap();
+    let (sessions_list, load_errors) = store.list().unwrap();
+    assert!(load_errors.is_empty(), "{load_errors:?}");
+    assert_eq!(sessions_list.len(), 1);
+    for meta in sessions_list {
+        let resumed = store.open_for_resume(&meta.id).unwrap();
+        drop(resumed);
+    }
+}
