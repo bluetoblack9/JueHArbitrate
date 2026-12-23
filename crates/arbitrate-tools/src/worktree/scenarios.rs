@@ -16,7 +16,6 @@ const RESCUES: &str = "refs/arbitrate/discarded/";
 enum Scenario {
     FailPinCreate,
     CancelOnPinCreate(Arc<CancelSource>),
-    CancelDuringSave(Arc<CancelSource>),
     RaceCheckoutBeforeAdd,
     RaceBranchBeforeAdd {
         repo: PathBuf,
@@ -116,20 +115,6 @@ impl GitRunner for Scenario {
                 return Err("injected Git reference failure".into());
             }
             let output = Git.run(cwd, args, index, stdin, cancel).await?;
-            if let (Self::CancelDuringSave(source), Update::Create(reference)) =
-                (self, update(args))
-                && reference.starts_with(OWNED)
-            {
-                assert!(output.status.success());
-                // Hold the sole blocking worker until create yields on the queued save.
-                let (release, held) = std::sync::mpsc::channel();
-                tokio::task::spawn_blocking(move || held.recv().unwrap());
-                let source = source.clone();
-                tokio::spawn(async move {
-                    source.cancel();
-                    release.send(()).unwrap();
-                });
-            }
             if matches!(self, Self::AddFileAfterReset)
                 && output.status.success()
                 && (args.first().is_some_and(|argument| argument == "reset")
@@ -398,42 +383,41 @@ async fn worktree_create_failed_add_preserves_racing_checkout() {
     assert!(creator.list().is_empty());
 }
 
-#[test]
-fn worktree_create_cancel_during_save_never_publishes() {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .unwrap()
-        .block_on(async {
-            let repo = fixture();
-            let state = repo.path.join("arbitrate-state");
-            let (source, cancel) = CancelSource::new();
-            let creator = manager(
-                &repo,
-                &state,
-                Some(Scenario::CancelDuringSave(Arc::new(source))),
-                false,
-            );
-            let error = creator
-                .create("cancel-save", "", &cancel)
-                .await
-                .unwrap_err();
-            assert!(error.contains("cancelled"), "{error}");
-            let (_source, fresh) = CancelSource::new();
-            assert!(creator.list().is_empty());
-            assert!(creator.list_from_disk(&fresh).await.unwrap().is_empty());
-            assert!(ref_value(&repo, "refs/heads/cancel-save").is_empty());
-            assert!(ref_value(&repo, OWNED).is_empty());
-            assert!(
-                std::fs::read_dir(creator.meta()).unwrap().all(|e| e
-                    .unwrap()
-                    .path()
-                    .extension()
-                    .unwrap()
-                    == "lock")
-            );
-        });
+#[tokio::test]
+async fn worktree_create_cancel_during_save_never_publishes() {
+    let repo = fixture();
+    let state = repo.path.join("arbitrate-state");
+    let (source, cancel) = CancelSource::new();
+    let mut creator = manager(&repo, &state, None, false);
+    // Inject cancellation at the publication boundary without starving Git pipe I/O.
+    let meta = creator.meta();
+    creator.on_create_saved = Some(Box::new(move || {
+        assert!(std::fs::read_dir(&meta).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "json")
+        }));
+        source.cancel();
+    }));
+    let error = creator
+        .create("cancel-save", "", &cancel)
+        .await
+        .unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    let (_source, fresh) = CancelSource::new();
+    assert!(creator.list().is_empty());
+    assert!(creator.list_from_disk(&fresh).await.unwrap().is_empty());
+    assert!(ref_value(&repo, "refs/heads/cancel-save").is_empty());
+    assert!(ref_value(&repo, OWNED).is_empty());
+    assert!(std::fs::read_dir(creator.meta()).unwrap().all(|entry| {
+        entry
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|ext| ext == "lock")
+    }));
 }
 
 #[tokio::test]

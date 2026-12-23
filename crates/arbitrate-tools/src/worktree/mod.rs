@@ -63,6 +63,8 @@ pub struct Manager {
     git: Box<dyn GitRunner>,
     now: fn() -> SystemTime,
     random: fn() -> io::Result<[u8; 8]>,
+    #[cfg(test)]
+    on_create_saved: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 type Res<T> = Result<T, String>;
@@ -123,6 +125,8 @@ impl Manager {
             git: Box::new(Git),
             now: SystemTime::now,
             random: atomic::random_bytes_8,
+            #[cfg(test)]
+            on_create_saved: None,
         })
     }
     fn warn(&self, s: impl Into<String>) {
@@ -370,6 +374,10 @@ impl Manager {
                 let intent = record.clone();
                 blocking(move || writer.save(&intent)).await?;
                 saved = true;
+                #[cfg(test)]
+                if let Some(on_saved) = &self.on_create_saved {
+                    on_saved();
+                }
                 check(c, permit)
             }
             .await;
