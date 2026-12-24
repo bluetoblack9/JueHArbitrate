@@ -138,6 +138,104 @@ fn parse_empty_tools_list_inherits() {
 }
 
 #[test]
+fn present_fields_with_wrong_shapes_are_not_inherited() {
+    for (key, value) in [
+        ("tools", "read"),
+        ("workflow", "[plan-analyze]"),
+        ("provider", "[glm]"),
+        ("model", "[glm-5.3]"),
+        ("max_turns", "[0]"),
+        ("effort", "[low]"),
+        ("name", "[alias]"),
+        ("description", "[summary]"),
+    ] {
+        let input = if key == "description" {
+            format!("---\n{key}: {value}\n---\nRole prompt")
+        } else {
+            format!("---\ndescription: summary\n{key}: {value}\n---\nRole prompt")
+        };
+        let error = parse(input.as_bytes(), "fixture", "fixture.md").unwrap_err();
+        assert!(error.to_string().contains(key), "{input:?}: {error}");
+    }
+    let empty = parse(b"---\ndescription: d\ntools:\n---\nB.", "t", "src").unwrap();
+    assert!(empty.tools.is_empty());
+}
+
+#[test]
+fn shared_loader_keeps_project_and_builtin_definitions_without_a_user_root() {
+    use arbitrate_core::{agenttypes::load_for_project, config::Config, paths::Paths};
+
+    let project = TempRoot::new();
+    let scope = project.0.join(".arbitrate/agents");
+    std::fs::create_dir_all(&scope).unwrap();
+    std::fs::write(
+        scope.join("project-role.md"),
+        "---\ndescription: local\n---\nRole.",
+    )
+    .unwrap();
+    let config: Config = serde_json::from_str(r#"{"agents":{"explore":{"provider":"glm","model":"glm-5.3","effort":"high","max_turns":12}}}"#).unwrap();
+    let (set, stats) = load_for_project(&project.0, None, Some(&config));
+    assert!(stats.errors.is_empty());
+    assert!(set.get("project-role").is_some());
+    assert_eq!(set.get("explore").unwrap().origin, Origin::Builtin);
+
+    let home = Paths::from_root(project.0.join("absent-home"));
+    let (set, stats) = load_for_project(&project.0, Some(&home), Some(&config));
+    assert!(stats.errors.is_empty());
+    let explore = set.get("explore").unwrap();
+    assert_eq!(explore.origin, Origin::Config);
+    assert_eq!(explore.provider, "glm");
+    assert_eq!(explore.model, "glm-5.3");
+    assert_eq!(explore.effort, "high");
+    assert_eq!(explore.max_turns, 12);
+    assert!(!home.root().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_project_scope_and_linked_definitions_stay_inside_their_roots() {
+    use std::os::unix::fs::symlink;
+
+    let project = TempRoot::new();
+    let user = TempRoot::new();
+    let agents = project.0.join(".arbitrate/agents");
+    let legacy = project.0.join(".seek/agents");
+    let user_agents = user.0.join("agents");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::create_dir_all(&user_agents).unwrap();
+    std::fs::write(
+        legacy.join("shadowed.md"),
+        "---\ndescription: legacy\n---\nRole.",
+    )
+    .unwrap();
+    std::fs::write(
+        user_agents.join("shadowed.md"),
+        "---\ndescription: user\n---\nRole.",
+    )
+    .unwrap();
+    let opts = LoadOptions {
+        project_dir: Some(project.0.clone()),
+        user_agents_dir: Some(user_agents),
+        ..LoadOptions::default()
+    };
+    std::fs::create_dir_all(agents.parent().unwrap()).unwrap();
+    symlink(&legacy, &agents).unwrap();
+    let (set, stats) = load(&opts);
+    assert_eq!(set.get("shadowed").unwrap().description, "user");
+    assert_eq!(stats.errors.len(), 1);
+
+    std::fs::remove_file(&agents).unwrap();
+    std::fs::create_dir(&agents).unwrap();
+    symlink(legacy.join("shadowed.md"), agents.join("shadowed.md")).unwrap();
+    std::fs::write(agents.join(".role"), "---\ndescription: local\n---\nRole.").unwrap();
+    symlink(".role", agents.join("local.md")).unwrap();
+    let (set, stats) = load(&opts);
+    assert_eq!(set.get("shadowed").unwrap().description, "user");
+    assert_eq!(set.get("local").unwrap().description, "local");
+    assert_eq!(stats.errors.len(), 1);
+}
+
+#[test]
 fn parse_unknown_keys_tolerated() {
     let d = parse(
         b"---\ndescription: d\nfuture_key: whatever\n---\nB.",
@@ -578,4 +676,116 @@ fn load_readonly_mtime_unchanged() {
     let _ = load(&opts(&project.0, &user.0));
     let after = std::fs::metadata(&path).unwrap().modified().unwrap();
     assert_eq!(after, before, "mtime moved — load must not write");
+}
+
+#[test]
+fn bad_high_priority_definition_does_not_shadow_valid_lower_priority() {
+    let project = TempRoot::new();
+    let user = TempRoot::new();
+    let proj_explore = project.0.join(".arbitrate/agents/explore.md");
+    let user_explore = user.0.join("explore.md");
+    write_file(
+        &proj_explore,
+        "---\ndescription: bad shape\ntools: read\n---\nRole.",
+    );
+    write_file(
+        &user_explore,
+        "---\ndescription: user explore\n---\nFrom user.",
+    );
+    let (set, stats) = load(&opts(&project.0, &user.0));
+    assert_eq!(stats.errors.len(), 1, "{:?}", stats.errors);
+    assert!(stats.errors[0].contains("explore.md"), "{:?}", stats.errors);
+    let got = set.get("explore").unwrap();
+    assert_eq!(got.origin, Origin::User);
+    assert_eq!(got.description, "user explore");
+
+    // Missing body in project scope falls all the way back to builtin when user is absent.
+    let project_only = TempRoot::new();
+    let absent_user = TempRoot::new().0.join("absent");
+    write_file(
+        &project_only.0.join(".arbitrate/agents/explore.md"),
+        "---\ndescription: empty body\n---\n",
+    );
+    let (set, stats) = load(&opts(&project_only.0, &absent_user));
+    assert_eq!(stats.errors.len(), 1, "{:?}", stats.errors);
+    assert!(stats.errors[0].contains("explore.md"), "{:?}", stats.errors);
+    let got = set.get("explore").unwrap();
+    assert_eq!(got.origin, Origin::Builtin);
+    assert_eq!(set.custom_count(), 0);
+}
+
+#[test]
+fn only_broken_custom_definitions_leave_only_builtins_with_diagnostics() {
+    let project = TempRoot::new();
+    let user = TempRoot::new();
+    write_file(
+        &project.0.join(".arbitrate/agents/bad-shape.md"),
+        "---\ndescription: wrong tools\ntools: read\n---\nRole.",
+    );
+    write_file(
+        &user.0.join("missing-body.md"),
+        "---\ndescription: no body\n---\n   \n",
+    );
+    let (set, stats) = load(&opts(&project.0, &user.0));
+    assert_eq!(set.len(), 3);
+    assert_eq!(set.custom_count(), 0);
+    assert_eq!(stats.errors.len(), 2, "{:?}", stats.errors);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_scopes_and_nonregular_user_definitions_are_rejected() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlinked .arbitrate directory (pointing to .seek) + symlinked user agents/ dir.
+    let project = TempRoot::new();
+    let seek_dir = project.0.join(".seek");
+    write_file(
+        &seek_dir.join("agents/legacy.md"),
+        "---\ndescription: legacy\n---\nRole.",
+    );
+    symlink(&seek_dir, project.0.join(".arbitrate")).unwrap();
+
+    let user_parent = TempRoot::new();
+    let real_user_agents = user_parent.0.join("real-agents");
+    write_file(
+        &real_user_agents.join("user-role.md"),
+        "---\ndescription: user\n---\nRole.",
+    );
+    let linked_user_agents = user_parent.0.join("linked-agents");
+    symlink(&real_user_agents, &linked_user_agents).unwrap();
+
+    let (set, stats) = load(&opts(&project.0, &linked_user_agents));
+    assert!(set.get("legacy").is_none());
+    assert!(set.get("user-role").is_none());
+    assert_eq!(stats.errors.len(), 2, "{:?}", stats.errors);
+
+    // 2. Real user agents/ dir with an out-of-scope .md symlink and a symlink to a directory.
+    let clean_project = TempRoot::new();
+    let user = TempRoot::new();
+    let outside = TempRoot::new();
+    write_file(
+        &outside.0.join("escape.md"),
+        "---\ndescription: escaped\n---\nRole.",
+    );
+    symlink(outside.0.join("escape.md"), user.0.join("escape.md")).unwrap();
+
+    let hidden_subdir = user.0.join(".subdir");
+    std::fs::create_dir(&hidden_subdir).unwrap();
+    symlink(".subdir", user.0.join("dirlink.md")).unwrap();
+
+    let (set, stats) = load(&opts(&clean_project.0, &user.0));
+    assert!(set.get("escape").is_none());
+    assert!(set.get("dirlink").is_none());
+    assert_eq!(stats.errors.len(), 2, "{:?}", stats.errors);
+    assert!(
+        stats.errors.iter().any(|e| e.contains("escape.md")),
+        "{:?}",
+        stats.errors
+    );
+    assert!(
+        stats.errors.iter().any(|e| e.contains("dirlink.md")),
+        "{:?}",
+        stats.errors
+    );
 }

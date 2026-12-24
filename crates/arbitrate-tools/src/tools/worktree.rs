@@ -1,6 +1,11 @@
 //! Model-facing wrappers around managed worktree operations.
 
-use std::{future::Future, path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 use serde::Deserialize;
 
@@ -10,7 +15,7 @@ use crate::{
     cancel::{CancelSource, ExecContext},
     permission::{Action, Display, Kind, PermissionError, Workflow},
     registry::{PlanAnalyzeDecision, Tool, ToolError, ToolFuture, missing_field, unmarshal_strict},
-    worktree::{Cleanup, Manager},
+    worktree::{Cleanup, Manager, Worktree},
 };
 
 pub(crate) const ENTER: &str = "enter_worktree";
@@ -50,9 +55,71 @@ struct ExitArgs {
     if_dirty: String,
 }
 
+/// Explicit worktrees created through one child session's tools.
+#[derive(Default)]
+pub struct OwnedWorktrees(Mutex<BTreeSet<PathBuf>>);
+
+/// An authorized checkout held for the duration of a foreground child task.
+/// If abandoned, the manager retains its protection until session shutdown.
+pub struct IsolationWorktree {
+    manager: Arc<Manager>,
+    tree: Worktree,
+    owner: Arc<()>,
+}
+
+impl IsolationWorktree {
+    pub async fn create(manager: Arc<Manager>, ctx: &ExecContext) -> Result<Self, ToolError> {
+        check_workflow(ctx)?;
+        let mut action = enter_action("", "");
+        action.command = Some(
+            "automatic branch from HEAD for child agent; keep changes and remove clean checkout after the task"
+                .into(),
+        );
+        let permit = authorize(ctx, &action).await?;
+        let (source, signal) = CancelSource::new();
+        let owner = Arc::new(());
+        let operation = manager.create_authorized("", "", &signal, &permit, Some(&owner));
+        let (result, _) = run_to_completion(ctx, &source, operation).await;
+        let tree = result.map_err(|error| {
+            if ctx.is_cancelled() {
+                ToolError::Cancelled(error)
+            } else if let Err(denial) = permit.verify() {
+                if error == denial.to_string() {
+                    denial.into()
+                } else {
+                    ToolError::from(denial).with_note(error)
+                }
+            } else {
+                ToolError::Execution(error)
+            }
+        })?;
+        Ok(Self {
+            manager,
+            tree,
+            owner,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.tree.path
+    }
+
+    pub fn branch(&self) -> &str {
+        &self.tree.branch
+    }
+
+    pub async fn settle(self) -> Result<Cleanup, String> {
+        let (_source, signal) = CancelSource::new();
+        self.manager
+            .settle_isolation(&self.tree.path, &self.owner, &signal)
+            .await
+    }
+}
+
 pub struct EnterWorktree {
     manager: Arc<Manager>,
     tasks: Arc<SessionTasks>,
+    owned: Option<Arc<OwnedWorktrees>>,
 }
 
 impl EnterWorktree {
@@ -60,11 +127,17 @@ impl EnterWorktree {
         Self {
             manager,
             tasks: Arc::new(SessionTasks::default()),
+            owned: None,
         }
     }
 
     pub(super) fn with_session_tasks(mut self, tasks: Arc<SessionTasks>) -> Self {
         self.tasks = tasks;
+        self
+    }
+
+    pub fn with_owned_worktrees(mut self, owned: Arc<OwnedWorktrees>) -> Self {
+        self.owned = Some(owned);
         self
     }
 }
@@ -90,36 +163,31 @@ impl Tool for EnterWorktree {
         Box::pin(async move {
             check_workflow(ctx)?;
             let args: EnterArgs = unmarshal_strict(ENTER, raw, &["branch", "base"])?;
-            let action = Action {
-                kind: Kind::EnterWorktree,
-                path: None,
-                command: Some(format!(
-                    "branch={}, base={}",
-                    if args.branch.is_empty() {
-                        "automatic"
-                    } else {
-                        &args.branch
-                    },
-                    if args.base.is_empty() {
-                        "HEAD"
-                    } else {
-                        &args.base
-                    }
-                )),
-                read_only: false,
-                display: Display::default(),
-            };
+            let action = enter_action(&args.branch, &args.base);
             let permit = authorize(ctx, &action).await?;
             let manager = self.manager.clone();
+            let owned = self.owned.clone();
             self.tasks
                 .run_async(
                     ENTER,
                     ctx,
                     move |ctx| async move {
                         let (source, cancel) = CancelSource::new();
-                        let operation =
-                            manager.create_authorized(&args.branch, &args.base, &cancel, &permit);
-                        let result = run(&ctx, &source, operation).await?;
+                        let operation = manager.create_authorized(
+                            &args.branch,
+                            &args.base,
+                            &cancel,
+                            &permit,
+                            None,
+                        );
+                        let (result, interrupted) =
+                            run_to_completion(&ctx, &source, operation).await;
+                        if let (Ok(tree), Some(owned)) = (&result, owned) {
+                            owned.0.lock().unwrap().insert(tree.path.clone());
+                        }
+                        if interrupted {
+                            return Err(cancelled());
+                        }
                         Ok(match result {
                             Ok(tree) => format!(
                                 "[worktree: created path={} branch={} base={}]",
@@ -140,6 +208,7 @@ impl Tool for EnterWorktree {
 pub struct ExitWorktree {
     manager: Arc<Manager>,
     tasks: Arc<SessionTasks>,
+    owned: Option<Arc<OwnedWorktrees>>,
 }
 
 impl ExitWorktree {
@@ -147,11 +216,17 @@ impl ExitWorktree {
         Self {
             manager,
             tasks: Arc::new(SessionTasks::default()),
+            owned: None,
         }
     }
 
     pub(super) fn with_session_tasks(mut self, tasks: Arc<SessionTasks>) -> Self {
         self.tasks = tasks;
+        self
+    }
+
+    pub fn with_owned_worktrees(mut self, owned: Arc<OwnedWorktrees>) -> Self {
+        self.owned = Some(owned);
         self
     }
 }
@@ -191,15 +266,45 @@ impl Tool for ExitWorktree {
                 }
             };
             let path = Path::new(&args.path);
+            let target = if let Some(owned) = &self.owned {
+                let no_parent_dir = path.is_absolute()
+                    && !path
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir);
+                let leaf: PathBuf = path.components().collect();
+                let valid_leaf =
+                    no_parent_dir && std::fs::symlink_metadata(&leaf).is_ok_and(|m| m.is_dir());
+                let resolved = valid_leaf
+                    .then(|| {
+                        std::fs::canonicalize(&leaf)
+                            .map(|p| arbitrate_core::paths::normalize_canonical_path(&p))
+                            .ok()
+                    })
+                    .flatten();
+                let matched = {
+                    let set = owned.0.lock().unwrap();
+                    resolved.and_then(|canonical| set.get(&canonical).cloned())
+                };
+                let Some(canonical) = matched else {
+                    return Err(PermissionError::denied(
+                        "child agent can only exit worktrees it explicitly created",
+                    )
+                    .into());
+                };
+                canonical
+            } else {
+                path.to_owned()
+            };
             let action = Action {
                 kind,
-                path: Some(path.to_owned()),
+                path: Some(target.clone()),
                 command: Some(strategy.into()),
                 read_only: false,
                 display: Display::default(),
             };
             let permit = authorize(ctx, &action).await?;
             let manager = self.manager.clone();
+            let owned = self.owned.clone();
             self.tasks
                 .run_async(
                     EXIT,
@@ -207,8 +312,16 @@ impl Tool for ExitWorktree {
                     move |ctx| async move {
                         let (source, cancel) = CancelSource::new();
                         let operation =
-                            manager.cleanup_authorized(Path::new(&args.path), strategy, &cancel, &permit);
-                        let result = run(&ctx, &source, operation).await?;
+                            manager.cleanup_authorized(&target, strategy, &cancel, &permit);
+                        let (result, interrupted) = run_to_completion(&ctx, &source, operation).await;
+                        if let Some(owned) = owned
+                            && matches!(&result, Ok(Cleanup::Cleaned | Cleanup::Discarded { .. }))
+                        {
+                            owned.0.lock().unwrap().remove(&target);
+                        }
+                        if interrupted {
+                            return Err(cancelled());
+                        }
                         Ok(match result {
                             Ok(Cleanup::Cleaned) => "[worktree: cleaned]".into(),
                             Ok(Cleanup::Kept { path, branch, changes }) => format!(
@@ -225,6 +338,22 @@ impl Tool for ExitWorktree {
                 )
                 .await
         })
+    }
+}
+
+fn enter_action(branch: &str, base: &str) -> Action {
+    let branch = if branch.is_empty() {
+        "automatic"
+    } else {
+        branch
+    };
+    let base = if base.is_empty() { "HEAD" } else { base };
+    Action {
+        kind: Kind::EnterWorktree,
+        path: None,
+        command: Some(format!("branch={branch}, base={base}")),
+        read_only: false,
+        display: Display::default(),
     }
 }
 
@@ -253,20 +382,19 @@ async fn authorize(
     }
 }
 
-async fn run<T>(
+async fn run_to_completion<T>(
     ctx: &ExecContext,
     source: &CancelSource,
     operation: impl Future<Output = T>,
-) -> Result<T, ToolError> {
+) -> (T, bool) {
     tokio::pin!(operation);
     tokio::select! {
         biased;
         () = ctx.cancelled() => {
             source.cancel();
-            operation.await;
-            Err(cancelled())
+            (operation.await, true)
         }
-        result = &mut operation => Ok(result),
+        result = &mut operation => (result, false),
     }
 }
 

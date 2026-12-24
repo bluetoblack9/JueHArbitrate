@@ -6,7 +6,11 @@ use arbitrate_tools::callbacks::{
     ApprovalCallback, ApprovalDecision, ApprovalFuture, ApprovalRequest, AskAnswer, AskQuestion,
     AskUserCallback, AskUserFuture, CostSink, QuestionOption, Snapshotter, ToolSpec,
 };
-use arbitrate_tools::spawner::{AgentSpawner, SpawnFuture, SpawnRequest, SpawnResult};
+use arbitrate_tools::{
+    cancel::ExecContext,
+    permission::{Policy, Preference},
+    spawner::{AgentSpawner, Isolation, SpawnFuture, SpawnRequest, SpawnResult, SpawnStatus},
+};
 use serde_json::json;
 
 struct StubCallbacks {
@@ -67,11 +71,14 @@ impl CostSink for StubCallbacks {
 struct StubSpawner;
 
 impl AgentSpawner for StubSpawner {
-    fn spawn<'a>(&'a self, request: SpawnRequest) -> SpawnFuture<'a> {
+    fn spawn(&self, ctx: ExecContext, request: SpawnRequest) -> SpawnFuture<'_> {
         Box::pin(async move {
+            assert_eq!(ctx.policy().pref(), Preference::Deny);
             Ok(SpawnResult {
                 subagent_id: "sub-1".into(),
+                status: SpawnStatus::Completed,
                 output: format!("echo:{}", request.prompt),
+                diagnostics: Vec::new(),
             })
         })
     }
@@ -153,13 +160,20 @@ async fn tools_decoupling_traits_and_provider_neutral_dto_work() {
     assert_eq!(*stub.costs.lock().unwrap(), vec![0.01]);
 
     let spawner: Arc<dyn AgentSpawner> = Arc::new(StubSpawner);
+    let ctx = ExecContext::new(Arc::new(Policy::new(".", Preference::Deny).unwrap()));
     let spawned = spawner
-        .spawn(SpawnRequest {
-            agent_type: "research".into(),
-            prompt: "inspect".into(),
-            model: None,
-            max_turns: Some(4),
-        })
+        .spawn(
+            ctx,
+            SpawnRequest {
+                description: "Check contract".into(),
+                agent_type: "research".into(),
+                prompt: "inspect".into(),
+                provider: String::new(),
+                model: String::new(),
+                isolation: Isolation::None,
+                parent_turn: 0,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(spawned.output, "echo:inspect");

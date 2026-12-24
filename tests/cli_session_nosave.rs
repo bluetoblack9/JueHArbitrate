@@ -763,3 +763,165 @@ fn worktree_startup_gc_session_cancel_shuts_down_and_skips_inference() {
         drop(resumed);
     }
 }
+
+#[test]
+fn no_save_executes_parent_tools_without_agent_and_preserves_three_trees_including_agents_and_hooks()
+ {
+    for populated in [false, true] {
+        let root = TempRoot::new("d10-nosave-tools-agents");
+        let cwd = root.project_canonical("cwd");
+        let home = root.path.join("home");
+        let sessions = root.path.join("sessions");
+        let proj_dot = cwd.join(".arbitrate");
+        fs::write(cwd.join("target.txt"), "read tool ok\n").unwrap();
+
+        if populated {
+            seed(&root, "local");
+            let paths = data(&root);
+            let proj_agents = proj_dot.join("agents");
+            fs::create_dir_all(&proj_agents).unwrap();
+            fs::write(
+                proj_agents.join("reviewer.md"),
+                "---\ndescription: Reviewer\ntools: [read]\n---\nReview role\n",
+            )
+            .unwrap();
+            let user_agents = paths.user_agents();
+            fs::create_dir_all(&user_agents).unwrap();
+            fs::write(
+                user_agents.join("helper.md"),
+                "---\ndescription: User helper\ntools: [read]\n---\nUser helper role\n",
+            )
+            .unwrap();
+            let user_hooks = paths.user_hooks_toml();
+            fs::create_dir_all(user_hooks.parent().unwrap()).unwrap();
+            fs::write(
+                user_hooks,
+                "[[pre_prompt_inject]]\nname='user'\ncommand='echo INDEPENDENT_USER'\n",
+            )
+            .unwrap();
+            fs::write(
+                home.join("config.json"),
+                json!({"agents":{"explore":{"effort":"low"}}}).to_string(),
+            )
+            .unwrap();
+        }
+
+        let dirs = [home, sessions, proj_dot];
+        let snap = || dirs.each_ref().map(|d| snapshot_tree(d));
+        let before = snap();
+        assert_eq!(
+            before.iter().map(Option::is_some).collect::<Vec<_>>(),
+            vec![populated; 3]
+        );
+
+        let tool_sse = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "read-1",
+                            "type": "function",
+                            "function": {"name": "read", "arguments": r#"{"path":"target.txt"}"#}
+                        }]
+                    },
+                    "finish_reason": "tool_calls"
+                }]
+            })
+        );
+        let server = MockHttp::start(vec![
+            Reply::Sse {
+                chunks: vec![tool_sse],
+                delay_ms: 0,
+            },
+            Reply::Sse {
+                chunks: vec![DONE.into()],
+                delay_ms: 0,
+            },
+        ]);
+
+        let mut cmd = host::command(
+            &root,
+            &server,
+            &[
+                "-no-save",
+                "-no-suggest",
+                "-provider",
+                "openai",
+                "-json",
+                "-p",
+                "read target.txt",
+            ],
+        );
+        cmd.env("OPENAI_API_KEY", "fixture");
+        if populated {
+            cmd.env("TEST_HOOK_CHILD", "1");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "populated={populated}: {out:?}");
+
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let rows: Vec<serde_json::Value> = stdout
+            .lines()
+            .filter(|l| l.starts_with('{'))
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(rows.iter().any(|r| r["type"] == "tool_end"), "{rows:?}");
+        assert!(rows.iter().any(|r| r["type"] == "agent_end"), "{rows:?}");
+
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "populated={populated}");
+        let req0: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+        let tool_names: Vec<&str> = req0["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(tool_names.contains(&"read"), "{tool_names:?}");
+        assert!(!tool_names.contains(&"agent"), "{tool_names:?}");
+        if populated {
+            assert!(tool_names.contains(&"fixture__raw"), "{tool_names:?}");
+            assert!(requests[0].body.contains("PRE_APPROVED_CONTEXT"));
+            assert!(requests[0].body.contains("INDEPENDENT_USER"));
+        }
+        assert!(
+            requests[1].body.contains("read tool ok"),
+            "parent read tool did not execute: {}",
+            requests[1].body
+        );
+        assert_eq!(
+            snap(),
+            before,
+            "D10 violation (populated={populated}): --no-save modified protected trees"
+        );
+
+        // Passing -tools agent under --no-save fails as unknown tool while keeping all 3 trees untouched.
+        let rejected_server = MockHttp::start(vec![]);
+        let mut rejected_cmd = host::command(
+            &root,
+            &rejected_server,
+            &[
+                "-no-save",
+                "-no-suggest",
+                "-provider",
+                "openai",
+                "-tools",
+                "agent",
+                "-json",
+                "-p",
+                "check",
+            ],
+        );
+        rejected_cmd.env("OPENAI_API_KEY", "fixture");
+        if populated {
+            rejected_cmd.env("TEST_HOOK_CHILD", "1");
+        }
+        let rejected = rejected_cmd.output().unwrap();
+        assert_eq!(rejected.status.code(), Some(2), "{rejected:?}");
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("unknown tool(s): agent"));
+        assert!(rejected_server.requests.lock().unwrap().is_empty());
+        assert_eq!(snap(), before);
+    }
+}

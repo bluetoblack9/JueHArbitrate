@@ -30,7 +30,7 @@ Commands:
   hooks        list, check, trust, and audit shell hooks
   worktree     manage Git worktrees
   cron         schedule prompts (planned)
-  agents       manage typed-agent definitions (planned)
+  agents       manage typed-agent definitions
   keys         manage key bindings (planned)
   serve        run the remote control plane (planned)
   acp          run the Agent Client Protocol over stdio (planned)

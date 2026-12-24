@@ -10,6 +10,30 @@ pub(super) struct Response {
     pub usage: Usage,
     pub finish: String,
     started: bool,
+    transport_timeout: bool,
+}
+
+enum RequestError {
+    Provider(llm::ProviderError),
+    DeepSeek(deep::Error),
+}
+
+impl RequestError {
+    fn is_timeout(&self) -> bool {
+        match self {
+            Self::Provider(error) => {
+                matches!(error, llm::ProviderError::Transport(source) if source.is_timeout())
+            }
+            Self::DeepSeek(error) => error.is_timeout(),
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::Provider(error) => error.to_string(),
+            Self::DeepSeek(error) => error.to_string(),
+        }
+    }
 }
 impl Response {
     async fn start(&mut self, run: &Run) {
@@ -104,6 +128,11 @@ impl Run {
     ) -> Result<Option<Response>, String> {
         let (stop, rx) = watch::channel(false);
         let messages = self.prepare_messages(history, frontier);
+        let report_timeout = || {
+            if let Some(sink) = &self.cfg.sink {
+                sink.timed_out();
+            }
+        };
         for attempt in 0..=1 {
             let response = tokio::select! {
                 biased;
@@ -117,7 +146,12 @@ impl Run {
                         stop.send_replace(true);
                         return Ok(None);
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => {
+                        if err.is_timeout() {
+                            report_timeout();
+                        }
+                        return Err(err.message());
+                    }
                 },
             };
             if self.cancel.is_cancelled() {
@@ -126,6 +160,10 @@ impl Run {
             if attempt == 0 && response.retry() {
                 tokio::select! {biased;_=self.cancel.cancelled()=>return Ok(None),_=tokio::time::sleep(self.cfg.retry_backoff)=>{}}
                 continue;
+            }
+            if response.transport_timeout {
+                report_timeout();
+                return Err(response.finish);
             }
             response.validate()?;
             return Ok(Some(response));
@@ -136,7 +174,7 @@ impl Run {
         &self,
         messages: &[Message],
         mut cancel: watch::Receiver<bool>,
-    ) -> Result<Response, String> {
+    ) -> Result<Response, RequestError> {
         let mut out = Response {
             message: message("assistant", String::new()),
             ..Default::default()
@@ -147,7 +185,7 @@ impl Run {
                 let mut stream = provider
                     .chat_stream(&req, cancel)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(RequestError::Provider)?;
                 while let Some(event) = stream.recv().await {
                     match event {
                         llm::Event::TextDelta(d) => out.delta(self, d, false).await,
@@ -166,7 +204,7 @@ impl Run {
                             out.finish = t.finish_reason;
                             break;
                         }
-                        llm::Event::ErrorEvent(e) => return Err(e.to_string()),
+                        llm::Event::ErrorEvent(error) => return Err(RequestError::Provider(error)),
                     }
                 }
             }
@@ -188,10 +226,10 @@ impl Run {
                     &mut cancel,
                 )
                 .await;
-                let mut stream = client
-                    .chat_stream(&self.cfg.deep_request(resolved), cancel)
+                let (mut stream, mut timeout) = client
+                    .chat_stream_with_timeout(&self.cfg.deep_request(resolved), cancel)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(RequestError::DeepSeek)?;
                 let mut pending = BTreeMap::new();
                 while let Some(event) = stream.recv().await {
                     match event {
@@ -207,6 +245,7 @@ impl Run {
                         } => {
                             out.usage = usage;
                             out.finish = finish_reason;
+                            out.transport_timeout = timeout.try_recv().is_ok();
                             break;
                         }
                     }

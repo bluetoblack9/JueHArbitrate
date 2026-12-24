@@ -16,9 +16,19 @@ struct Tasks {
 }
 
 /// Holds tool effects through completion even if their waiter is dropped.
-#[derive(Default)]
 pub(super) struct SessionTasks {
     state: watch::Sender<Tasks>,
+    closing: CancelSource,
+}
+
+impl Default for SessionTasks {
+    fn default() -> Self {
+        let (closing, _) = CancelSource::new();
+        Self {
+            state: watch::Sender::default(),
+            closing,
+        }
+    }
 }
 
 // An abandoned receiver can drop either before or after the worker sends its
@@ -93,7 +103,7 @@ impl SessionTasks {
         if !started {
             return Err(ToolError::Cancelled(format!("{tool}: session is closing")));
         }
-        let (cancel, signal) = CancelSource::new();
+        let (cancel, signal) = self.closing.signal().child();
         let _cancel_on_drop = CancelOnDrop(cancel);
         let ctx = ctx.clone().with_call_cancel(signal);
         let state = self.state.clone();
@@ -124,12 +134,21 @@ impl SessionTasks {
         result
     }
 
+    pub(super) async fn wait_idle(&self) {
+        let mut changes = self.state.subscribe();
+        changes
+            .wait_for(|tasks| tasks.running == 0)
+            .await
+            .expect("session owns task state");
+    }
+
     pub(super) async fn shutdown(&self) {
         self.state.send_if_modified(|tasks| {
             let changed = !tasks.closed;
             tasks.closed = true;
             changed
         });
+        self.closing.cancel();
         let mut changes = self.state.subscribe();
         changes
             .wait_for(|tasks| tasks.running == 0)

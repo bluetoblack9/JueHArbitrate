@@ -51,6 +51,7 @@ struct Active {
     tree: Worktree,
     lease: Arc<Lease>,
     busy: tokio::sync::Mutex<()>,
+    isolation: Option<Arc<()>>,
 }
 
 /// A single session owns the leases. Disk discovery deliberately ignores this cache.
@@ -248,7 +249,7 @@ impl Manager {
     }
 
     pub async fn create(&self, branch: &str, base: &str, c: &CancelSignal) -> Res<Worktree> {
-        self.create_inner(branch, base, c, None).await
+        self.create_inner(branch, base, c, None, None).await
     }
     pub(crate) async fn create_authorized(
         &self,
@@ -256,8 +257,10 @@ impl Manager {
         base: &str,
         c: &CancelSignal,
         permit: &EffectPermit,
+        isolation: Option<&Arc<()>>,
     ) -> Res<Worktree> {
-        self.create_inner(branch, base, c, Some(permit)).await
+        self.create_inner(branch, base, c, Some(permit), isolation)
+            .await
     }
     async fn create_inner(
         &self,
@@ -265,6 +268,7 @@ impl Manager {
         base: &str,
         c: &CancelSignal,
         permit: Option<&EffectPermit>,
+        isolation: Option<&Arc<()>>,
     ) -> Res<Worktree> {
         check(c, permit)?;
         if (!branch.is_empty() && reserved_branch(branch))
@@ -305,6 +309,15 @@ impl Manager {
         }
         let common = self.common(&self.project, c).await?;
         git::check_config(self.git.as_ref(), &self.project, c).await?;
+        // Once an isolated checkout effect starts, wait for Git to report
+        // whether it committed. The ordinary command timeout still applies.
+        // Cancellation then rolls back known effects or returns the owner.
+        let (_source, uninterrupted) = crate::cancel::CancelSource::new();
+        let effect_cancel = if isolation.is_some() {
+            &uninterrupted
+        } else {
+            c
+        };
         for _ in 0..8 {
             let id = self.name(6)?;
             let path = self.root.join(&id);
@@ -334,7 +347,7 @@ impl Manager {
                 .run(
                     &self.project,
                     &["worktree", "add", "-b", &name, parse::text(&path)?, &base],
-                    c,
+                    effect_cancel,
                 )
                 .await
             {
@@ -360,7 +373,7 @@ impl Manager {
             let publish = async {
                 check(c, permit)?;
                 let reference = pin(&id);
-                match self.create_ref(&reference, &base, c).await {
+                match self.create_ref(&reference, &base, effect_cancel).await {
                     Ok(()) => record.pinned = true,
                     Err(e) if c.is_cancelled() => {
                         // The process may have exited after writing the ref. Without
@@ -400,6 +413,7 @@ impl Manager {
                 tree: tree.clone(),
                 lease,
                 busy: tokio::sync::Mutex::new(()),
+                isolation: isolation.cloned(),
             });
             self.active.lock().unwrap().insert(id, active);
             return Ok(tree);

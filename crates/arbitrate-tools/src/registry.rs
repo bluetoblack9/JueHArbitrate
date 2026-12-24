@@ -195,6 +195,14 @@ pub trait Tool: Send + Sync {
 struct RegisteredTool {
     tool: Arc<dyn Tool>,
     schema: Value,
+    source: ToolSource,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolSource {
+    External,
+    Builtin,
+    Mcp,
 }
 
 /// Controlled tool registry owning registered tools and freezing sorted wire specs.
@@ -235,6 +243,50 @@ impl Registry {
 
     /// Registers a tool after verifying name uniqueness and parsing its JSON object schema once.
     pub fn register(&mut self, tool: Arc<dyn Tool>) -> Result<&mut Self, RegistryError> {
+        self.register_from(tool, ToolSource::External)
+    }
+
+    pub(crate) fn register_builtin(
+        &mut self,
+        tool: Arc<dyn Tool>,
+    ) -> Result<&mut Self, RegistryError> {
+        self.register_from(tool, ToolSource::Builtin)
+    }
+
+    pub(crate) fn register_mcp(
+        &mut self,
+        tool: Arc<crate::mcptool::Bridge>,
+    ) -> Result<&mut Self, RegistryError> {
+        self.register_from(tool, ToolSource::Mcp)
+    }
+
+    pub(crate) fn contains_builtin(&self, name: &str) -> bool {
+        self.by_name
+            .get(name)
+            .is_some_and(|&index| self.entries[index].source == ToolSource::Builtin)
+    }
+
+    pub(crate) fn inherit_mcp(
+        &mut self,
+        parent: &Registry,
+        allowed: &std::collections::BTreeSet<&str>,
+    ) -> Result<(), RegistryError> {
+        for name in allowed {
+            if let Some(&index) = parent.by_name.get(*name) {
+                let entry = &parent.entries[index];
+                if entry.source == ToolSource::Mcp {
+                    self.register_from(entry.tool.clone(), ToolSource::Mcp)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn register_from(
+        &mut self,
+        tool: Arc<dyn Tool>,
+        source: ToolSource,
+    ) -> Result<&mut Self, RegistryError> {
         let name = tool.name().to_string();
         if self.by_name.contains_key(&name) {
             return Err(RegistryError::DuplicateTool(name));
@@ -251,7 +303,11 @@ impl Registry {
             });
         }
         let idx = self.entries.len();
-        self.entries.push(RegisteredTool { tool, schema });
+        self.entries.push(RegisteredTool {
+            tool,
+            schema,
+            source,
+        });
         self.by_name.insert(name, idx);
         Ok(self)
     }

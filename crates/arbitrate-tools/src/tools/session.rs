@@ -18,12 +18,26 @@ use crate::mcpconfig;
 use crate::mcptool;
 use crate::registry::{Registry, RegistryError, Tool};
 use crate::repeatguard::{RepeatGuard, with_repeat_guard};
+use crate::spawner::{AgentSpawner, Templates};
 
 use super::session_tasks::SessionTasks;
 use super::{
-    ask_user::AskUser, bash, edit::EditFile, fimcomplete::FimComplete, git::Git, grep::Grep,
-    listdir::ListDir, memorytool, monitor::Monitor, plan, propose, read::ReadFile,
-    references::References, skill, skillinstall, think, webfetch, websearch::WebSearch,
+    agent::AgentTool,
+    ask_user::AskUser,
+    bash,
+    edit::EditFile,
+    fimcomplete::FimComplete,
+    git::Git,
+    grep::Grep,
+    listdir::ListDir,
+    memorytool,
+    monitor::Monitor,
+    plan, propose,
+    read::ReadFile,
+    references::References,
+    skill, skillinstall, think, webfetch,
+    websearch::WebSearch,
+    worktree::{EnterWorktree, ExitWorktree, OwnedWorktrees},
     write::WriteFile,
 };
 
@@ -40,11 +54,13 @@ const RESERVED: &[&str] = &[
 /// Host-owned dynamic slots for resources that change across session resets or switches.
 #[derive(Clone, Default)]
 pub struct DynamicSessionSlots {
+    pub agent: Option<(Templates, Arc<dyn AgentSpawner>)>,
     pub checkpoint: Option<CheckpointSlot>,
     pub skills: Option<SkillSetSlot>,
 }
 
 /// Host-owned configuration with conservative defaults for a saved session.
+#[derive(Clone)]
 pub struct SessionOptions<'a> {
     pub whitelist: &'a str,
     pub save: bool,
@@ -169,13 +185,15 @@ impl SessionTools {
         &self.plan
     }
 
+    /// Waits for all in-flight managed tool tasks to settle without closing the session.
+    pub async fn wait_tasks_idle(&self) {
+        self.tasks.wait_idle().await;
+    }
+
     pub async fn shutdown(&self) -> Vec<String> {
-        let ((), mcp, jobs, lsp) = tokio::join!(
-            self.tasks.shutdown(),
-            self.mcp.close(),
-            self.jobs.shutdown(),
-            self.lsp.shutdown(),
-        );
+        self.tasks.shutdown().await;
+        let (mcp, jobs, lsp) =
+            tokio::join!(self.mcp.close(), self.jobs.shutdown(), self.lsp.shutdown(),);
         let mut warnings = self.tasks.take_reports();
         if let Err(error) = mcp {
             warnings.push(format!("MCP shutdown: {error}"));
@@ -239,14 +257,13 @@ pub async fn assemble_session_with_slots(
         slots.checkpoint = None;
     }
     let tasks = Arc::new(SessionTasks::default());
-    let worktrees = deps.worktrees.is_some();
-    register_builtins(&mut registry, deps, slots, &options, &tasks)
+    register_builtins(&mut registry, deps, slots, &options, &tasks, None, None)
         .map_err(SessionToolError::Registration)?;
-    let authorized_worktree_names: &[&str] = if worktrees {
-        &[super::worktree::ENTER, super::worktree::EXIT]
-    } else {
-        &[]
-    };
+    let authorized_names: Vec<&str> = RESERVED
+        .iter()
+        .copied()
+        .filter(|name| registry.contains_builtin(name))
+        .collect();
     let (discovery, mcp_section) = if let Some(mcp) = mcp {
         let discovery = mcptool::load_servers(
             &mut registry,
@@ -271,7 +288,7 @@ pub async fn assemble_session_with_slots(
         (mcptool::Discovery::default(), String::new())
     };
     if let Err(error) = check_cancel(cancel)
-        .and_then(|()| apply_whitelist(&mut registry, options.whitelist, authorized_worktree_names))
+        .and_then(|()| apply_whitelist(&mut registry, options.whitelist, &authorized_names))
     {
         let _ = discovery.session.close().await;
         return Err(error);
@@ -282,6 +299,59 @@ pub async fn assemble_session_with_slots(
         mcp_section,
         startup_diagnostics: discovery.diagnostics,
         mcp: discovery.session,
+        jobs,
+        lsp,
+        plan,
+        tasks,
+    })
+}
+
+/// Rebuilds per-session tools against the parent's final availability and reuses
+/// only MCP handles from that registry. The parent owns the MCP connection.
+/// The dependencies supply the child's own job, LSP and plan state.
+pub fn assemble_child(
+    parent: &SessionTools,
+    allowed: &[String],
+    mut deps: BuiltinDependencies,
+    options: SessionOptions<'_>,
+    search: Option<(Arc<Client>, Arc<dyn CostSink>)>,
+) -> Result<SessionTools, SessionToolError> {
+    let allowed: BTreeSet<&str> = allowed
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !matches!(*name, "agent" | "ask_user"))
+        .collect();
+    let mut registry = Registry::new();
+    let tasks = Arc::new(SessionTasks::default());
+    let jobs = deps.jobs.clone();
+    let lsp = deps.lsp.clone();
+    let plan = deps.plan.clone();
+    deps.bash.checkpoint = None;
+    if !options.save {
+        deps.proposal.artifact_writer = None;
+        deps.proposal.artifact_reporter = None;
+        deps.skill_stats = None;
+    }
+    register_builtins(
+        &mut registry,
+        deps,
+        DynamicSessionSlots::default(),
+        &options,
+        &tasks,
+        Some(ChildSelection {
+            parent: &parent.registry,
+            allowed: &allowed,
+        }),
+        search,
+    )
+    .and_then(|()| registry.inherit_mcp(&parent.registry, &allowed))
+    .map_err(SessionToolError::Registration)?;
+    registry.wire();
+    Ok(SessionTools {
+        registry,
+        mcp_section: parent.mcp_section.clone(),
+        startup_diagnostics: Vec::new(),
+        mcp: mcptool::Session::default(),
         jobs,
         lsp,
         plan,
@@ -334,20 +404,45 @@ fn apply_whitelist(
     Ok(())
 }
 
+struct ChildSelection<'a> {
+    parent: &'a Registry,
+    allowed: &'a BTreeSet<&'a str>,
+}
+
 fn register_builtins(
     registry: &mut Registry,
     deps: BuiltinDependencies,
     slots: DynamicSessionSlots,
     options: &SessionOptions<'_>,
     tasks: &Arc<SessionTasks>,
+    child: Option<ChildSelection<'_>>,
+    child_search: Option<(Arc<Client>, Arc<dyn CostSink>)>,
 ) -> Result<(), RegistryError> {
+    let mut register = |tool: Arc<dyn Tool>| {
+        if child.as_ref().is_none_or(|child| {
+            child.allowed.contains(tool.name()) && child.parent.contains_builtin(tool.name())
+        }) {
+            registry.register_builtin(tool)?;
+        }
+        Ok::<(), RegistryError>(())
+    };
+    if options.save
+        && let Some((templates, spawner)) = slots.agent
+    {
+        register(Arc::new(
+            AgentTool::new(templates, spawner).with_session_tasks(tasks.clone()),
+        ))?;
+    }
     if let Some(manager) = deps.worktrees {
-        registry.register(Arc::new(
-            super::worktree::EnterWorktree::new(manager.clone()).with_session_tasks(tasks.clone()),
-        ))?;
-        registry.register(Arc::new(
-            super::worktree::ExitWorktree::new(manager).with_session_tasks(tasks.clone()),
-        ))?;
+        let mut enter = EnterWorktree::new(manager.clone()).with_session_tasks(tasks.clone());
+        let mut exit = ExitWorktree::new(manager).with_session_tasks(tasks.clone());
+        if child.is_some() {
+            let owned = Arc::new(OwnedWorktrees::default());
+            enter = enter.with_owned_worktrees(owned.clone());
+            exit = exit.with_owned_worktrees(owned);
+        }
+        register(Arc::new(enter))?;
+        register(Arc::new(exit))?;
     }
     let guard = Arc::new(RepeatGuard::new());
     let store = Arc::new(Store::new());
@@ -399,27 +494,36 @@ fn register_builtins(
         } else {
             tool
         };
-        registry.register(tool)?;
+        register(tool)?;
     }
     if let Some(fetch) = &options.webfetch {
-        registry.register(with_repeat_guard(
+        register(with_repeat_guard(
             Arc::new(webfetch::WebFetch::new(fetch.clone())),
             Some(guard.clone()),
         ))?;
     }
-    let observe = deps.deepseek.is_some() && options.auto_distill;
+    let search = if child.is_some() {
+        child_search.map(|(client, cost)| (client, Some(cost)))
+    } else {
+        deps.deepseek
+            .as_ref()
+            .map(|ds| (ds.client.clone(), ds.cost.clone()))
+    };
+    if options.web_search
+        && let Some((client, cost)) = search
+    {
+        register(with_repeat_guard(
+            Arc::new(WebSearch::new(client, cost)),
+            Some(guard),
+        ))?;
+    }
+    let observe = child.is_some() || (deps.deepseek.is_some() && options.auto_distill);
     if let Some(deepseek) = deps.deepseek {
-        if options.web_search {
-            registry.register(with_repeat_guard(
-                Arc::new(WebSearch::new(deepseek.client.clone(), deepseek.cost)),
-                Some(guard),
-            ))?;
-        }
-        registry.register(Arc::new(FimComplete::new(
+        register(Arc::new(FimComplete::new(
             deepseek.client.clone(),
             deepseek.fim_model,
         )))?;
-        registry.register(Arc::new(think::Think::new(
+        register(Arc::new(think::Think::new(
             deepseek.client,
             deepseek.think_settings,
         )))?;
@@ -432,7 +536,7 @@ fn register_builtins(
     )
     .into_tools()
     {
-        registry.register(tool)?;
+        register(tool)?;
     }
     Ok(())
 }

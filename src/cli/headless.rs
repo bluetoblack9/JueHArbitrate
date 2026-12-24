@@ -435,6 +435,15 @@ async fn execute(
         builder.executor = executor;
     }
     builder.explicit_plan = explicit_plan;
+    if !flags.no_save {
+        builder.routes = provider::subagent_routes(
+            &flags,
+            &cfg,
+            &env,
+            &builder.config.lane,
+            host.endpoint.clone(),
+        );
+    }
     builder.options.whitelist = &flags.tools;
     if tty && !flags.json && !flags.no_save {
         builder.approve = Some(&mut approve)
@@ -448,8 +457,16 @@ async fn execute(
         built.label.clone(),
         warnings.clone(),
     );
-    let channels =
-        interactive.then(|| super::tui_host::Channels::install(&mut builder, cancel.clone()));
+    let channels = if interactive {
+        Some(super::tui_host::Channels::install(
+            &mut builder,
+            cancel.clone(),
+            warnings.clone(),
+        ))
+    } else {
+        builder.on_subagent_diagnostic = Some(Arc::new(|message| eprintln!("{message}")));
+        None
+    };
     let mut runtime = match builder.start_detailed(storage, cancel).await {
         Ok(runtime) => runtime,
         Err(SessionStartError::UnknownTools(e)) => {

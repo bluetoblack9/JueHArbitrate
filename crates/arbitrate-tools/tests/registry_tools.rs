@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use arbitrate_core::paths::Paths;
+use arbitrate_core::{agenttypes, paths::Paths};
 use arbitrate_deepseek::Client;
 use arbitrate_state::{memory::ProjectMemory, skill::SkillSet};
 use arbitrate_tools::{
@@ -10,9 +10,11 @@ use arbitrate_tools::{
     lspclient,
     permission::{Policy, Preference, Workflow},
     registry::{Registry, assert_no_tool_streams_and_is_read_only},
+    spawner::{AgentSpawner, SpawnFuture, SpawnRequest, SpawnResult, SpawnStatus, Templates},
     tools::{
-        BuiltinDependencies, DeepSeekTools, MemoryDependencies, SessionOptions, SessionToolError,
-        apply_tools_whitelist, assemble_session, bash, grep::Grep, listdir::ListDir, plan, propose,
+        BuiltinDependencies, DeepSeekTools, DynamicSessionSlots, MemoryDependencies,
+        SessionOptions, SessionToolError, apply_tools_whitelist, assemble_child, assemble_session,
+        assemble_session_with_slots, bash, grep::Grep, listdir::ListDir, plan, propose,
         skillinstall,
     },
 };
@@ -22,6 +24,225 @@ impl propose::Sink for Sink {
     fn approved(&self, _: &[String], _: bool) {}
     fn adjust_requested(&self, _: &str) {}
     fn cancelled(&self) {}
+}
+
+struct Spawner;
+
+impl AgentSpawner for Spawner {
+    fn spawn(&self, _ctx: ExecContext, request: SpawnRequest) -> SpawnFuture<'_> {
+        Box::pin(async move {
+            Ok(SpawnResult {
+                subagent_id: "fixture-sid".into(),
+                status: SpawnStatus::Completed,
+                output: request.prompt,
+                diagnostics: Vec::new(),
+            })
+        })
+    }
+}
+
+fn trusted_slots(spawner: Arc<dyn AgentSpawner>) -> DynamicSessionSlots {
+    let mut set = agenttypes::Set::default();
+    for definition in agenttypes::builtins() {
+        set.add(definition);
+    }
+    DynamicSessionSlots {
+        agent: Some((Templates::new(Arc::new(set)), spawner)),
+        ..Default::default()
+    }
+}
+
+fn names(values: &[&str]) -> Vec<String> {
+    values.iter().map(|name| (*name).to_owned()).collect()
+}
+
+#[tokio::test]
+async fn agent_is_a_saved_session_capability_and_cannot_expand_the_child_registry() {
+    let fixture = TestDirectory::new();
+    let (_, cancel) = CancelSource::new();
+    let options = SessionOptions {
+        whitelist: "agent",
+        ..SessionOptions::default()
+    };
+    let parent = assemble_session_with_slots(
+        Registry::new(),
+        dependencies(&fixture.0, false, false),
+        trusted_slots(Arc::new(Spawner)),
+        options.clone(),
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let ctx = ExecContext::new(Arc::new(Policy::new(&fixture.0, Preference::Deny).unwrap()));
+    assert_eq!(parent.registry().names(), ["agent"]);
+    assert_eq!(
+        parent
+            .registry()
+            .dispatch(
+                &ctx,
+                "agent",
+                r#"{
+            "description":"Fixture","prompt":"run the task"
+        }"#
+            )
+            .await
+            .unwrap(),
+        "run the task"
+    );
+    let child = assemble_child(
+        &parent,
+        &names(&["agent", "read", "ask_user"]),
+        dependencies(&fixture.0, false, false),
+        SessionOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert!(child.registry().is_frozen());
+    assert!(child.registry().is_empty());
+    assert!(matches!(
+        assemble_session_with_slots(
+            Registry::new(),
+            dependencies(&fixture.0, false, false),
+            trusted_slots(Arc::new(Spawner)),
+            SessionOptions { save: false, ..options },
+            None,
+            &cancel,
+        ).await,
+        Err(SessionToolError::UnknownTools { unknown, .. }) if unknown == ["agent"]
+    ));
+}
+
+#[tokio::test]
+async fn child_registry_preserves_parent_search_and_observe_on_other_lanes() {
+    struct IgnoreCost;
+    impl arbitrate_tools::callbacks::CostSink for IgnoreCost {
+        fn record_flat_cost(&self, _: f64) {}
+    }
+
+    let fixture = TestDirectory::new();
+    let (_, cancel) = CancelSource::new();
+    let deps = dependencies(&fixture.0, true, true);
+    let client = deps.deepseek.as_ref().unwrap().client.clone();
+    let parent = assemble_session(
+        Registry::new(),
+        deps,
+        SessionOptions::default(),
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let allowed = names(&[
+        "think",
+        "fim_complete",
+        "web_search",
+        "memory_observe",
+        "read",
+        "read",
+        "ask_user",
+    ]);
+    let child = assemble_child(
+        &parent,
+        &allowed,
+        dependencies(&fixture.0, false, true),
+        SessionOptions {
+            auto_distill: false,
+            ..Default::default()
+        },
+        Some((client, Arc::new(IgnoreCost))),
+    )
+    .unwrap();
+    assert_eq!(
+        child.registry().names(),
+        ["memory_observe", "read", "web_search"]
+    );
+}
+
+#[tokio::test]
+async fn shutting_down_session_cancels_and_drains_its_active_spawner() {
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct WaitForCancel {
+        began: Notify,
+        cancelled: Notify,
+        finish: Notify,
+    }
+    impl AgentSpawner for WaitForCancel {
+        fn spawn(&self, ctx: ExecContext, _request: SpawnRequest) -> SpawnFuture<'_> {
+            Box::pin(async move {
+                self.began.notify_one();
+                ctx.cancelled().await;
+                self.cancelled.notify_one();
+                self.finish.notified().await;
+                Ok(SpawnResult {
+                    subagent_id: "fixture".into(),
+                    status: SpawnStatus::Failed,
+                    output: "settled".into(),
+                    diagnostics: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let fixture = TestDirectory::new();
+    let (_, cancel) = CancelSource::new();
+    let spawner = Arc::new(WaitForCancel::default());
+    let tools = Arc::new(
+        assemble_session_with_slots(
+            Registry::new(),
+            dependencies(&fixture.0, false, false),
+            trusted_slots(spawner.clone()),
+            SessionOptions::default(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap(),
+    );
+    let ctx = ExecContext::new(Arc::new(Policy::new(&fixture.0, Preference::Deny).unwrap()));
+    let dispatch = tokio::spawn({
+        let tools = tools.clone();
+        async move {
+            tools
+                .registry()
+                .dispatch(
+                    &ctx,
+                    "agent",
+                    r#"{
+                "description":"Fixture","prompt":"wait for cancellation"
+            }"#,
+                )
+                .await
+        }
+    });
+    let deadline = Duration::from_secs(5);
+    tokio::time::timeout(deadline, spawner.began.notified())
+        .await
+        .unwrap();
+    let shutdown = tokio::spawn(async move { tools.shutdown().await });
+    tokio::time::timeout(deadline, spawner.cancelled.notified())
+        .await
+        .unwrap();
+    assert!(!shutdown.is_finished());
+    spawner.finish.notify_one();
+    assert_eq!(
+        tokio::time::timeout(deadline, dispatch)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        "settled"
+    );
+    assert!(
+        tokio::time::timeout(deadline, shutdown)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn dependencies(cwd: &Path, deepseek: bool, observe: bool) -> BuiltinDependencies {
@@ -156,9 +377,10 @@ async fn all_builtin_schemas_and_meta() {
         )
         .unwrap(),
     ));
-    let tools = assemble_session(
+    let tools = assemble_session_with_slots(
         Registry::new(),
         deps,
+        trusted_slots(Arc::new(Spawner)),
         SessionOptions::default(),
         None,
         &cancel,
@@ -167,6 +389,7 @@ async fn all_builtin_schemas_and_meta() {
     .unwrap();
     let names = [
         "Skill",
+        "agent",
         "ask_user",
         "bash",
         "edit",
@@ -206,7 +429,14 @@ async fn all_builtin_schemas_and_meta() {
             meta.is_read_only,
             matches!(
                 name,
-                "git" | "grep" | "list_dir" | "read" | "references" | "web_search" | "webfetch"
+                "agent"
+                    | "git"
+                    | "grep"
+                    | "list_dir"
+                    | "read"
+                    | "references"
+                    | "web_search"
+                    | "webfetch"
             )
         );
     }
@@ -332,7 +562,7 @@ async fn no_save_keeps_explicit_tools_without_automatic_state_writes() {
 }
 
 #[tokio::test]
-async fn repeat_guard_and_observation_are_per_session() {
+async fn child_repeat_guard_and_observations_are_independent_of_parent() {
     let fixture = TestDirectory::new();
     let path = fixture.0.join("fixture.txt");
     std::fs::write(&path, "health check\n").unwrap();
@@ -346,14 +576,13 @@ async fn repeat_guard_and_observation_are_per_session() {
     )
     .await
     .unwrap();
-    let second = assemble_session(
-        Registry::new(),
+    let second = assemble_child(
+        &first,
+        &names(&["read", "write"]),
         dependencies(&fixture.0, false, false),
         SessionOptions::default(),
         None,
-        &cancel,
     )
-    .await
     .unwrap();
     let policy = Arc::new(Policy::new(&fixture.0, Preference::Deny).unwrap());
     let ctx = ExecContext::new(policy.clone());
@@ -378,6 +607,11 @@ async fn repeat_guard_and_observation_are_per_session() {
             .unwrap()
             .contains("[repeat-guard]")
     );
+    second
+        .registry()
+        .dispatch(&ctx, "write", write)
+        .await
+        .unwrap();
     policy.set_workflow(Workflow::PlanAnalyze);
     let denied = first
         .registry()
@@ -385,7 +619,7 @@ async fn repeat_guard_and_observation_are_per_session() {
         .await
         .unwrap_err();
     assert!(denied.is_denied());
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "health check\n");
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "different");
 }
 
 #[tokio::test]
@@ -514,4 +748,159 @@ async fn worktree_names_require_trusted_registration_before_whitelisting() {
         .await
         .unwrap();
     assert_eq!(tools.registry().names(), ["enter_worktree"]);
+}
+
+#[tokio::test]
+async fn preinjected_agent_tool_is_rejected_as_reserved_name() {
+    use arbitrate_tools::tools::agent::AgentTool;
+
+    let fixture = TestDirectory::new();
+    let (_source, cancel) = CancelSource::new();
+    let mut set = agenttypes::Set::default();
+    for def in agenttypes::builtins() {
+        set.add(def);
+    }
+    let agent_tool = Arc::new(AgentTool::new(
+        Templates::new(Arc::new(set)),
+        Arc::new(Spawner),
+    ));
+
+    let mut preinjected = Registry::new();
+    preinjected.register(agent_tool.clone()).unwrap();
+    assert!(matches!(
+        assemble_session_with_slots(
+            preinjected,
+            dependencies(&fixture.0, false, false),
+            trusted_slots(Arc::new(Spawner)),
+            SessionOptions::default(),
+            None,
+            &cancel,
+        )
+        .await,
+        Err(SessionToolError::ReservedName(name)) if name == "agent"
+    ));
+
+    let mut preinjected_plain = Registry::new();
+    preinjected_plain.register(agent_tool).unwrap();
+    assert!(matches!(
+        assemble_session(
+            preinjected_plain,
+            dependencies(&fixture.0, false, false),
+            SessionOptions::default(),
+            None,
+            &cancel,
+        )
+        .await,
+        Err(SessionToolError::ReservedName(name)) if name == "agent"
+    ));
+}
+
+#[tokio::test]
+async fn sibling_child_sessions_have_independent_repeat_guards_and_observation_stores() {
+    let fixture = TestDirectory::new();
+    let file_a = fixture.0.join("a.txt");
+    let file_b = fixture.0.join("b.txt");
+    std::fs::write(&file_a, "alpha\n").unwrap();
+    std::fs::write(&file_b, "beta\n").unwrap();
+    let (_source, cancel) = CancelSource::new();
+
+    let parent = assemble_session(
+        Registry::new(),
+        dependencies(&fixture.0, false, false),
+        SessionOptions::default(),
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let allowed = names(&["read", "write"]);
+    let child_a = assemble_child(
+        &parent,
+        &allowed,
+        dependencies(&fixture.0, false, false),
+        SessionOptions::default(),
+        None,
+    )
+    .unwrap();
+    let child_b = assemble_child(
+        &parent,
+        &allowed,
+        dependencies(&fixture.0, false, false),
+        SessionOptions::default(),
+        None,
+    )
+    .unwrap();
+
+    let policy = Arc::new(Policy::new(&fixture.0, Preference::Deny).unwrap());
+    let ctx = ExecContext::new(policy);
+
+    let read_a = r#"{"path":"a.txt"}"#;
+    let read_b = r#"{"path":"b.txt"}"#;
+    let write_a = r#"{"path":"a.txt","content":"alpha-updated\n"}"#;
+    let write_b = r#"{"path":"b.txt","content":"beta-updated\n"}"#;
+
+    for i in 1..=3 {
+        let out = child_a
+            .registry()
+            .dispatch(&ctx, "read", read_a)
+            .await
+            .unwrap();
+        assert_eq!(out.contains("[repeat-guard]"), i == 3, "child_a call #{i}");
+    }
+
+    assert!(
+        child_b
+            .registry()
+            .dispatch(&ctx, "write", write_a)
+            .await
+            .is_err()
+    );
+    child_a
+        .registry()
+        .dispatch(&ctx, "write", write_a)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file_a).unwrap(), "alpha-updated\n");
+
+    let first_b_read_a = child_b
+        .registry()
+        .dispatch(&ctx, "read", read_a)
+        .await
+        .unwrap();
+    assert!(!first_b_read_a.contains("[repeat-guard]"));
+
+    let first_b_read_b = child_b
+        .registry()
+        .dispatch(&ctx, "read", read_b)
+        .await
+        .unwrap();
+    assert!(!first_b_read_b.contains("[repeat-guard]"));
+    assert!(
+        child_a
+            .registry()
+            .dispatch(&ctx, "write", write_b)
+            .await
+            .is_err()
+    );
+    child_b
+        .registry()
+        .dispatch(&ctx, "write", write_b)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file_b).unwrap(), "beta-updated\n");
+
+    for i in 2..=3 {
+        let out = child_b
+            .registry()
+            .dispatch(&ctx, "read", read_b)
+            .await
+            .unwrap();
+        assert_eq!(out.contains("[repeat-guard]"), i == 3, "child_b call #{i}");
+    }
+    let fourth_a_read_a = child_a
+        .registry()
+        .dispatch(&ctx, "read", read_a)
+        .await
+        .unwrap();
+    assert!(!fourth_a_read_a.contains("[repeat-guard]"));
 }

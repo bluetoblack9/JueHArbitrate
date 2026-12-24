@@ -99,6 +99,9 @@ pub struct SessionBuilder<'a> {
     pub bash: bash::BashOptions,
     pub fim_model: String,
     pub explicit_plan: bool,
+    pub routes: crate::subagent::Routes,
+    pub max_subagents: usize,
+    pub on_subagent_diagnostic: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 /// Token binding an asynchronous operation (prediction or compaction) to a specific
 /// active session ID and turn version.
@@ -167,6 +170,7 @@ pub struct SessionRuntime {
     pub diagnostics: Vec<String>,
     pub tools: Arc<SessionTools>,
     pub worktrees: Option<Arc<arbitrate_tools::worktree::Manager>>,
+    pub subagents: Option<Arc<crate::subagent::Manager>>,
     pub bridge: Arc<PlanBridge>,
     pub router: Router,
     memory: Arc<MemoryHook>,
@@ -298,6 +302,9 @@ impl<'a> SessionBuilder<'a> {
             bash: Default::default(),
             fim_model: String::new(),
             explicit_plan: false,
+            routes: Default::default(),
+            max_subagents: 3,
+            on_subagent_diagnostic: None,
         })
     }
 
@@ -425,6 +432,10 @@ impl<'a> SessionBuilder<'a> {
         }
         let manual_memory_distiller = self.memory.distiller.clone();
         let memory_project = self.memory.project.clone();
+        let child_hooks = cfg.hooks.clone();
+        let child_memory = self.memory.clone();
+        let child_shell = loaded.config.clone();
+        let child_executor = self.executor.clone();
         let memory = Arc::new(MemoryHook::new(self.memory));
         memory.register(&mut cfg.hooks);
         let warnings = Arc::new(Mutex::new(Vec::new()));
@@ -484,7 +495,7 @@ impl<'a> SessionBuilder<'a> {
         };
         let settings = cfg.think_settings.clone();
         let path_dirs = self.bash.path_dirs.clone();
-        let wrapped_skill_stats = self.skill_stats.map(|(writer, inner_env)| {
+        let wrapped_skill_stats = self.skill_stats.clone().map(|(writer, inner_env)| {
             let sid = active_id.clone();
             let model_slot = live_model.clone();
             let env_fn: skill::EnvFn = Arc::new(move || {
@@ -505,6 +516,70 @@ impl<'a> SessionBuilder<'a> {
                 None
             }
         };
+        let root = Paths::from_root(self.paths.root());
+        let dir = self.cwd.clone();
+        let (definitions, stats) = tokio::task::spawn_blocking(move || {
+            let cfg = arbitrate_core::config::load_from(
+                &root.root().join(arbitrate_core::config::FILENAME),
+            )
+            .ok();
+            arbitrate_core::agenttypes::load_for_project(&dir, Some(&root), cfg.as_ref())
+        })
+        .await
+        .map_err(|e| SessionStartError::Other(e.to_string()))?;
+        diagnostics.extend(stats.errors);
+        let templates = arbitrate_tools::spawner::Templates::new(Arc::new(definitions));
+        let live = Arc::new(RwLock::new(crate::subagent::LiveLane::from(&*cfg)));
+        let subagents = save.then(|| {
+            let on_diagnostic: Arc<dyn Fn(String) + Send + Sync> =
+                self.on_subagent_diagnostic.unwrap_or_else(|| {
+                    let sink = warnings.clone();
+                    Arc::new(move |msg| sink.lock().unwrap().push(msg))
+                });
+            let context = crate::subagent::Context {
+                templates: templates.clone(),
+                store: arbitrate_state::subagents::SubagentStore::new(self.paths, &self.cwd),
+                clock: clock.clone(),
+                tracker: tracker.clone(),
+                policy: self.policy.clone(),
+                active_id: active_id.clone(),
+                worktrees: worktrees.clone(),
+                on_diagnostic,
+            };
+            let runner = crate::subagent::Production {
+                live: live.clone(),
+                routes: self.routes,
+                max_turns: cfg.max_turns,
+                max_tokens: cfg.max_tokens,
+                date: self.date.clone(),
+                project: self.project_section.clone(),
+                project_id: project_id(&self.cwd),
+                paths: Paths::from_root(self.paths.root()),
+                skills: skills_slot.clone(),
+                skill_stats: self.skill_stats,
+                skill_install: self.skill_install.clone(),
+                memory: child_memory,
+                hooks: child_hooks,
+                shell: child_shell,
+                executor: child_executor,
+                bash: tools::bash::BashOptions {
+                    checkpoint: None,
+                    ..self.bash.clone()
+                },
+                options: SessionOptions {
+                    whitelist: "",
+                    ..self.options.clone()
+                },
+                search: client.clone(),
+                fim_model: self.fim_model.clone(),
+                worktrees: worktrees.clone(),
+            };
+            Arc::new(crate::subagent::Manager::new(
+                context,
+                runner,
+                self.max_subagents,
+            ))
+        });
         let deps = tools::BuiltinDependencies {
             worktrees: worktrees.clone(),
             ask_user: self.ask_user,
@@ -550,6 +625,12 @@ impl<'a> SessionBuilder<'a> {
             discovery: Default::default(),
         };
         let dynamic_slots = DynamicSessionSlots {
+            agent: subagents.as_ref().map(|m| {
+                (
+                    templates.clone(),
+                    m.clone() as Arc<dyn arbitrate_tools::spawner::AgentSpawner>,
+                )
+            }),
             checkpoint: save.then(|| checkpoint_slot.clone()),
             skills: Some(skills_slot.clone()),
         };
@@ -584,6 +665,10 @@ impl<'a> SessionBuilder<'a> {
             sysprompt::mode_label(self.policy.pref(), self.policy.workflow()),
         );
         let names = tools.registry().names();
+        if let Some(manager) = &subagents {
+            manager.bind(&tools);
+        }
+        diagnostics.extend(templates.warnings(&names));
         if let Some(prior) = prior.filter(|session| !session.tools.is_empty())
             && prior.tools.iter().collect::<BTreeSet<_>>() != names.iter().collect()
         {
@@ -622,6 +707,10 @@ impl<'a> SessionBuilder<'a> {
         let mut agent = Agent::new(self.config, history);
         agent.set_checkpoint_slot(checkpoint_slot.clone());
         agent.set_live_model_slot(live_model);
+        if save {
+            agent.child_lane = Some(live);
+            agent.update_child_lane();
+        }
         let started = hooks::SessionStartEvent {
             id: id.clone(),
             model: agent.model().into(),
@@ -645,6 +734,7 @@ impl<'a> SessionBuilder<'a> {
             diagnostics,
             tools,
             worktrees,
+            subagents,
             bridge,
             router,
             memory,
@@ -875,6 +965,12 @@ impl SessionRuntime {
         if token.session_id != self.id || token.turn_version != self.agent.turn_version() {
             return Err("compact summary is stale".into());
         }
+        // Wait for any managed tool tasks (e.g., abandoned subagents) before reading
+        // tracker totals or mutating session/checkpoint state.
+        self.tools.wait_tasks_idle().await;
+        if cancel.is_cancelled() {
+            return Err("compact cancelled".into());
+        }
 
         let bootstrap = vec![
             Message {
@@ -988,6 +1084,9 @@ impl SessionRuntime {
         if !self.is_saving() {
             return Err("/branch is unavailable when --no-save is active".into());
         }
+        // Wait for any managed tool tasks (e.g., abandoned subagents) before reading
+        // tracker totals or swapping active session/checkpoint state.
+        self.tools.wait_tasks_idle().await;
         let store = self
             .store
             .clone()
@@ -1065,6 +1164,12 @@ impl SessionRuntime {
             return Err("new session cancelled".into());
         }
         self.ensure_switch_ready()?;
+        // Wait for any managed tool tasks (e.g., abandoned subagents) before syncing,
+        // reloading skills, creating the new session, or firing SessionEnd hooks.
+        self.tools.wait_tasks_idle().await;
+        if cancel.is_cancelled() {
+            return Err("new session cancelled".into());
+        }
 
         if self.is_saving() {
             self.sync_parent_before_switch().await?;
@@ -1363,7 +1468,7 @@ impl SessionRuntime {
             hook.shutdown().await;
         }
         self.agent.wait_idle().await;
-        let mut warnings = Vec::new();
+        let mut warnings = self.tools.shutdown().await;
         let event = {
             let state = self.ledger.state.lock().unwrap();
             if state.failed {
@@ -1387,8 +1492,8 @@ impl SessionRuntime {
         );
         warnings.extend(self.memory.take_warnings());
         warnings.extend(self.agent.take_warnings().into_iter().map(|w| w.message));
+        // An abandoned tool can still report a terminal write error during shutdown.
         warnings.extend(self.warnings.lock().unwrap().drain(..));
-        warnings.extend(self.tools.shutdown().await);
         if let Some(manager) = &self.worktrees {
             warnings.extend(manager.take_warnings());
         }

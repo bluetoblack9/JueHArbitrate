@@ -6,6 +6,7 @@ pub mod agent;
 pub mod events;
 pub mod plan_bridge;
 pub mod session;
+pub mod subagent;
 mod translate;
 pub use agent::{Agent, AgentConfig, Lane};
 pub use events::Event;

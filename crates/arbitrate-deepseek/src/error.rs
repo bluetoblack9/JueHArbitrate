@@ -74,6 +74,17 @@ pub enum Error {
     Exhausted { attempts: u8, source: Box<Error> },
 }
 
+impl Error {
+    /// Returns whether the terminal cause was a transport deadline.
+    pub fn is_timeout(&self) -> bool {
+        let mut cause = self;
+        while let Self::Exhausted { source, .. } = cause {
+            cause = source;
+        }
+        matches!(cause, Self::Transport(error) if error.is_timeout())
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

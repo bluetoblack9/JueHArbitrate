@@ -1,7 +1,11 @@
 use super::git::{Git, GitFuture, GitRunner, RefTransaction};
 use super::rescue::tests::{Fixture, fixture};
 use super::{Cleanup, Manager, pin};
-use crate::cancel::{CancelSignal, CancelSource};
+use crate::{
+    cancel::{CancelSignal, CancelSource, ExecContext},
+    permission::{Policy, Preference},
+    tools::worktree::IsolationWorktree,
+};
 use arbitrate_core::paths::Paths;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -418,6 +422,30 @@ async fn worktree_create_cancel_during_save_never_publishes() {
             .extension()
             .is_some_and(|ext| ext == "lock")
     }));
+}
+
+#[tokio::test]
+async fn isolated_worktree_cancel_at_publication_rolls_back_before_returning() {
+    let repo = fixture();
+    let state = repo.path.join("arbitrate-state");
+    let (source, cancel) = CancelSource::new();
+    let ctx = ExecContext::with_cancel(
+        Arc::new(Policy::new(&repo.path, Preference::Yolo).unwrap()),
+        cancel,
+    );
+    let mut creator = manager(&repo, &state, None, false);
+    creator.on_create_saved = Some(Box::new(move || source.cancel()));
+    let creator = Arc::new(creator);
+    match IsolationWorktree::create(creator.clone(), &ctx).await {
+        Err(error) => assert!(error.is_cancelled(), "{error}"),
+        Ok(owner) => {
+            assert_eq!(owner.settle().await.unwrap(), Cleanup::Cleaned);
+        }
+    }
+    let (_source, fresh) = CancelSource::new();
+    assert!(creator.list().is_empty());
+    assert!(creator.list_from_disk(&fresh).await.unwrap().is_empty());
+    assert!(ref_value(&repo, OWNED).is_empty());
 }
 
 #[tokio::test]

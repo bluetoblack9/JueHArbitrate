@@ -8,6 +8,7 @@ fn reserved_names_fail_before_any_session_or_request() {
             .env_clear()
             .env("SEEK_HOME", tmp.user_root())
             .current_dir(tmp.project("p"))
+            .args((name == "agent").then_some("-no-save"))
             .args([
                 "-provider",
                 "compatible",

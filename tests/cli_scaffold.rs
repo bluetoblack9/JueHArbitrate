@@ -56,7 +56,7 @@ fn version_and_short_circuit_priority() {
 
 #[test]
 fn pre_parse_stub_verbs_own_help() {
-    for verb in ["cron", "agents", "keys", "serve"] {
+    for verb in ["cron", "keys", "serve"] {
         assert_stub(&[verb, "-h"], verb);
     }
 }
@@ -211,4 +211,20 @@ fn top_level_help_lists_worktree_as_available() {
             .find(|line| line.trim_start().starts_with("worktree")),
         Some("  worktree     manage Git worktrees")
     );
+}
+
+#[test]
+fn top_level_help_lists_agents_as_available() {
+    let output = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let agents_line = help
+        .lines()
+        .find(|line| line.trim_start().starts_with("agents"))
+        .expect("agents line in --help");
+    assert_eq!(agents_line, "  agents       manage typed-agent definitions");
+    assert!(!agents_line.contains("(planned)"));
 }

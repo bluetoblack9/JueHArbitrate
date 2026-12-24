@@ -1,5 +1,6 @@
 //! Built-in tools and session assembly.
 
+pub mod agent;
 pub mod ask_user;
 pub mod bash;
 mod deepseek_request;
@@ -29,5 +30,5 @@ pub mod write;
 pub use session::{
     BuiltinDependencies, CheckpointSlot, DeepSeekTools, DynamicSessionSlots, McpOptions,
     MemoryDependencies, SessionOptions, SessionToolError, SessionTools, SkillSetSlot,
-    apply_tools_whitelist, assemble_session, assemble_session_with_slots,
+    apply_tools_whitelist, assemble_child, assemble_session, assemble_session_with_slots,
 };

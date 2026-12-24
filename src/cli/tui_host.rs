@@ -40,10 +40,15 @@ use tokio::sync::mpsc;
 pub(super) struct Channels {
     slot: TurnCancelSlot,
     events: LoopChannels,
+    notices: mpsc::Sender<String>,
     observations: mpsc::Receiver<ObserveResult>,
 }
 impl Channels {
-    pub fn install(builder: &mut SessionBuilder<'_>, cancel: CancelSignal) -> Self {
+    pub fn install(
+        builder: &mut SessionBuilder<'_>,
+        cancel: CancelSignal,
+        warnings: Arc<dyn CheckpointSink>,
+    ) -> Self {
         let mut events = LoopChannels::minimal(cancel.clone());
         let slot = TurnCancelSlot::new(cancel);
         let (approval, rx) = mpsc::channel(4);
@@ -52,6 +57,17 @@ impl Channels {
         events.single_ask_rx = Some(rx);
         let (batch, rx) = mpsc::channel(4);
         events.batch_ask_rx = Some(rx);
+        let (notices, rx) = mpsc::channel(64);
+        events.notice_rx = Some(rx);
+        let notice_tx = notices.clone();
+        builder.on_subagent_diagnostic = Some(Arc::new(move |line| {
+            if let Err(
+                mpsc::error::TrySendError::Closed(line) | mpsc::error::TrySendError::Full(line),
+            ) = notice_tx.try_send(line)
+            {
+                warnings.warn(&line);
+            }
+        }));
         let (observe, observations) = mpsc::channel(16);
         builder
             .policy
@@ -76,6 +92,7 @@ impl Channels {
         Self {
             slot,
             events,
+            notices,
             observations,
         }
     }
@@ -125,7 +142,7 @@ impl WorktreePanelProvider for Worktrees {
 pub(super) async fn run(
     mut options: Options,
     session: SessionRuntime,
-    mut channels: Channels,
+    channels: Channels,
 ) -> Result<(), String> {
     let paths = Paths::from_root(&options.root);
     let (keys, warnings) = arbitrate_tui::run::load_keys(&paths);
@@ -174,8 +191,7 @@ pub(super) async fn run(
         template,
         (!options.no_save).then(|| Arc::new(make) as super::tui_session::CheckpointFactory),
     ));
-    let (tx, rx) = mpsc::channel(64);
-    channels.events.notice_rx = Some(rx);
+    let tx = channels.notices.clone();
     let upgrader = Arc::new(
         Upgrader::new(options.no_save).with_download_progress(move |line| {
             let _ = tx.try_send(line.into());
