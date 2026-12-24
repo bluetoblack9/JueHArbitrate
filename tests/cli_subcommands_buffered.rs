@@ -90,6 +90,9 @@ fn run_captured_futures_are_send() {
     let memory_fut = run_captured("memory", &list_args);
     assert_send(&memory_fut);
 
+    let agents_fut = run_captured("agents", &list_args);
+    assert_send(&agents_fut);
+
     let unsupported_fut = run_captured("session", &list_args);
     assert_send(&unsupported_fut);
 }

@@ -1,3 +1,4 @@
+mod agents;
 mod checkpoint;
 mod hooks;
 mod memory;
@@ -7,6 +8,19 @@ mod worktree;
 
 pub async fn run(verb: &str, args: &[String]) -> i32 {
     let result = match verb {
+        "agents" => {
+            let args = args.to_vec();
+            tokio::task::spawn_blocking(move || {
+                agents::run(
+                    &args,
+                    &mut std::io::stdout().lock(),
+                    &mut std::io::stderr().lock(),
+                )
+            })
+            .await
+            .map_err(|error| format!("subcommand task failed: {error}"))
+            .and_then(|result| result)
+        }
         "skill" => skill::run(args),
         "hooks" => hooks::run(args).await,
         "worktree" => worktree::run(args, &mut std::io::stdout(), &mut std::io::stderr()).await,
@@ -20,13 +34,14 @@ pub async fn run(verb: &str, args: &[String]) -> i32 {
 
 pub async fn run_captured(verb: &str, args: &[String]) -> (String, String, Option<String>) {
     match verb {
-        "skill" | "memory" => {
+        "agents" | "skill" | "memory" => {
             let verb = verb.to_owned();
             let args = args.to_vec();
             finish_blocking(tokio::task::spawn_blocking(move || {
                 let mut out = Vec::new();
                 let mut err = Vec::new();
                 let result = match verb.as_str() {
+                    "agents" => agents::run(&args, &mut out, &mut err),
                     "skill" => skill::run_with_io(&args, &mut out, &mut err),
                     "memory" => memory::run_with_io(&args, &mut out, &mut err),
                     _ => unreachable!(),

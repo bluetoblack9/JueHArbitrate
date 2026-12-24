@@ -44,6 +44,7 @@ const COMMIT_SCHEMA: &str = r#"{
   "required":["stage_id","name","source","scope"],"additionalProperties":false
 }"#;
 
+#[derive(Clone)]
 pub struct SkillInstallOptions {
     /// Canonical session working directory, captured during tool assembly.
     pub cwd: PathBuf,

@@ -44,6 +44,7 @@ pub fn observe_max_from(value: Option<&str>) -> NonZeroUsize {
         .unwrap_or(DEFAULT_OBSERVE_MAX)
 }
 
+#[derive(Clone)]
 pub struct MemoryHookOptions {
     pub project: Option<Arc<ProjectMemory>>,
     pub soul: Option<Arc<Soul>>,
@@ -149,6 +150,11 @@ impl MemoryHook {
         {
             self.warn(format!("project memory GC: {error}"));
         }
+        self.start_child();
+    }
+
+    /// Child hooks own their observation queues. Project GC is a root-session action.
+    pub(crate) fn start_child(&self) {
         if let Some(queue) = &self.observations {
             queue.start();
         }

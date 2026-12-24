@@ -14,7 +14,7 @@ impl Manager {
         parse::changes(&out)
     }
     pub async fn cleanup(&self, path: &Path, if_dirty: &str, c: &CancelSignal) -> Res<Cleanup> {
-        self.cleanup_inner(path, if_dirty, c, None).await
+        self.cleanup_inner(path, if_dirty, c, None, None).await
     }
     pub(crate) async fn cleanup_authorized(
         &self,
@@ -23,7 +23,16 @@ impl Manager {
         c: &CancelSignal,
         permit: &EffectPermit,
     ) -> Res<Cleanup> {
-        self.cleanup_inner(path, if_dirty, c, Some(permit)).await
+        self.cleanup_inner(path, if_dirty, c, Some(permit), None)
+            .await
+    }
+    pub(crate) async fn settle_isolation(
+        &self,
+        path: &Path,
+        owner: &Arc<()>,
+        c: &CancelSignal,
+    ) -> Res<Cleanup> {
+        self.cleanup_inner(path, "keep", c, None, Some(owner)).await
     }
     pub(super) fn validate_record(&self, r: &Record, common: &Path) -> Res<()> {
         if self.project != r.project
@@ -71,6 +80,7 @@ impl Manager {
         if_dirty: &str,
         c: &CancelSignal,
         permit: Option<&EffectPermit>,
+        isolation: Option<&Arc<()>>,
     ) -> Res<Cleanup> {
         check(c, permit)?;
         if !matches!(if_dirty, "" | "keep" | "discard") {
@@ -99,6 +109,15 @@ impl Manager {
             return Err("unsafe checkout path".into());
         }
         let owner = self.active.lock().unwrap().get(&id).cloned();
+        match (
+            owner.as_ref().and_then(|active| active.isolation.as_ref()),
+            isolation,
+        ) {
+            (Some(held), Some(presented)) if Arc::ptr_eq(held, presented) => {}
+            (Some(_), _) => return Err("worktree is busy (owned by an active agent task)".into()),
+            (None, Some(_)) => return Err("isolated worktree ownership changed".into()),
+            (None, None) => {}
+        }
         let _busy = owner
             .as_ref()
             .map(|a| a.busy.try_lock())

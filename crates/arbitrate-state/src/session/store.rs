@@ -9,7 +9,7 @@ use arbitrate_core::types::{Message, Usage};
 
 #[cfg(windows)]
 use crate::assets::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT};
-use crate::atomic::{ensure_dir_0700, unix_now_secs, write_atomic_0600};
+use crate::atomic::{ensure_dir_0700, unix_now_secs, write_atomic_0600, write_atomic_with_rename};
 
 use super::model::{
     DiskMessage, ENV_SESSIONS_DIR, SCHEMA_VERSION, Session, SessionError, SessionHeader,
@@ -715,11 +715,39 @@ pub(crate) fn save_to_at_with<F>(
 where
     F: FnOnce(&Path, &[u8]) -> io::Result<()>,
 {
+    write_standalone_at(path, session, now_unix, false, publish)
+}
+
+/// Publishes the first child transcript under a stable sibling lock.
+pub(crate) fn create_standalone_at(
+    path: &Path,
+    session: &mut Session,
+    now_unix: i64,
+) -> Result<(), SessionError> {
+    write_standalone_at(path, session, now_unix, true, |path, snapshot| {
+        write_atomic_with_rename(path, snapshot, 0o600, rename_exclusive)
+    })
+}
+
+fn write_standalone_at(
+    path: &Path,
+    session: &mut Session,
+    now_unix: i64,
+    create_only: bool,
+    publish: impl FnOnce(&Path, &[u8]) -> io::Result<()>,
+) -> Result<(), SessionError> {
     if path.as_os_str().is_empty() {
         return Err(SessionError::EmptyPath);
     }
 
-    let (data_path, actual_name) = resolve_and_check_standalone_target(path)?;
+    let (data_path, actual_name) = if create_only {
+        (
+            path.to_path_buf(),
+            validate_standalone_filename(path, path)?,
+        )
+    } else {
+        resolve_and_check_standalone_target(path)?
+    };
     let snapshot = stage_session_snapshot(session, None, now_unix)?;
 
     let parent = data_path
@@ -728,23 +756,62 @@ where
         .ok_or_else(|| SessionError::InvalidDestination {
             path: path.to_path_buf(),
         })?;
-    ensure_dir_0700(parent).map_err(|source| SessionError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
+    if !create_only {
+        ensure_dir_0700(parent).map_err(|source| SessionError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
     let real_parent = std::fs::canonicalize(parent).map_err(|source| SessionError::Io {
         path: parent.to_path_buf(),
         source,
     })?;
+    if create_only && real_parent != parent {
+        return Err(SessionError::InvalidDestination {
+            path: path.to_path_buf(),
+        });
+    }
     let bound_data_path = real_parent.join(&actual_name);
     let lock_path = real_parent.join(format!("{actual_name}.lock"));
-    let _lock = acquire_session_lock(&session.id, &lock_path, true)?;
+    let (_lock, rechecked_path) = if create_only {
+        let file = open_private_regular(&lock_path, true).map_err(|source| SessionError::Io {
+            path: lock_path.clone(),
+            source,
+        })?;
+        let lock = try_lock_session_file(&session.id, &lock_path, file)?;
+        match std::fs::symlink_metadata(&bound_data_path) {
+            Ok(_) => {
+                return Err(SessionError::AlreadyExists {
+                    id: session.id.clone(),
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(SessionError::Io {
+                    path: bound_data_path,
+                    source,
+                });
+            }
+        }
+        (lock, bound_data_path)
+    } else {
+        let lock = acquire_session_lock(&session.id, &lock_path, true)?;
+        // Re-check under the standalone lock before publishing.
+        let (rechecked_path, _) = resolve_and_check_standalone_target(&bound_data_path)?;
+        (lock, rechecked_path)
+    };
 
-    // Re-check under the standalone lock before publishing.
-    let (rechecked_path, _) = resolve_and_check_standalone_target(&bound_data_path)?;
-    publish(&rechecked_path, &snapshot).map_err(|source| SessionError::Io {
-        path: rechecked_path,
-        source,
+    publish(&rechecked_path, &snapshot).map_err(|source| {
+        if create_only && source.kind() == io::ErrorKind::AlreadyExists {
+            SessionError::AlreadyExists {
+                id: session.id.clone(),
+            }
+        } else {
+            SessionError::Io {
+                path: rechecked_path,
+                source,
+            }
+        }
     })?;
 
     session.updated_at = now_unix;
@@ -806,6 +873,14 @@ fn acquire_session_lock(
         path: lock_path.to_path_buf(),
         source,
     })?;
+    try_lock_session_file(id, lock_path, file)
+}
+
+fn try_lock_session_file(
+    id: &str,
+    lock_path: &Path,
+    file: File,
+) -> Result<SessionLock, SessionError> {
     match file.try_lock() {
         Ok(()) => Ok(SessionLock(file)),
         Err(std::fs::TryLockError::WouldBlock) => Err(SessionError::Locked { id: id.to_string() }),
@@ -872,7 +947,7 @@ fn split_jsonl_lines(bytes: &[u8]) -> Vec<RawLine<'_>> {
     lines
 }
 
-fn parse_header_line(
+pub(crate) fn parse_header_line(
     line1: &[u8],
     expected_id: Option<&str>,
 ) -> Result<SessionHeader, SessionError> {
@@ -902,7 +977,7 @@ fn parse_header_line(
     }
 }
 
-fn decode_disk_message(content: &[u8]) -> Result<DiskMessage, String> {
+pub(crate) fn decode_disk_message(content: &[u8]) -> Result<DiskMessage, String> {
     let text = std::str::from_utf8(content).map_err(|e| e.to_string())?;
     serde_json::from_str(text).map_err(|e| e.to_string())
 }
@@ -1081,8 +1156,45 @@ fn is_regular_non_link_file(meta: &std::fs::Metadata) -> bool {
     true
 }
 
+/// Opens a child index, transcript, or lock without following a file alias.
+pub(crate) fn open_private_regular(path: &Path, writable: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(writable).create(writable);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !is_regular_non_link_file(&metadata) || !opened_file_has_one_link(&file, &metadata)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file without links",
+        ));
+    }
+    Ok(file)
+}
+
 #[cfg(unix)]
 fn is_single_link_file(_path: &Path, meta: &std::fs::Metadata) -> io::Result<bool> {
+    unix_file_has_one_link(meta)
+}
+
+#[cfg(unix)]
+fn opened_file_has_one_link(_file: &File, meta: &std::fs::Metadata) -> io::Result<bool> {
+    unix_file_has_one_link(meta)
+}
+
+#[cfg(unix)]
+fn unix_file_has_one_link(meta: &std::fs::Metadata) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
 
     Ok(meta.nlink() == 1)
@@ -1090,12 +1202,23 @@ fn is_single_link_file(_path: &Path, meta: &std::fs::Metadata) -> io::Result<boo
 
 #[cfg(windows)]
 fn is_single_link_file(path: &Path, _meta: &std::fs::Metadata) -> io::Result<bool> {
-    use std::ffi::c_void;
-    use std::mem::{MaybeUninit, size_of};
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::{AsRawHandle, RawHandle};
 
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    Ok(is_regular_non_link_file(&meta) && opened_file_has_one_link(&file, &meta)?)
+}
+
+#[cfg(windows)]
+fn opened_file_has_one_link(file: &File, _meta: &std::fs::Metadata) -> io::Result<bool> {
+    use std::ffi::c_void;
+    use std::mem::{MaybeUninit, size_of};
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
     const FILE_STANDARD_INFO_CLASS: i32 = 1;
 
     // Win32 FILE_STANDARD_INFO. BOOLEAN fields are single bytes.
@@ -1118,13 +1241,6 @@ fn is_single_link_file(path: &Path, _meta: &std::fs::Metadata) -> io::Result<boo
         ) -> i32;
     }
 
-    let file = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    if !is_regular_non_link_file(&file.metadata()?) {
-        return Ok(false);
-    }
     let mut info = MaybeUninit::<FileStandardInfo>::uninit();
     // SAFETY: the handle remains open and the buffer matches the requested Win32 layout.
     let ok = unsafe {
@@ -1141,6 +1257,70 @@ fn is_single_link_file(path: &Path, _meta: &std::fs::Metadata) -> io::Result<boo
     // SAFETY: a successful query initialized the requested FILE_STANDARD_INFO.
     let info = unsafe { info.assume_init() };
     Ok(info.number_of_links == 1 && info.delete_pending == 0)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    // SAFETY: Both paths are live NUL-terminated strings for the duration of renameat2.
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    // SAFETY: Both paths are live NUL-terminated strings for the duration of renameatx_np.
+    let result = unsafe {
+        libc::renameatx_np(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+
+    let from: Vec<_> = from.as_os_str().encode_wide().chain([0]).collect();
+    let to: Vec<_> = to.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: Both paths are live NUL-terminated buffers. Zero flags disallow replacement.
+    let result = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
+    if result != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn rename_exclusive(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    let _ = std::fs::remove_file(from);
+    Ok(())
 }
 
 fn resolve_and_check_standalone_target(path: &Path) -> Result<(PathBuf, String), SessionError> {

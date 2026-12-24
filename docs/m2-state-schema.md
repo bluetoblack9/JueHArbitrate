@@ -509,3 +509,13 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
 活动期独占 `.management/<id>.lock`。keep 释放租约但保留记录，完成移除和引用收尾后删除 JSON。缺失、损坏、版本不支持或仓库身份不符时，磁盘列举仍以 Git 登记为准，禁止据此删除。锁文件按 D08 常驻，释放时显式解锁。
 
 丢弃前用 `refs/arbitrate/discarded/<UTC 时间>-<16 位小写十六进制>` 固定可恢复对象。状态根的 `worktree-locks/<规范公共目录 SHA-256>.lock` 在救援期间共享持有，回收用非阻塞独占锁。救援默认保留 48 小时，孤儿默认满 168 小时才检查。显式丢弃和普通移除沿用 Git 默认忽略规则，ignored 文件不在救援范围内。
+
+## §11 代理定义与前台子会话（M4 Plan 2）
+
+`arbitrate agents` 读取项目 `.arbitrate/agents/*.md`、用户根 `agents/*.md`、Rust config 的 agents 覆盖和内置定义，同名取最先命中者。定义文件是 Markdown 与 frontmatter，不附加内部版本。只有 agentsmgr 发布或移除文件。项目创建须显式 `--project`，remove 仅操作用户定义。
+
+子记录锚定启动项目的状态目录 `projects/<pid>/`，不随工作树或 `SEEK_SESSIONS_DIR` 重定位。父、子 SID 使用 §2 的校验规则。`--no-save` 可读取定义，不开放 agent 工具，不写索引、锁或子转录。
+
+- `subagents.jsonl` 每行有 `schema_version = 1`、`sub_sid`、UTC Unix 秒 `ts` 和 `event`。started 保存 parent_sid、parent_turn、type、description 和可选 worktree_path。completed 保存 tokens（prompt、completion、cache_hit），failed 保存 reason，killed 无附加负载。索引不存提示或摘要。
+- 按项目持有常驻相邻锁 `subagents.jsonl.lock` 追加，LF 为提交边界。读取跳过坏行，报告无版本或版本不支持的记录，禁止跨版本续写。有效起点和首个终态各接受一次，无起点终态不参与投影。仅有起点时保留 active，恢复归 Plan 3。
+- `sessions/<parent_sid>/subagents/<sub_sid>/transcript.jsonl` 在成功时以独立相邻锁首次原子发布，禁止覆盖。沿用 §2 的 v1 头和消息行。投影核对版本与子 SID，只从已提交范围读取最后非空 assistant 内容。子历史不写回父历史。父累计包含新子成本，恢复时只载入已锁定的父基线。

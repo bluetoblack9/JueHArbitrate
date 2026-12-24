@@ -117,6 +117,136 @@ const SIMPLE: &str = r#"{"tools":[{"name":"raw","inputSchema":{"type":"object"},
 const EMPTY: &str = r#"{"tools":[]}"#;
 
 #[tokio::test]
+async fn child_projects_only_authorized_mcp_handles_and_does_not_close_them() {
+    use arbitrate_state::skill::SkillSet;
+    use arbitrate_tools::{
+        askuser, bgjob, lspclient,
+        tools::{
+            BuiltinDependencies, DeepSeekTools, MemoryDependencies, SessionOptions, assemble_child,
+            assemble_session, bash, plan, propose, skillinstall,
+        },
+    };
+
+    struct Sink;
+    impl propose::Sink for Sink {
+        fn approved(&self, _: &[String], _: bool) {}
+        fn adjust_requested(&self, _: &str) {}
+        fn cancelled(&self) {}
+    }
+
+    let fixture = Fixture::new();
+    let deps = || BuiltinDependencies {
+        worktrees: None,
+        ask_user: Arc::new(askuser::Policy::new(askuser::Mode::Disabled)),
+        proposal_sink: Arc::new(Sink),
+        proposal: Default::default(),
+        plan: Arc::new(plan::Plan::new(None)),
+        jobs: Arc::new(bgjob::Manager::new()),
+        lsp: Arc::new(lspclient::Manager::new(&fixture.0)),
+        bash: bash::BashOptions::default(),
+        skills: Arc::new(SkillSet::new()),
+        skill_stats: None,
+        skill_install: skillinstall::SkillInstallOptions {
+            cwd: fixture.0.clone(),
+            user_skills_dir: fixture.0.join("skills"),
+            tarball_fetcher: None,
+            git_fetcher: None,
+        },
+        memory: MemoryDependencies {
+            project: None,
+            clock: Arc::new(|| 0),
+            enqueue: None,
+        },
+        deepseek: None,
+    };
+    let assembly = fixture.assembly(
+        r#"{"mcpServers":{"server":{"command":"fixture"}}}"#,
+        "{}",
+        |_, _, _| Authorization::Approved,
+    );
+    let (_, cancel) = CancelSource::new();
+    let trace = Trace::default();
+    let mut registry = Registry::new();
+    registry
+        .register(Arc::new(Static("server__forged")))
+        .unwrap();
+    registry.register(Arc::new(Static("think"))).unwrap();
+    let discovery = load_servers(
+        &mut registry,
+        &assembly,
+        &cancel,
+        DiscoveryOptions::default(),
+        |_, _| ready(Ok(peer(SIMPLE, trace.clone(), false).0)),
+    )
+    .await
+    .unwrap();
+    let parent = assemble_session(registry, deps(), SessionOptions::default(), None, &cancel)
+        .await
+        .unwrap();
+    let mut child_deps = deps();
+    child_deps.deepseek = Some(DeepSeekTools {
+        client: Arc::new(arbitrate_deepseek::Client::new("fixture-key".into()).unwrap()),
+        cost: None,
+        fim_model: String::new(),
+        think_settings: Arc::new(Default::default),
+    });
+    let child = assemble_child(
+        &parent,
+        &[
+            "server__raw".into(),
+            "server__forged".into(),
+            "server__raw".into(),
+            "think".into(),
+        ],
+        child_deps,
+        SessionOptions::default(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(child.registry().names(), ["server__raw"]);
+    let policy = Arc::new(Policy::new(&fixture.0, Preference::Deny).unwrap());
+    let ctx = ExecContext::new(policy.clone());
+    policy.set_workflow(Workflow::PlanAnalyze);
+    assert!(
+        child
+            .registry()
+            .dispatch(&ctx, "server__raw", "{}")
+            .await
+            .unwrap_err()
+            .is_denied()
+    );
+    policy.set_workflow(Workflow::None);
+    assert_eq!(
+        child
+            .registry()
+            .dispatch(&ctx, "server__raw", "{}")
+            .await
+            .unwrap(),
+        "raw\nsecond"
+    );
+    assert!(child.shutdown().await.is_empty());
+    drop(child);
+    assert_eq!(
+        parent
+            .registry()
+            .dispatch(&ctx, "server__raw", "{}")
+            .await
+            .unwrap(),
+        "raw\nsecond"
+    );
+    assert_eq!(
+        trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "tools/call")
+            .count(),
+        2
+    );
+    discovery.session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn untrusted_project_never_connects_but_user_server_connects() {
     let fixture = Fixture::new();
     for reason in [

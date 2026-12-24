@@ -1,5 +1,5 @@
 use reqwest::Response;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::client::{Client, ENDPOINT_CHAT};
 use crate::error::{ApiError, Error};
@@ -46,7 +46,28 @@ impl Client {
     pub async fn chat_stream(
         &self,
         request: &ChatRequest,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<mpsc::Receiver<StreamEvent>, Error> {
+        self.start_chat_stream(request, cancel, None).await
+    }
+
+    /// Sends a notification before the terminal event if reading the stream times out.
+    #[doc(hidden)]
+    pub async fn chat_stream_with_timeout(
+        &self,
+        request: &ChatRequest,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<(mpsc::Receiver<StreamEvent>, oneshot::Receiver<()>), Error> {
+        let (send, timeout) = oneshot::channel();
+        let events = self.start_chat_stream(request, cancel, Some(send)).await?;
+        Ok((events, timeout))
+    }
+
+    async fn start_chat_stream(
+        &self,
+        request: &ChatRequest,
         mut cancel: watch::Receiver<bool>,
+        timeout: Option<oneshot::Sender<()>>,
     ) -> Result<mpsc::Receiver<StreamEvent>, Error> {
         let body = encode_chat(&prepare_stream_request(request)).map_err(Error::Encode)?;
         let response = self.open_chat_stream(&body, &mut cancel).await?;
@@ -56,7 +77,7 @@ impl Client {
             tokio::select! {
                 biased;
                 _ = sender.closed() => {}
-                _ = client.pump_chat_stream(&body, response, &sender, &mut cancel) => {}
+                _ = client.pump_chat_stream(&body, response, &sender, &mut cancel, timeout) => {}
             }
         });
         Ok(events)
@@ -94,22 +115,30 @@ impl Client {
         response: Response,
         sender: &mpsc::Sender<StreamEvent>,
         cancel: &mut watch::Receiver<bool>,
+        timeout: Option<oneshot::Sender<()>>,
     ) -> Result<(), Cancelled> {
         let first = read_stream_body(response, sender, cancel).await?;
-        let terminal = if first.can_reopen() {
+        let (outcome, reopen_error) = if first.can_reopen() {
             self.wait_before_reopen(cancel)
                 .await
                 .map_err(|_| Cancelled)?;
             match self.open_chat_stream(request_body, cancel).await {
-                Ok(response) => read_stream_body(response, sender, cancel)
-                    .await?
-                    .terminal(None),
+                Ok(response) => (read_stream_body(response, sender, cancel).await?, None),
                 Err(Error::Cancelled) => return Err(Cancelled),
-                Err(error) => first.terminal(Some(&error.to_string())),
+                Err(error) => (first, Some(error)),
             }
         } else {
-            first.terminal(None)
+            (first, None)
         };
+        if let Some(timeout) = timeout
+            && reopen_error
+                .as_ref()
+                .map_or_else(|| outcome.timed_out(), Error::is_timeout)
+        {
+            let _ = timeout.send(());
+        }
+        let reopen_error = reopen_error.map(|error| error.to_string());
+        let terminal = outcome.terminal(reopen_error.as_deref());
         send_stream_event(sender, cancel, terminal).await
     }
 }
@@ -160,7 +189,7 @@ async fn read_stream_body(
                 return Ok(outcome);
             }
             Err(error) => {
-                outcome.failure = Some(StreamFailure::Read(error.without_url().to_string()));
+                outcome.failure = Some(StreamFailure::Transport(error.without_url()));
                 return Ok(outcome);
             }
         }
@@ -233,6 +262,7 @@ enum SseFrame {
 enum StreamFailure {
     Decode(String),
     Read(String),
+    Transport(reqwest::Error),
 }
 
 impl SseDecoder {
@@ -319,6 +349,10 @@ impl ReadOutcome {
         !self.emitted_any && (self.failure.is_some() || self.finish_reason.is_empty())
     }
 
+    fn timed_out(&self) -> bool {
+        matches!(&self.failure, Some(StreamFailure::Transport(error)) if error.is_timeout())
+    }
+
     async fn dispatch_frame(
         &mut self,
         frame: SseFrame,
@@ -343,6 +377,9 @@ impl ReadOutcome {
             (Some(message), _) => format!("stream_error:{}", truncate_message(message)),
             (None, Some(StreamFailure::Read(message))) => {
                 format!("stream_error:{}", truncate_message(&message))
+            }
+            (None, Some(StreamFailure::Transport(error))) => {
+                format!("stream_error:{}", truncate_message(&error.to_string()))
             }
             (None, Some(StreamFailure::Decode(message))) => {
                 format!("decode_error:{}", truncate_message(&message))

@@ -381,7 +381,7 @@ fn register_one(
         call_timeout,
     };
     registry
-        .register(Arc::new(bridge))
+        .register_mcp(Arc::new(bridge))
         .map_err(|error| error.to_string())?;
     Ok(tool_info)
 }

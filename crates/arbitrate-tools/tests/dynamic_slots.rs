@@ -251,6 +251,7 @@ async fn dynamic_skill_slot_reflects_replacements_immediately() {
         DynamicSessionSlots {
             checkpoint: None,
             skills: Some(Arc::clone(&slot)),
+            ..Default::default()
         },
         SessionOptions::default(),
         None,
@@ -356,6 +357,7 @@ async fn dynamic_checkpoint_slot_switches_managers_and_never_falls_back_on_none(
         DynamicSessionSlots {
             checkpoint: Some(Arc::clone(&slot)),
             skills: None,
+            ..Default::default()
         },
         SessionOptions::default(),
         None,
@@ -487,6 +489,7 @@ async fn no_save_ignores_dynamic_checkpoint_slot() {
         DynamicSessionSlots {
             checkpoint: Some(slot),
             skills: None,
+            ..Default::default()
         },
         SessionOptions {
             save: false,

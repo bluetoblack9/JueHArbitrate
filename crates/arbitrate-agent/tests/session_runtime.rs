@@ -305,7 +305,7 @@ async fn legacy_only_configuration_is_ignored_without_creating_new_paths() {
 async fn rejected_new_session_leaves_no_files() {
     use arbitrate_agent::session::SessionStartError;
 
-    for name in ["unknown", "agent", "schedule_wakeup", "read"] {
+    for name in ["unknown", "schedule_wakeup", "read"] {
         let dir = Dir::new();
         let paths = Paths::from_root(dir.0.join("home"));
         let store = Store::at(paths.sessions()).unwrap();
@@ -2890,4 +2890,729 @@ async fn worktree_manager_and_schemas_survive_session_switches_and_repo_types() 
 
     assert!(mgr.cleanup(&wt.path, "keep", &cancel).await.is_ok());
     assert!(rt_git.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn session_switches_reload_skills_preserve_agent_schema_wait_tasks_and_drop_tools() {
+    use arbitrate_agent::hooks::{HookFuture, Observer, StopEvent};
+    use arbitrate_core::paths::canonical_project_root;
+    use arbitrate_core::types::Usage;
+    use arbitrate_state::skill as state_skill;
+    use arbitrate_state::subagents::ListFilter;
+    use arbitrate_tools::cancel::{CancelSignal, ExecContext};
+    use tokio::sync::{Notify, mpsc};
+
+    let dir = Dir::new();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    let paths = Paths::from_root(cwd.join("home"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let (_src, cancel) = CancelSource::new();
+
+    let skill_one = cwd.join(".arbitrate").join("skills").join("skill-one");
+    std::fs::create_dir_all(&skill_one).unwrap();
+    std::fs::write(
+        skill_one.join("SKILL.md"),
+        "---\nname: skill-one\ndescription: initial skill\n---\nBody one\n",
+    )
+    .unwrap();
+    let (loaded_skills, _) = state_skill::load(&state_skill::LoadOptions {
+        project_dir: Some(cwd.clone()),
+        user_skills_dir: Some(paths.user_skills()),
+    });
+
+    struct GateStopHook {
+        gate_next: Mutex<bool>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl Observer<StopEvent> for GateStopHook {
+        fn observe<'a>(
+            &'a self,
+            _: &'a StopEvent,
+            _: Option<&'a CancelSignal>,
+        ) -> HookFuture<'a, ()> {
+            let gated = std::mem::replace(&mut *self.gate_next.lock().unwrap(), false);
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                if gated {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            })
+        }
+    }
+
+    struct GateProvider {
+        requests: Mutex<Vec<arbitrate_llm::ChatRequest>>,
+    }
+    impl arbitrate_llm::Provider for GateProvider {
+        fn name(&self) -> &str {
+            "gate"
+        }
+        fn chat_stream<'a>(
+            &'a self,
+            r: &'a arbitrate_llm::ChatRequest,
+            _: tokio::sync::watch::Receiver<bool>,
+        ) -> arbitrate_llm::ProviderFuture<'a> {
+            self.requests.lock().unwrap().push(r.clone());
+            let is_summary = r
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Summarise the conversation"));
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let text = if is_summary {
+                        "compact summary"
+                    } else {
+                        "child ok"
+                    };
+                    for ev in answer(text) {
+                        let _ = tx.send(ev).await;
+                    }
+                });
+                Ok(rx)
+            })
+        }
+    }
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let stop_gate = Arc::new(GateStopHook {
+        gate_next: Mutex::new(false),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let provider = Arc::new(GateProvider {
+        requests: Mutex::new(Vec::new()),
+    });
+    let mut cfg = AgentConfig::new(Lane::Provider(provider.clone()), "model");
+    cfg.retry_backoff = Duration::ZERO;
+    cfg.hooks.register_stop("gate-stop", stop_gate.clone());
+
+    let mut b = SessionBuilder::new(&paths, &cwd, cfg, Preference::Yolo, "date").unwrap();
+    b.skills = Arc::new(loaded_skills);
+    let initial = Session::new("model", "", "", false, false).unwrap();
+    let mut rt = b
+        .start(
+            Storage::Create {
+                store,
+                session: initial,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    let weak_tools = Arc::downgrade(&rt.tools);
+    let agent_schema_bytes = |tools: &arbitrate_tools::tools::SessionTools| {
+        let spec = tools
+            .registry()
+            .wire()
+            .iter()
+            .find(|s| s.name == "agent")
+            .unwrap();
+        serde_json::to_vec(spec).unwrap()
+    };
+    let initial_schema = agent_schema_bytes(&rt.tools);
+
+    run(&rt.agent, "parent turn").await;
+
+    // 1. fork_session updates parent_sid seen by new children and keeps agent schema identical.
+    let fork = rt.fork_session(|_| None).await.unwrap();
+    assert_eq!(agent_schema_bytes(&rt.tools), initial_schema);
+    let ctx = ExecContext::new(rt.policy().clone());
+    let r_fork = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"after-fork","prompt":"run"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(
+        r_fork.starts_with("[agent: completed] child ok"),
+        "{r_fork}"
+    );
+
+    // 2. compact_session updates parent_sid seen by new children and keeps agent schema identical.
+    let compact = rt.compact_session(&cancel, |_| None).await.unwrap();
+    assert_ne!(compact.active_id, fork.active_id);
+    assert_eq!(agent_schema_bytes(&rt.tools), initial_schema);
+    let r_compact = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"after-compact","prompt":"run"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(
+        r_compact.starts_with("[agent: completed] child ok"),
+        "{r_compact}"
+    );
+
+    // 3. reset_for_new hot-reloads skills_slot, waits for managed tasks before tracker.reset(),
+    //    updates parent_sid, and keeps agent schema_json() byte-identical.
+    let skill_two = cwd.join(".arbitrate").join("skills").join("skill-two");
+    std::fs::create_dir_all(&skill_two).unwrap();
+    std::fs::write(
+        skill_two.join("SKILL.md"),
+        "---\nname: skill-two\ndescription: hot skill for child\n---\nBody two\n",
+    )
+    .unwrap();
+
+    *stop_gate.gate_next.lock().unwrap() = true;
+    let waiter = tokio::spawn({
+        let tools = rt.tools.clone();
+        let ctx = ctx.clone();
+        async move {
+            tools
+                .registry()
+                .dispatch(
+                    &ctx,
+                    "agent",
+                    r#"{"description":"in-flight","prompt":"wait"}"#,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+
+    let new_out = {
+        let mut reset_fut = Box::pin(rt.reset_for_new(&cancel, None, None, |_| None));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut reset_fut)
+                .await
+                .is_err(),
+            "reset_for_new must wait for in-flight managed tasks before resetting tracker"
+        );
+        release.notify_one();
+        reset_fut.await.unwrap()
+    };
+    assert_eq!(rt.tracker.cumulative(), Usage::default());
+    assert_eq!(rt.tracker.cumulative_cost(), 0.0);
+    assert_eq!(agent_schema_bytes(&rt.tools), initial_schema);
+
+    let r_reset = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"after-reset","prompt":"run"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(
+        r_reset.starts_with("[agent: completed] child ok"),
+        "{r_reset}"
+    );
+
+    {
+        let reqs = provider.requests.lock().unwrap();
+        let last_child = reqs.last().unwrap();
+        assert!(
+            last_child.messages[0].content.contains("skill-two"),
+            "child after reset must see hot-reloaded skills_slot: {}",
+            last_child.messages[0].content
+        );
+    }
+
+    let list = rt
+        .subagents
+        .as_ref()
+        .unwrap()
+        .list_project(ListFilter::default())
+        .await
+        .unwrap();
+    let parent_for = |desc: &str| {
+        list.subagents
+            .iter()
+            .find(|s| s.description == desc)
+            .unwrap()
+            .parent_sid
+            .as_str()
+    };
+    assert_eq!(parent_for("after-fork"), fork.active_id);
+    assert_eq!(parent_for("after-compact"), compact.active_id);
+    assert_eq!(parent_for("after-reset"), new_out.active_id);
+
+    // 4. After shutdown, Weak<SessionTools> strong count drops to 0.
+    let warnings = rt.shutdown().await;
+    assert!(
+        warnings.iter().any(|w| w.contains("agent:")),
+        "abandoned waiter report expected at shutdown: {warnings:?}"
+    );
+    assert_eq!(weak_tools.strong_count(), 0);
+    assert!(weak_tools.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn on_subagent_diagnostic_fires_on_normal_and_dropped_waiter_without_duplicate_on_shutdown() {
+    use arbitrate_core::paths::canonical_project_root;
+    use arbitrate_tools::cancel::ExecContext;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{Notify, mpsc};
+
+    struct DiagProvider {
+        step: AtomicUsize,
+        paths: Paths,
+        cwd: std::path::PathBuf,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        parent_id: Mutex<String>,
+    }
+    impl arbitrate_llm::Provider for DiagProvider {
+        fn name(&self) -> &str {
+            "diag"
+        }
+        fn chat_stream<'a>(
+            &'a self,
+            r: &'a arbitrate_llm::ChatRequest,
+            _: tokio::sync::watch::Receiver<bool>,
+        ) -> arbitrate_llm::ProviderFuture<'a> {
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            let sub_id = r.session_id.clone();
+            let parent_id = self.parent_id.lock().unwrap().clone();
+            let paths = Paths::from_root(self.paths.root());
+            let cwd = self.cwd.clone();
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    if n == 0 {
+                        let sub_dir = paths
+                            .subagent_session_dir(&cwd, &parent_id, &sub_id)
+                            .unwrap();
+                        std::fs::create_dir_all(sub_dir.join("transcript.jsonl")).unwrap();
+                        for ev in answer("normal diag") {
+                            let _ = tx.send(ev).await;
+                        }
+                    } else {
+                        let idx = paths.subagents_index(&cwd);
+                        std::fs::rename(&idx, idx.with_extension("bak")).unwrap();
+                        std::fs::create_dir(&idx).unwrap();
+                        entered.notify_one();
+                        release.notified().await;
+                        for ev in answer("dropped waiter") {
+                            let _ = tx.send(ev).await;
+                        }
+                    }
+                });
+                Ok(rx)
+            })
+        }
+    }
+
+    let dir = Dir::new();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    let paths = Paths::from_root(cwd.join("home"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let (_src, cancel) = CancelSource::new();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let provider = Arc::new(DiagProvider {
+        step: AtomicUsize::new(0),
+        paths: Paths::from_root(paths.root()),
+        cwd: cwd.clone(),
+        entered: entered.clone(),
+        release: release.clone(),
+        parent_id: Mutex::new(String::new()),
+    });
+    let mut cfg = AgentConfig::new(Lane::Provider(provider.clone()), "model");
+    cfg.retry_backoff = Duration::ZERO;
+
+    let diag_log = Arc::new(Mutex::new(Vec::new()));
+    let sink = diag_log.clone();
+    let mut b = SessionBuilder::new(&paths, &cwd, cfg, Preference::Deny, "date").unwrap();
+    b.on_subagent_diagnostic = Some(Arc::new(move |msg| sink.lock().unwrap().push(msg)));
+
+    let session = Session::new("model", "", "", false, false).unwrap();
+    *provider.parent_id.lock().unwrap() = session.id.clone();
+    let rt = b
+        .start(Storage::Create { store, session }, &cancel)
+        .await
+        .unwrap();
+    let ctx = ExecContext::new(rt.policy().clone());
+
+    // 1. Normal completion triggers on_subagent_diagnostic once.
+    let res1 = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"normal-diag","prompt":"fail transcript"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(res1.starts_with("[agent: completed] normal diag"), "{res1}");
+    assert_eq!(diag_log.lock().unwrap().len(), 1);
+    assert!(diag_log.lock().unwrap()[0].contains("transcript:"));
+
+    // 2. Dropped waiter triggers on_subagent_diagnostic upon child settlement, without duplicating on shutdown().
+    let waiter = tokio::spawn({
+        let tools = rt.tools.clone();
+        let ctx = ctx.clone();
+        async move {
+            tools
+                .registry()
+                .dispatch(
+                    &ctx,
+                    "agent",
+                    r#"{"description":"drop-diag","prompt":"fail terminal index"}"#,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    release.notify_one();
+    rt.tools.wait_tasks_idle().await;
+
+    {
+        let logs = diag_log.lock().unwrap();
+        assert_eq!(logs.len(), 2, "{logs:?}");
+        assert!(logs[1].contains("terminal index:"), "{logs:?}");
+    }
+
+    let shutdown_warnings = rt.shutdown().await;
+    assert_eq!(diag_log.lock().unwrap().len(), 2);
+    assert!(
+        !shutdown_warnings
+            .iter()
+            .any(|w| w.contains("transcript:") || w.contains("terminal index:")),
+        "shutdown must not duplicate on_subagent_diagnostic warnings: {shutdown_warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn session_switches_wait_for_managed_tasks_before_handoff_and_session_end() {
+    use arbitrate_agent::hooks::{HookFuture, Observer, SessionEndEvent, StopEvent};
+    use arbitrate_core::paths::canonical_project_root;
+    use arbitrate_core::types::Usage;
+    use arbitrate_tools::cancel::{CancelSignal, ExecContext};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{Notify, mpsc};
+
+    struct GateStopHook {
+        gate_next: Mutex<bool>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        child_finished: Arc<AtomicBool>,
+    }
+    impl Observer<StopEvent> for GateStopHook {
+        fn observe<'a>(
+            &'a self,
+            _: &'a StopEvent,
+            _: Option<&'a CancelSignal>,
+        ) -> HookFuture<'a, ()> {
+            let gated = std::mem::replace(&mut *self.gate_next.lock().unwrap(), false);
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            let child_finished = self.child_finished.clone();
+            Box::pin(async move {
+                if gated {
+                    entered.notify_one();
+                    release.notified().await;
+                    child_finished.store(true, Ordering::SeqCst);
+                }
+            })
+        }
+    }
+
+    struct SimpleProvider;
+    impl arbitrate_llm::Provider for SimpleProvider {
+        fn name(&self) -> &str {
+            "blocking-switch"
+        }
+        fn chat_stream<'a>(
+            &'a self,
+            r: &'a arbitrate_llm::ChatRequest,
+            _: tokio::sync::watch::Receiver<bool>,
+        ) -> arbitrate_llm::ProviderFuture<'a> {
+            let is_summary = r
+                .messages
+                .iter()
+                .any(|m| m.content.contains("Summarise the conversation"));
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let text = if is_summary { "summary ok" } else { "done" };
+                    for ev in answer(text) {
+                        let _ = tx.send(ev).await;
+                    }
+                });
+                Ok(rx)
+            })
+        }
+    }
+
+    struct RecordSessionEnd {
+        fired: Arc<AtomicBool>,
+        child_finished: Arc<AtomicBool>,
+        saw_child_finished: Arc<AtomicBool>,
+        usages: Arc<Mutex<Vec<Usage>>>,
+    }
+    impl Observer<SessionEndEvent> for RecordSessionEnd {
+        fn observe<'a>(
+            &'a self,
+            ev: &'a SessionEndEvent,
+            _: Option<&'a CancelSignal>,
+        ) -> HookFuture<'a, ()> {
+            let fired = self.fired.clone();
+            let child_finished = self.child_finished.clone();
+            let saw_child_finished = self.saw_child_finished.clone();
+            let usages = self.usages.clone();
+            let usage = ev.usage;
+            Box::pin(async move {
+                saw_child_finished.store(child_finished.load(Ordering::SeqCst), Ordering::SeqCst);
+                fired.store(true, Ordering::SeqCst);
+                usages.lock().unwrap().push(usage);
+            })
+        }
+    }
+
+    let dir = Dir::new();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    let paths = Paths::from_root(cwd.join("home"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let (_src, cancel) = CancelSource::new();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let child_finished = Arc::new(AtomicBool::new(false));
+    let stop_gate = Arc::new(GateStopHook {
+        gate_next: Mutex::new(false),
+        entered: entered.clone(),
+        release: release.clone(),
+        child_finished: child_finished.clone(),
+    });
+    let provider = Arc::new(SimpleProvider);
+    let session_end_fired = Arc::new(AtomicBool::new(false));
+    let session_end_saw_child_finished = Arc::new(AtomicBool::new(false));
+    let session_end_usages = Arc::new(Mutex::new(Vec::new()));
+
+    let mut cfg = AgentConfig::new(Lane::Provider(provider), "model");
+    cfg.retry_backoff = Duration::ZERO;
+    cfg.hooks.register_stop("gate-stop", stop_gate.clone());
+    cfg.hooks.register_session_end(
+        "record-session-end",
+        Arc::new(RecordSessionEnd {
+            fired: session_end_fired.clone(),
+            child_finished: child_finished.clone(),
+            saw_child_finished: session_end_saw_child_finished.clone(),
+            usages: session_end_usages.clone(),
+        }),
+    );
+
+    let b = SessionBuilder::new(&paths, &cwd, cfg, Preference::Yolo, "date").unwrap();
+    let initial = Session::new("model", "", "", false, false).unwrap();
+    let mut rt = b
+        .start(
+            Storage::Create {
+                store: store.clone(),
+                session: initial,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+
+    run(&rt.agent, "seed turn").await;
+    let ctx = ExecContext::new(rt.policy().clone());
+
+    let spawn_abandoned_subagent = |tools: Arc<arbitrate_tools::tools::SessionTools>,
+                                    ctx: ExecContext,
+                                    stop_gate: Arc<GateStopHook>,
+                                    entered: Arc<Notify>,
+                                    child_finished: Arc<AtomicBool>,
+                                    desc: &'static str| async move {
+        child_finished.store(false, Ordering::SeqCst);
+        *stop_gate.gate_next.lock().unwrap() = true;
+        let waiter = tokio::spawn(async move {
+            let args = format!(r#"{{"description":"{desc}","prompt":"hold"}}"#);
+            tools.registry().dispatch(&ctx, "agent", &args).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+    };
+
+    // 1. fork_session must wait for an abandoned managed task before publishing child usage.
+    let before_fork_tokens = rt.tracker.cumulative().total_tokens;
+    spawn_abandoned_subagent(
+        rt.tools.clone(),
+        ctx.clone(),
+        stop_gate.clone(),
+        entered.clone(),
+        child_finished.clone(),
+        "fork-in-flight",
+    )
+    .await;
+    let fork = {
+        let saw_finished_in_cp = child_finished.clone();
+        let mut fut = Box::pin(rt.fork_session(move |_| {
+            assert!(
+                saw_finished_in_cp.load(Ordering::SeqCst),
+                "fork_session must wait for managed tasks before building child checkpoint"
+            );
+            None
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut fut)
+                .await
+                .is_err(),
+            "fork_session must wait for abandoned managed tasks before handoff"
+        );
+        release.notify_one();
+        fut.await.unwrap()
+    };
+    let forked_disk = store.load(&fork.active_id).unwrap();
+    assert!(
+        forked_disk.session.usage.total_tokens > before_fork_tokens,
+        "forked session should include settled abandoned subagent usage: before={before_fork_tokens}, after={}",
+        forked_disk.session.usage.total_tokens
+    );
+
+    // 2. apply_compact_summary must wait for an abandoned managed task before publishing child usage.
+    let token = rt.compact_token().unwrap();
+    let before_compact_tokens = rt.tracker.cumulative().total_tokens;
+    spawn_abandoned_subagent(
+        rt.tools.clone(),
+        ctx.clone(),
+        stop_gate.clone(),
+        entered.clone(),
+        child_finished.clone(),
+        "compact-in-flight",
+    )
+    .await;
+    let compact = {
+        let saw_finished_in_cp = child_finished.clone();
+        let mut fut = Box::pin(rt.apply_compact_summary(
+            &token,
+            "manual summary".into(),
+            Usage::default(),
+            &cancel,
+            move |_| {
+                assert!(
+                    saw_finished_in_cp.load(Ordering::SeqCst),
+                    "apply_compact_summary must wait for managed tasks before building child checkpoint"
+                );
+                None
+            },
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut fut)
+                .await
+                .is_err(),
+            "apply_compact_summary must wait for abandoned managed tasks before handoff"
+        );
+        release.notify_one();
+        fut.await.unwrap()
+    };
+    let compacted_disk = store.load(&compact.active_id).unwrap();
+    assert!(
+        compacted_disk.session.usage.total_tokens > before_compact_tokens,
+        "compacted session should include settled abandoned subagent usage: before={before_compact_tokens}, after={}",
+        compacted_disk.session.usage.total_tokens
+    );
+
+    // 3. reset_for_new must wait for an abandoned managed task BEFORE reload/checkpoint/create/SessionEnd,
+    //    and cancelling while waiting must abort cleanly without creating a new session on disk.
+    let before_cancel_reset_sessions = store.list().unwrap().0.len();
+    spawn_abandoned_subagent(
+        rt.tools.clone(),
+        ctx.clone(),
+        stop_gate.clone(),
+        entered.clone(),
+        child_finished.clone(),
+        "reset-cancel-in-flight",
+    )
+    .await;
+    {
+        let (reset_cancel_src, reset_cancel) = CancelSource::new();
+        let mut fut = Box::pin(rt.reset_for_new(&reset_cancel, None, None, |_| {
+            panic!("make_checkpoint must not run when reset_for_new is cancelled during wait");
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut fut)
+                .await
+                .is_err(),
+            "reset_for_new must wait for abandoned managed tasks before cancelling"
+        );
+        reset_cancel_src.cancel();
+        release.notify_one();
+        let err = fut.await.unwrap_err();
+        assert_eq!(err, "new session cancelled");
+    }
+    assert!(!session_end_fired.load(Ordering::SeqCst));
+    assert_eq!(
+        store.list().unwrap().0.len(),
+        before_cancel_reset_sessions,
+        "cancelled reset_for_new must not leave an orphaned session file on disk"
+    );
+
+    let before_reset_tokens = rt.tracker.cumulative().total_tokens;
+    spawn_abandoned_subagent(
+        rt.tools.clone(),
+        ctx.clone(),
+        stop_gate.clone(),
+        entered.clone(),
+        child_finished.clone(),
+        "reset-in-flight",
+    )
+    .await;
+    {
+        let saw_finished_in_cp = child_finished.clone();
+        let mut fut = Box::pin(rt.reset_for_new(&cancel, None, None, move |_| {
+            assert!(
+                saw_finished_in_cp.load(Ordering::SeqCst),
+                "reset_for_new must wait for managed tasks before building new checkpoint"
+            );
+            None
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut fut)
+                .await
+                .is_err(),
+            "reset_for_new must wait for abandoned managed tasks before SessionEnd"
+        );
+        assert!(
+            !session_end_fired.load(Ordering::SeqCst),
+            "SessionEnd hook must not fire before managed tasks settle"
+        );
+        release.notify_one();
+        let _ = fut.await.unwrap();
+    }
+    assert!(session_end_fired.load(Ordering::SeqCst));
+    assert!(
+        session_end_saw_child_finished.load(Ordering::SeqCst),
+        "SessionEnd hook must observe managed tasks already settled"
+    );
+    let recorded_usage = session_end_usages.lock().unwrap()[0];
+    assert!(
+        recorded_usage.total_tokens > before_reset_tokens,
+        "SessionEnd event must observe settled abandoned subagent usage: before={before_reset_tokens}, recorded={}",
+        recorded_usage.total_tokens
+    );
+
+    let _ = rt.shutdown().await;
 }

@@ -1,6 +1,8 @@
 use super::args::Flags;
 use arbitrate_agent::Lane;
+use arbitrate_agent::subagent::Routes;
 use arbitrate_core::config::{self, Config, EnvLookup};
+use arbitrate_core::pricing::{MODEL_GLM_53, MODEL_OPENCODE_V41_FLASH, MODEL_V41_FLASH};
 use arbitrate_llm::{
     AnthropicProvider, CompatibleProvider, GeminiProvider, OpenAiProvider,
     transport::{DEFAULT_REQUEST_TIMEOUT, TransportClient},
@@ -28,18 +30,30 @@ struct Route<'a> {
 }
 
 fn resolve<'a>(flags: &'a Flags, cfg: &'a Config, env: EnvLookup<'_>) -> Result<Route<'a>, String> {
-    let key_for = |name| config::key_for_with(cfg, name, env);
     let name = if !flags.provider.is_empty() {
         flags.provider.as_str()
-    } else if let Some(name) = AUTOMATIC.into_iter().find(|name| !key_for(name).is_empty()) {
+    } else if let Some(name) = AUTOMATIC
+        .into_iter()
+        .find(|name| !config::key_for_with(cfg, name, env).is_empty())
+    {
         name
     } else if !cfg.default_provider.is_empty() {
         &cfg.default_provider
     } else {
         "deepseek"
     };
+    resolve_named(name, flags, cfg, env)
+}
+
+fn resolve_named<'a>(
+    name: &'a str,
+    flags: &'a Flags,
+    cfg: &Config,
+    env: EnvLookup<'_>,
+) -> Result<Route<'a>, String> {
+    let key_for = |name| config::key_for_with(cfg, name, env);
     let (label, model, default) = match name {
-        "deepseek" => ("", "deepseek-flash", arbitrate_deepseek::DEFAULT_BASE_URL),
+        "deepseek" => ("", MODEL_V41_FLASH, arbitrate_deepseek::DEFAULT_BASE_URL),
         "anthropic" => (
             "Anthropic",
             "claude-sonnet-4-20250514",
@@ -55,8 +69,8 @@ fn resolve<'a>(flags: &'a Flags, cfg: &'a Config, env: EnvLookup<'_>) -> Result<
             "gemini-2.0-flash",
             arbitrate_llm::DEFAULT_GEMINI_BASE_URL,
         ),
-        "glm" => ("GLM", "glm-5.3", GLM),
-        "opencode" => ("OpenCode", "deepseek-v4.1-flash", OPENCODE),
+        "glm" => ("GLM", MODEL_GLM_53, GLM),
+        "opencode" => ("OpenCode", MODEL_OPENCODE_V41_FLASH, OPENCODE),
         "compatible" => {
             if flags.base_url.is_empty() {
                 return Err("--base-url is required for --provider=compatible".into());
@@ -110,13 +124,43 @@ pub fn build(
     env: EnvLookup<'_>,
     endpoint: Option<Url>,
 ) -> Result<BuiltProvider, String> {
+    build_route(resolve(flags, cfg, env)?, endpoint)
+}
+
+/// Builds the available child lanes from their own named configurations.
+pub fn subagent_routes(
+    flags: &Flags,
+    cfg: &Config,
+    env: EnvLookup<'_>,
+    parent: &Lane,
+    endpoint: Option<Url>,
+) -> Routes {
+    let named = |name| {
+        let route = resolve_named(name, flags, cfg, env).ok()?;
+        let has_endpoint = matches!(name, "glm" | "opencode")
+            && (!flags.base_url.is_empty()
+                || !config::base_url_for_with(cfg, name, env).is_empty());
+        let endpoint = if has_endpoint { None } else { endpoint.clone() };
+        build_route(route, endpoint).ok().map(|built| built.lane)
+    };
+    Routes {
+        deepseek: match parent {
+            Lane::DeepSeek(_) => Some(parent.clone()),
+            Lane::Provider(_) => named("deepseek"),
+        },
+        glm: named("glm"),
+        opencode: named("opencode"),
+    }
+}
+
+fn build_route(route: Route<'_>, endpoint: Option<Url>) -> Result<BuiltProvider, String> {
     let Route {
         name,
         key,
         url,
         model,
         label,
-    } = resolve(flags, cfg, env)?;
+    } = route;
     let proxy = endpoint.is_none();
     let target = Url::parse(&url).map_err(|_| "invalid provider endpoint")?;
     if !matches!(target.scheme(), "http" | "https")
@@ -236,5 +280,109 @@ mod tests {
             };
             assert!(!err.contains(secret), "secret leaked in error: {err}");
         }
+    }
+
+    #[test]
+    fn named_children_reuse_the_direct_client_and_omit_an_invalid_lane() {
+        let flags = Flags::parse(&[]).unwrap();
+        let cfg = Config::default();
+        let configured = |key: &str| match key {
+            "GLM_API_KEY" => Some("glm-fixture".into()),
+            "GLM_BASE_URL" => Some("https://user:fixture-password@example.invalid/chat".into()),
+            "OPENAI_API_KEY" => Some("unrelated-fixture".into()),
+            _ => None,
+        };
+        let direct = Arc::new(arbitrate_deepseek::Client::new("deepseek-fixture".into()).unwrap());
+        let routes = subagent_routes(
+            &flags,
+            &cfg,
+            &configured,
+            &Lane::DeepSeek(direct.clone()),
+            None,
+        );
+        let Some(Lane::DeepSeek(reused)) = routes.deepseek else {
+            panic!("missing inherited DeepSeek route");
+        };
+        assert!(Arc::ptr_eq(&direct, &reused));
+        assert!(routes.glm.is_none());
+        assert!(routes.opencode.is_none());
+    }
+
+    #[test]
+    fn a_configured_parent_endpoint_does_not_become_the_child_fallback() {
+        let mut flags = Flags::parse(&[]).unwrap();
+        let mut cfg = Config::default();
+        for (parent, child, child_default) in
+            [("glm", "opencode", OPENCODE), ("opencode", "glm", GLM)]
+        {
+            cfg.providers.clear();
+            flags.provider = parent.into();
+            config::set_key(&mut cfg, parent, "parent-fixture");
+            config::set_key(&mut cfg, child, "child-fixture");
+            cfg.providers.get_mut(parent).unwrap().base_url =
+                "http://fixture.invalid/parent".into();
+            assert_eq!(
+                resolve(&flags, &cfg, &|_| None).unwrap().url,
+                "http://fixture.invalid/parent"
+            );
+            assert_eq!(
+                resolve_named(child, &flags, &cfg, &|_| None).unwrap().url,
+                child_default
+            );
+        }
+    }
+
+    #[test]
+    fn provider_parent_builds_deepseek_child_with_injected_endpoint_only_with_deepseek_key() {
+        let mut parent_flags = Flags::parse(&[]).unwrap();
+        parent_flags.provider = "openai".into();
+        let cfg = Config {
+            default_provider: "openai".into(),
+            ..Default::default()
+        };
+        let without_deepseek = |key: &str| match key {
+            "OPENAI_API_KEY" => Some("openai-fixture".into()),
+            "GLM_API_KEY" => Some("glm-fixture".into()),
+            _ => None,
+        };
+        let parent = build(&parent_flags, &cfg, &without_deepseek, None)
+            .unwrap()
+            .lane;
+        assert!(matches!(parent, Lane::Provider(_)));
+
+        let flags = Flags::parse(&[]).unwrap();
+        let injected = Url::parse("http://127.0.0.1:18080").unwrap();
+        let routes_without_ds = subagent_routes(
+            &flags,
+            &cfg,
+            &without_deepseek,
+            &parent,
+            Some(injected.clone()),
+        );
+        assert!(routes_without_ds.deepseek.is_none());
+        assert!(routes_without_ds.glm.is_some());
+        assert!(routes_without_ds.opencode.is_none());
+
+        let with_deepseek = |key: &str| match key {
+            "DEEPSEEK_API_KEY" => Some("deepseek-fixture".into()),
+            "OPENAI_API_KEY" => Some("openai-fixture".into()),
+            _ => None,
+        };
+        let routes_with_ds = subagent_routes(&flags, &cfg, &with_deepseek, &parent, Some(injected));
+        assert!(matches!(routes_with_ds.deepseek, Some(Lane::DeepSeek(_))));
+        assert!(routes_with_ds.glm.is_none());
+        assert!(routes_with_ds.opencode.is_none());
+
+        // An injected endpoint rejected by DeepSeek client construction drops the child lane,
+        // confirming the injected endpoint is passed through rather than falling back to default.
+        let rejected_endpoint = Url::parse("http://user:pass@127.0.0.1:18080").unwrap();
+        let routes_rejected = subagent_routes(
+            &flags,
+            &cfg,
+            &with_deepseek,
+            &parent,
+            Some(rejected_endpoint),
+        );
+        assert!(routes_rejected.deepseek.is_none());
     }
 }

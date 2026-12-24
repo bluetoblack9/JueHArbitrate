@@ -42,6 +42,8 @@ pub struct Turn {
     pub tool_calls: usize,
 }
 pub trait TurnSink: Send + Sync {
+    /// Preserve transport deadlines separately from the user-facing error string.
+    fn timed_out(&self) {}
     fn commit(&self, turn: Turn) -> Result<(), String>;
     fn prediction(&self, _text: &str) -> Result<(), String> {
         Ok(())
@@ -232,6 +234,7 @@ pub struct Agent {
     shared: Arc<Shared>,
     checkpoint_slot: Option<CheckpointSlot>,
     live_model: Option<Arc<RwLock<String>>>,
+    pub(crate) child_lane: Option<Arc<RwLock<crate::subagent::LiveLane>>>,
 }
 impl Agent {
     /// Returns a lock-free handle for cancellation, turn version reads, and idle waits.
@@ -322,6 +325,7 @@ impl Agent {
             shared,
             checkpoint_slot: None,
             live_model: None,
+            child_lane: None,
         }
     }
     pub(crate) fn set_checkpoint_slot(&mut self, slot: CheckpointSlot) {
@@ -440,7 +444,13 @@ impl Agent {
         self.idle()?;
         self.cfg.effort = value.into();
         self.cfg.sync_settings();
+        self.update_child_lane();
         Ok(())
+    }
+    pub(crate) fn update_child_lane(&self) {
+        if let Some(live) = &self.child_lane {
+            *live.write().unwrap() = (&self.cfg).into();
+        }
     }
     pub fn set_model(&mut self, model: &str) -> Result<(), String> {
         self.set_lane(self.cfg.lane.clone(), model)
@@ -450,6 +460,7 @@ impl Agent {
         self.cfg.lane = lane;
         self.cfg.model = model.into();
         self.cfg.sync_settings();
+        self.update_child_lane();
         if let Some(slot) = &self.live_model {
             *slot.write().unwrap() = self.cfg.model.clone();
         }

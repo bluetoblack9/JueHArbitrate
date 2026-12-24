@@ -4,7 +4,13 @@
 //! 无热重载：会话启动时加载一次。
 
 use crate::frontmatter;
+use crate::{
+    config::Config,
+    paths::{Paths, ROOT_DIR_NAME},
+};
 use std::collections::BTreeMap;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// 定义来源标签。Config = 内置克隆携带 config agents 段路由覆盖。
@@ -82,6 +88,26 @@ const LEGAL_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 /// 任何失败都是错误——半解析产物绝不进 Set。未知 frontmatter 键容忍丢弃。
 pub fn parse(data: &[u8], file_stem: &str, source: &str) -> Result<Definition, ParseError> {
     let fm = frontmatter::split(data).map_err(|e| ParseError(e.to_string()))?;
+    if fm
+        .scalars
+        .get("tools")
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        return Err(ParseError("tools: expected a list or empty value".into()));
+    }
+    for key in [
+        "name",
+        "description",
+        "provider",
+        "model",
+        "effort",
+        "workflow",
+        "max_turns",
+    ] {
+        if fm.lists.contains_key(key) {
+            return Err(ParseError(format!("{key}: expected a scalar")));
+        }
+    }
     let get = |k: &str| fm.scalars.get(k).cloned().unwrap_or_default();
     let mut def = Definition {
         name: get("name"),
@@ -280,20 +306,56 @@ pub struct LoadStats {
 /// 四层级联：project .arbitrate/agents > 用户 agents > config 覆盖 > 内置。
 /// 无失败路径（目录读错误计入 stats.errors）。只读：不创建任何目录。
 pub fn load(opts: &LoadOptions) -> (Set, LoadStats) {
-    let mut stats = LoadStats::default();
-    let project_dir = opts
-        .project_dir
+    let user_agents_dir = opts
+        .user_agents_dir
         .clone()
-        .unwrap_or_else(|| PathBuf::from("."));
-    let user_agents_dir = match &opts.user_agents_dir {
-        Some(p) => Some(p.clone()),
-        None => crate::paths::Paths::resolve().ok().map(|p| p.user_agents()),
-    };
+        .or_else(|| Paths::resolve().ok().map(|paths| paths.user_agents()));
+    load_scopes(
+        opts.project_dir.as_deref().unwrap_or(Path::new(".")),
+        user_agents_dir.as_deref(),
+        &opts.config_agents,
+    )
+}
+
+/// Shared session and CLI loader. An unavailable user root disables both user layers.
+pub fn load_for_project(
+    project_dir: &Path,
+    paths: Option<&Paths>,
+    cfg: Option<&Config>,
+) -> (Set, LoadStats) {
+    let user_agents = paths.map(Paths::user_agents);
+    let config_agents = paths.and(cfg).map_or_else(BTreeMap::new, |cfg| {
+        cfg.agents
+            .iter()
+            .map(|(name, agent)| {
+                (
+                    name.clone(),
+                    RouteOverride {
+                        provider: agent.provider.clone(),
+                        model: agent.model.clone(),
+                        effort: agent.effort.clone(),
+                        max_turns: agent.max_turns,
+                    },
+                )
+            })
+            .collect()
+    });
+    load_scopes(project_dir, user_agents.as_deref(), &config_agents)
+}
+
+fn load_scopes(
+    project_dir: &Path,
+    user_agents_dir: Option<&Path>,
+    config_agents: &BTreeMap<String, RouteOverride>,
+) -> (Set, LoadStats) {
+    let mut stats = LoadStats::default();
     let mut set = Set::default();
 
-    let project_agents = project_dir.join(".arbitrate").join("agents");
+    let project_state = project_dir.join(ROOT_DIR_NAME);
+    let project_agents = project_state.join("agents");
     let (n, errs) = load_from_dir(
         &mut set,
+        Some(&project_state),
         &project_agents,
         "project .arbitrate",
         Origin::Project,
@@ -302,12 +364,12 @@ pub fn load(opts: &LoadOptions) -> (Set, LoadStats) {
     stats.errors.extend(errs);
 
     if let Some(dir) = user_agents_dir {
-        let (n, errs) = load_from_dir(&mut set, &dir, "user ~/.arbitrate", Origin::User);
+        let (n, errs) = load_from_dir(&mut set, None, dir, "user ~/.arbitrate", Origin::User);
         stats.by_source.insert("user ~/.arbitrate".to_string(), n);
         stats.errors.extend(errs);
     }
 
-    let applied = apply_config_overrides(&mut set, &opts.config_agents, &mut stats);
+    let applied = apply_config_overrides(&mut set, config_agents, &mut stats);
     stats.by_source.insert("config agents".to_string(), applied);
 
     let mut builtin_added = 0;
@@ -323,10 +385,23 @@ pub fn load(opts: &LoadOptions) -> (Set, LoadStats) {
 }
 
 /// 读一个作用域目录。缺失 = 常态（不报错、不创建）。文件名排序保证同目录冲突确定性。
-fn load_from_dir(set: &mut Set, dir: &Path, label: &str, origin: Origin) -> (usize, Vec<String>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (0, Vec::new()),
+fn load_from_dir(
+    set: &mut Set,
+    parent: Option<&Path>,
+    dir: &Path,
+    label: &str,
+    origin: Origin,
+) -> (usize, Vec<String>) {
+    let scanned = (|| {
+        if let Some(parent) = parent {
+            check_directory(parent)?;
+        }
+        check_directory(dir)?;
+        Ok::<_, io::Error>((fs::canonicalize(dir)?, fs::read_dir(dir)?))
+    })();
+    let (canonical_dir, directory_entries) = match scanned {
+        Ok(value) => value,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (0, Vec::new()),
         Err(e) => {
             return (
                 0,
@@ -334,17 +409,24 @@ fn load_from_dir(set: &mut Set, dir: &Path, label: &str, origin: Origin) -> (usi
             );
         }
     };
-    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
-    entries.sort_by_key(|e| e.file_name());
     let mut added = 0;
     let mut errs = Vec::new();
+    let mut entries = Vec::new();
+    for entry in directory_entries {
+        match entry {
+            Ok(entry) => entries.push(entry),
+            Err(error) => errs.push(format!("agents: read {} ({label}): {error}", dir.display())),
+        }
+    }
+    errs.sort();
+    entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let name = e.file_name();
         let name = name.to_string_lossy();
         if name.starts_with('.') {
             continue;
         }
-        let path = dir.join(&*name);
+        let path = e.path();
         if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             errs.push(format!(
                 "agents: {}: subdirectory ignored (agent types are single .md files)",
@@ -355,7 +437,7 @@ fn load_from_dir(set: &mut Set, dir: &Path, label: &str, origin: Origin) -> (usi
         let Some(stem) = name.strip_suffix(".md") else {
             continue;
         };
-        let data = match std::fs::read(&path) {
+        let data = match read_definition(&path, &canonical_dir) {
             Ok(d) => d,
             Err(e) => {
                 errs.push(format!("agents: {}: {e}", path.display()));
@@ -384,6 +466,45 @@ fn load_from_dir(set: &mut Set, dir: &Path, label: &str, origin: Origin) -> (usi
         }
     }
     (added, errs)
+}
+
+fn check_directory(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() && !is_link(&meta) {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{} is a link or is not an agents directory",
+            path.display()
+        )))
+    }
+}
+
+fn read_definition(path: &Path, scope: &Path) -> io::Result<Vec<u8>> {
+    let resolved = fs::canonicalize(path)?;
+    if !resolved.starts_with(scope) || resolved == scope {
+        return Err(io::Error::other(
+            "agent definition escapes its scope directory",
+        ));
+    }
+    let meta = fs::symlink_metadata(&resolved)?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err(io::Error::other("agent definition is not a regular file"));
+    }
+    fs::read(resolved)
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// config 层：内置克隆 + 路由覆盖。键排序访问（BTreeMap），插入序确定性。

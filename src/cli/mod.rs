@@ -63,8 +63,8 @@ enum Entry<'a> {
 fn entry(args: &[String]) -> Entry<'_> {
     match args.first().map_or("", String::as_str) {
         verb @ ("skill" | "memory" | "session" | "checkpoint" | "undo" | "redo" | "hooks"
-        | "worktree") => Entry::Subcommand(verb),
-        verb @ ("cron" | "agents" | "keys" | "serve") => Entry::Stub(verb),
+        | "worktree" | "agents") => Entry::Subcommand(verb),
+        verb @ ("cron" | "keys" | "serve") => Entry::Stub(verb),
         _ if help::help_requested(args) => Entry::Help,
         _ => Entry::Flags(Flags::parse(args).map(Box::new)),
     }
