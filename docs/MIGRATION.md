@@ -64,7 +64,7 @@
 | 子计划 | 主要 Rust 落点 | 状态 |
 | --- | --- | --- |
 | [Plan 1 工作树](superpowers/plans/2026-12-22-m4-plan1-worktree.md) | `arbitrate-core` 项目路径、`arbitrate-state` 归属记录与租约、`arbitrate-tools` 工作树管理与工具、`arbitrate-agent` 会话装配、根 CLI、TUI 工作树面板 | **已签收（PR #28，合并 SHA `68bd140`）** · [行为覆盖](superpowers/plans/2026-12-22-m4-plan1-worktree.md#3-行为覆盖记录) · [代码评审](reviews/m4-plan1-worktree-code-review.md) · [归档](archive/m4-plan1-worktree/README.md) |
-| [Plan 2 代理定义与前台运行](superpowers/plans/2026-12-23-m4-plan2-foreground-agents.md) | `arbitrate-core` 类型注册表、`arbitrate-state` 定义管理与子会话记录、`arbitrate-tools`、`arbitrate-agent`、根 CLI | 待开工 · [计划评审](superpowers/plans/2026-12-23-m4-plan2-foreground-agents.md#review-status) |
+| [Plan 2 代理定义与前台运行](superpowers/plans/2026-12-23-m4-plan2-foreground-agents.md) | `arbitrate-core` 类型注册表、`arbitrate-state` 定义管理与子会话记录、`arbitrate-tools`、`arbitrate-agent`、根 CLI | **CI 已通过（待合并，实现 SHA `cf93b0e`）** · [行为覆盖](superpowers/plans/2026-12-23-m4-plan2-foreground-agents.md#3-行为覆盖记录) · [代码评审](reviews/m4-plan2-foreground-agents-code-review.md) · [归档](archive/m4-plan2-foreground-agents/README.md) |
 | Plan 3 后台、续作与交互 | `arbitrate-agent`、`arbitrate-tools`、根 CLI、TUI 子代理面板 | 待编写 |
 | Plan 4 目标循环与无人值守 | `arbitrate-agent`、根 CLI、TUI 目标控制 | 待编写 |
 | Plan 5 调度与执行 | `arbitrate-tools` 调度、记录与唤醒工具 | 待编写 |

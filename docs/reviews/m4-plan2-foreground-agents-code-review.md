@@ -1,6 +1,6 @@
 # M4 Plan 2 代理定义与前台运行代码评审
 
-- **状态**：已通过（本地代码评审通过，三平台原生 CI 待执行）
+- **状态**：已通过（本地代码评审通过；实现提交 `cf93b0e` 三平台原生 CI Run `51551462032` 全部通过）
 - **目标计划及冻结基线**：[执行计划](../superpowers/plans/2026-12-23-m4-plan2-foreground-agents.md)正文第 1–113 行，SHA-256 为 `bdebd3a0db1aa9f6856cb1c22e1f5f6a27efed466561b737c6489a6a543f8499`（复算时将已勾选项还原为未勾选、§3 最后一列还原为“待实施”；本次代码评审未修改冻结计划正文及计划评审状态）。[阶段规划](../plans/m4-orchestration.md)与计划基线已核对。
 - **实施前基线及当前代码基线**：实施前基线为 `68bd140f14c67627facf3401d2f668cffc16bd82`；初次完整评审前内容摘要为 `30ada44fb260b6613d89902d219c50d0d0c2dc8ea4361b42484439b6a7ddb042`（修复 C01–C02 后为 `601fe22dc2baf05aba0690de21cd3f5ffbecc0f5b9679fa41d8eaf3ca5ef0ec4`）；本次独立全量复评后最终本地验收内容摘要为 `f574ca38e00e92f63171178743b2ff7a68e2d2507c8620a3368ba9521744ad17`（按下方命令覆盖所有已跟踪修改及新增源码、测试与契约文档，评审记录自身不计入）。
 - **本次阶段**：完整评审（独立全量复评）
@@ -41,4 +41,4 @@
 | 全工作区门禁（未改动 crate 复用） | `cargo test --workspace --locked -- -q`（于基线 `30ada44f...` 执行 **1,864 passed; 0 failed; 8 ignored**；本轮仅改动 `arbitrate-agent` 与 `tests/cli_session_nosave.rs`，受影响套件已全量复验，最终全工作区三平台原生 CI 将随本次推送执行） | 通过（退出 0，新增 2 项回归用例全过） |
 
 - **本地代码评审结论**：**通过**（无未解决 P0/P1）。
-- **待完成的集成与签收事项**：推送分支运行 Linux/macOS/Windows 三平台原生 CI，全部通过后更新 `docs/MIGRATION.md` §3、归档 `docs/archive/m4-plan2-foreground-agents/README.md` 并创建指向 `main` 的 PR。
+- **三平台原生 CI 与归档状态**：实现提交 `cf93b0e1e50cfd346a6805c890ef0b52ccf2f449`（修复首次推送 `07361c2` 在 Windows Clippy 中报出的 `crates/arbitrate-state/src/subagents.rs` `unused_mut` 告警）已通过 GitHub Actions Run `51551462032` 的 Linux（`159324302124`）、macOS（`159324302593`）与 Windows（`159324302605`）三平台原生全量 CI，归档见 [archive/m4-plan2-foreground-agents/README.md](../archive/m4-plan2-foreground-agents/README.md)。
