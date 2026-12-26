@@ -798,8 +798,11 @@ fn agents_commands_render_tables_overrides_and_custom_types_hint_in_real_host() 
         );
     }
     let unwrapped_all: String = screen_all.lines().collect();
+    let user_override = std::path::Path::new("home")
+        .join("agents")
+        .join("reviewer.md");
     assert!(
-        unwrapped_all.contains("home/agents/reviewer.md"),
+        unwrapped_all.contains(user_override.to_str().unwrap()),
         "expected shadowed user path in:\n{screen_all}"
     );
     assert!(server.requests.lock().unwrap().is_empty());

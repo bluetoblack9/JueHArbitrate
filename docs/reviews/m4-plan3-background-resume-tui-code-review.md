@@ -65,3 +65,8 @@
 - macOS arm64，Rust 1.90.0。定向检查通过，包括 core 缓存 33 项、state 会话 25 项与子代理 39 项、agent 后台管理单测 19 项、会话专项 3 项及 CLI 宿主唤醒测试。初次 state 两个跨进程辅助程序就绪超时，原超时与断言未调整，定向复测及全工作区均通过。
 - `cargo fmt --check --all`、`git diff --check`、`cargo clippy --workspace --locked -- -D warnings`、`cargo test --locked --all-features --test dependency_graph -- -q`（9 项）均退出 0。`cargo test --workspace --locked -- -q` 一次完整通过，含默认依赖图和计划专项目标，1,938 项通过，0 失败，8 项忽略（不重复累计 14 次辅助进程结果）。
 - 独立完整评审 2/3，未解决 P0/P1 为零。无新增延后项。未修改 CI 配置、依赖、冻结资产、旧数据边界或 M3 手测安排。实现提交的三平台原生验证与 PR 检查另行跟踪。
+
+### 三平台 CI 定向修正
+
+- M4-3-C12（P1）。实现 `a7e1e4b` 的推送运行 `51952707457` 中 Linux、macOS 通过，Windows 的 `cli_tui` 在 `reviewer overrides` 路径断言处失败。实际输出为 Windows 原生分隔符。改用 `Path::join` 逐段构造相同的预期后缀，继续核对用户级定义路径和覆盖提示。
+- 仅此集成测试的期望路径构造有变。macOS 重跑完整 `cargo test --locked --test cli_tui -- -q` 14/14 通过，格式与差异检查通过。产品代码、其余测试、工具链和配置无变化，沿用上轮其余本地证据。修正后的实现校验值为 `9030bd4b2cebfa3982fd5eaf6c76e3a8875f11191bb40333ffb8f58d3ad25a7f`，最终原生结果见归档。
