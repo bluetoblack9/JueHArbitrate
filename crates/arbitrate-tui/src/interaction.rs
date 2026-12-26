@@ -40,6 +40,7 @@ enum Pending {
     Preview,
     ReviewMenu,
     Worktrees,
+    Agents,
     Review,
     Save,
     Upgrade,
@@ -127,6 +128,7 @@ impl Interaction {
                     | Pending::Review
                     | Pending::ReviewMenu
                     | Pending::Worktrees
+                    | Pending::Agents
             ) {
                 cancel.push(Effect::CancelCommand(*id));
                 false
@@ -451,6 +453,7 @@ impl Model {
             Request::DistillSkills { preview: true } => Pending::Preview,
             Request::Review(_) => Pending::Review,
             Request::Worktrees => Pending::Worktrees,
+            Request::Agents(_) => Pending::Agents,
             Request::Save(_) => Pending::Save,
             Request::Upgrade(_) => Pending::Upgrade,
             Request::Setup { .. } | Request::Language(_) | Request::RefreshModels => {
@@ -463,9 +466,9 @@ impl Model {
         } else {
             vec![]
         };
-        if matches!(pending, Pending::Worktrees) {
+        if matches!(pending, Pending::Worktrees | Pending::Agents) {
             self.ui.jobs.retain(|id, job| {
-                if *job == Pending::Worktrees {
+                if *job == pending {
                     effects.push(Effect::CancelCommand(*id));
                     false
                 } else {
@@ -699,7 +702,31 @@ impl Model {
             },
             "/goal" if args.is_empty() || args == "clear" => notice("no active goal"),
             "/worktrees" => self.request(Request::Worktrees),
-            "/goal" | "/agents" => notice(format!("{name} unavailable until M4")),
+            "/agents" => {
+                let mut show_all = false;
+                let mut query = None;
+                for tok in args.split_whitespace() {
+                    match tok {
+                        "--all" | "-a" => show_all = true,
+                        "types" => {
+                            query = Some(crate::ports::AgentsQuery::Types);
+                            break;
+                        }
+                        other => {
+                            return error(format!(
+                                "/agents: unknown arg {other} (only --all / -a / types)"
+                            ));
+                        }
+                    }
+                }
+                let query = query.unwrap_or(if show_all {
+                    crate::ports::AgentsQuery::All
+                } else {
+                    crate::ports::AgentsQuery::Session
+                });
+                self.request(Request::Agents(query))
+            }
+            "/goal" => notice(format!("{name} unavailable until M4")),
             "/upgrade" => {
                 if self.ui.jobs.values().any(|p| *p == Pending::Upgrade) {
                     return notice("upgrade already in progress");

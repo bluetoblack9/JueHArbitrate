@@ -9,10 +9,10 @@ use arbitrate_core::types::{FilePart, ImagePart, Message, Usage};
 use arbitrate_tools::cancel::{CancelSignal, CancelSource};
 use arbitrate_tui::elm::{AppModel, CoreEffect, CoreMsg};
 use arbitrate_tui::ports::{
-    AgentHandle, BoxFuture, CapturedOutput, CheckCacheEntry, CronBadgeProvider, GoalPanelProvider,
-    M4Slots, PredictionToken, ReleaseInfo, SessionNotifier, SubagentPanelProvider,
-    SubcommandRunner, TuiOptions, UpgradeError, UpgradeOutcome, UpgradeRunOpts, UpgradeService,
-    WorktreePanelProvider, WorktreeRow,
+    AgentHandle, AgentsPanelView, AgentsQuery, BoxFuture, CapturedOutput, CheckCacheEntry,
+    CronBadgeProvider, GoalPanelProvider, M4Slots, PredictionToken, ReleaseInfo, SessionNotifier,
+    SubagentNoticePreview, SubagentPanelProvider, SubcommandRunner, TuiOptions, UpgradeError,
+    UpgradeOutcome, UpgradeRunOpts, UpgradeService, WorktreePanelProvider, WorktreeRow,
 };
 use arbitrate_tui::test_driver::TestHarness;
 use crossterm::event::{KeyCode, KeyEvent};
@@ -219,11 +219,36 @@ impl GoalPanelProvider for StubGoal {
 
 struct StubSubagents;
 impl SubagentPanelProvider for StubSubagents {
-    fn active_count(&self) -> usize {
-        2
+    fn badge_counts(&self) -> (usize, usize) {
+        (2, 1)
     }
-    fn render_panel(&self, include_all: bool) -> String {
-        format!("agents(all={include_all})")
+    fn latest_pending_notice(&self) -> Option<SubagentNoticePreview> {
+        Some(SubagentNoticePreview {
+            sub_sid: "20261224-000000-0123456789abcdef".into(),
+            status: "completed".into(),
+            description: "audit".into(),
+        })
+    }
+    fn query_panel(
+        &self,
+        query: AgentsQuery,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<AgentsPanelView, String>> {
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            match query {
+                AgentsQuery::Types => Ok(AgentsPanelView::Types { rows: vec![] }),
+                AgentsQuery::Session | AgentsQuery::All => Ok(AgentsPanelView::Rows {
+                    show_all: matches!(query, AgentsQuery::All),
+                    current_sid: "20261224-000000-fedcba9876543210".into(),
+                    rows: vec![],
+                    project_total: 0,
+                    custom_types_count: 0,
+                }),
+            }
+        })
     }
 }
 
@@ -414,7 +439,27 @@ async fn ports_m4_slots_default_none_and_traits_are_object_safe() {
             .as_deref(),
         Some("GOAL")
     );
-    assert_eq!(opts.m4_slots.subagents.as_ref().unwrap().active_count(), 2);
+    let subagents = opts.m4_slots.subagents.as_ref().unwrap();
+    assert_eq!(subagents.badge_counts(), (2, 1));
+    assert_eq!(
+        subagents.latest_pending_notice().unwrap().status,
+        "completed"
+    );
+    let (sub_cancel, sub_signal) = CancelSource::new();
+    assert!(matches!(
+        subagents
+            .query_panel(AgentsQuery::All, sub_signal.clone())
+            .await
+            .unwrap(),
+        AgentsPanelView::Rows { show_all: true, .. }
+    ));
+    sub_cancel.cancel();
+    assert!(
+        subagents
+            .query_panel(AgentsQuery::Session, sub_signal)
+            .await
+            .is_err()
+    );
     let worktrees = opts.m4_slots.worktrees.as_ref().unwrap();
     assert_eq!(worktrees.active_count(), 1);
     let (cancel, signal) = CancelSource::new();

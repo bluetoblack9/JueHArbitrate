@@ -215,7 +215,13 @@ fn every_command_spelling_dispatches_locally_from_idle_and_streaming_input() {
                         }
                         "/worktrees" => matches!(fx, [Effect::Command(_, Request::Worktrees)]),
                         "/agents" => {
-                            matches!(fx, [Effect::Commit(Block::Notice(message))] if message.contains(name) && message.contains("M4"))
+                            matches!(
+                                fx,
+                                [Effect::Command(
+                                    _,
+                                    Request::Agents(arbitrate_tui::ports::AgentsQuery::Session)
+                                )]
+                            )
                         }
                         _ => panic!("missing dispatch expectation for {name}"),
                     }
@@ -523,4 +529,126 @@ fn worktrees_discards_a_replaced_panel_result() {
         h.send(Msg::CommandDone(*new, result("current"))).as_slice(),
         [Effect::Commit(Block::Notice(message))] if message == "current"
     ));
+}
+
+#[test]
+fn agents_command_parses_flags_and_rejects_unknown_args() {
+    use arbitrate_tui::ports::AgentsQuery;
+
+    for streaming in [false, true] {
+        for (input, expected) in [
+            ("/agents", AgentsQuery::Session),
+            ("/agents --all", AgentsQuery::All),
+            ("/agents -a", AgentsQuery::All),
+            ("/agents types", AgentsQuery::Types),
+            ("/agents --all types", AgentsQuery::Types),
+            ("/agents -a types", AgentsQuery::Types),
+        ] {
+            let mut h = product(streaming);
+            let effects = submit(&mut h, input);
+            assert!(
+                matches!(
+                    effects.as_slice(),
+                    [Effect::Command(_, CommandRequest::Agents(q))] if *q == expected
+                ),
+                "{input}, streaming={streaming}: {effects:?}"
+            );
+            assert_eq!(h.model().target(), Target::Chat);
+            assert_eq!(h.model().editor.text(), "");
+        }
+
+        for (input, bad_tok) in [
+            ("/agents --bogus", "--bogus"),
+            ("/agents foo bar", "foo"),
+            ("/agents --all unknown", "unknown"),
+        ] {
+            let mut h = product(streaming);
+            let effects = submit(&mut h, input);
+            let want = format!("/agents: unknown arg {bad_tok} (only --all / -a / types)");
+            assert!(
+                matches!(
+                    effects.as_slice(),
+                    [Effect::Commit(Block::Error(msg))] if msg == &want
+                ),
+                "{input}, streaming={streaming}: {effects:?}"
+            );
+            assert_eq!(h.model().target(), Target::Chat);
+            assert_eq!(h.model().editor.text(), "");
+        }
+    }
+}
+
+#[test]
+fn agents_query_cancels_on_replacement_and_expire_queries() {
+    use arbitrate_tui::ports::{AgentsQuery, CommandResult};
+
+    // Replacement: issuing /agents while a previous /agents query is pending cancels the old one.
+    let mut h = product(true);
+    let first = submit(&mut h, "/agents");
+    let [Effect::Command(old, CommandRequest::Agents(AgentsQuery::Session))] = first.as_slice()
+    else {
+        panic!("first /agents query did not start: {first:?}");
+    };
+    let replaced = submit(&mut h, "/agents --all");
+    let [
+        Effect::CancelCommand(cancelled),
+        Effect::Command(new, CommandRequest::Agents(AgentsQuery::All)),
+    ] = replaced.as_slice()
+    else {
+        panic!("replacement did not cancel old /agents query: {replaced:?}");
+    };
+    assert_eq!(cancelled, old);
+    let ok_notice = |msg: &str| Ok(CommandResult::Blocks(vec![Block::Notice(msg.into())]));
+    assert!(
+        h.send(Msg::CommandDone(*old, ok_notice("stale")))
+            .is_empty()
+    );
+    assert!(matches!(
+        h.send(Msg::CommandDone(*new, ok_notice("fresh"))).as_slice(),
+        [Effect::Commit(Block::Notice(msg))] if msg == "fresh"
+    ));
+
+    // expire_queries() on sending a user prompt cancels dangling Pending::Agents.
+    let mut h = product(false);
+    let first = submit(&mut h, "/agents types");
+    let [Effect::Command(agents_id, CommandRequest::Agents(AgentsQuery::Types))] = first.as_slice()
+    else {
+        panic!("expected Pending::Agents: {first:?}");
+    };
+    let send_fx = submit(&mut h, "hello");
+    assert!(
+        send_fx
+            .iter()
+            .any(|e| matches!(e, Effect::CancelCommand(id) if id == agents_id)),
+        "sending a prompt did not expire Pending::Agents: {send_fx:?}"
+    );
+    assert!(
+        h.send(Msg::CommandDone(*agents_id, ok_notice("late")))
+            .is_empty()
+    );
+
+    // expire_queries() on /branch, /compact, /clear cancels dangling Pending::Agents.
+    for session_cmd in ["/branch", "/compact", "/clear"] {
+        let mut h = product(false);
+        let first = submit(&mut h, "/agents");
+        let [Effect::Command(agents_id, CommandRequest::Agents(AgentsQuery::Session))] =
+            first.as_slice()
+        else {
+            panic!("expected Pending::Agents: {first:?}");
+        };
+        let switch_fx = submit(&mut h, session_cmd);
+        let [
+            Effect::CancelCommand(expired),
+            Effect::Command(_, CommandRequest::Session(verb)),
+        ] = switch_fx.as_slice()
+        else {
+            panic!("{session_cmd} did not expire Pending::Agents: {switch_fx:?}");
+        };
+        assert_eq!(expired, agents_id);
+        assert_eq!(*verb, session_cmd);
+        assert!(
+            h.send(Msg::CommandDone(*agents_id, ok_notice("late")))
+                .is_empty()
+        );
+    }
 }

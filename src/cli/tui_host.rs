@@ -59,6 +59,14 @@ impl Channels {
         events.batch_ask_rx = Some(rx);
         let (notices, rx) = mpsc::channel(64);
         events.notice_rx = Some(rx);
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        events.m4_wake_rx = Some(wake_rx);
+        builder.on_subagent_wake = Some(Arc::new(move || {
+            let _ = wake_tx.try_send(arbitrate_tui::elm::M4WakeEvent {
+                source: "subagent".into(),
+                summary: String::new(),
+            });
+        }));
         let notice_tx = notices.clone();
         builder.on_subagent_diagnostic = Some(Arc::new(move |line| {
             if let Err(
@@ -139,6 +147,123 @@ impl WorktreePanelProvider for Worktrees {
         })
     }
 }
+
+struct Subagents {
+    manager: Option<Arc<arbitrate_agent::subagent::Manager>>,
+    templates: arbitrate_tools::spawner::Templates,
+}
+
+impl arbitrate_tui::ports::SubagentPanelProvider for Subagents {
+    fn badge_counts(&self) -> (usize, usize) {
+        self.manager
+            .as_ref()
+            .map_or((0, 0), |m| (m.active_count(), m.pending_done_count()))
+    }
+
+    fn latest_pending_notice(&self) -> Option<arbitrate_tui::ports::SubagentNoticePreview> {
+        self.manager
+            .as_ref()
+            .and_then(|m| m.latest_pending_notice())
+            .map(|nt| arbitrate_tui::ports::SubagentNoticePreview {
+                sub_sid: nt.sub_sid,
+                status: nt.status,
+                description: nt.description,
+            })
+    }
+
+    fn query_panel(
+        &self,
+        query: arbitrate_tui::ports::AgentsQuery,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<arbitrate_tui::ports::AgentsPanelView, String>> {
+        Box::pin(async move {
+            use arbitrate_core::agenttypes::Origin;
+            use arbitrate_state::subagents::{ListFilter, Status};
+            use arbitrate_tui::ports::{AgentTypeRow, AgentsPanelView, AgentsQuery, SubagentRow};
+
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            if matches!(query, AgentsQuery::Types) {
+                let set = self.templates.definitions();
+                let rows = set
+                    .list()
+                    .into_iter()
+                    .map(|def| AgentTypeRow {
+                        name: def.name.clone(),
+                        origin: def.origin.as_str().to_owned(),
+                        provider: def.provider.clone(),
+                        model: def.model.clone(),
+                        effort: def.effort.clone(),
+                        description: def.description.clone(),
+                        shadowed: set
+                            .shadowed(&def.name)
+                            .iter()
+                            .map(|o| o.as_str().to_owned())
+                            .collect(),
+                    })
+                    .collect();
+                return Ok(AgentsPanelView::Types { rows });
+            }
+            let Some(manager) = &self.manager else {
+                return Ok(AgentsPanelView::Unavailable {
+                    message: "/agents: unavailable (--no-save or session not initialised)".into(),
+                });
+            };
+            let current_sid = manager.active_parent_id();
+            let show_all = matches!(query, AgentsQuery::All) || current_sid.is_empty();
+            let all = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err("cancelled".into()),
+                result = manager.list_project(ListFilter::default()) => result?,
+            };
+            let project_total = all.subagents.len();
+            let rows = all
+                .subagents
+                .into_iter()
+                .filter(|s| show_all || s.parent_sid == current_sid)
+                .map(|s| {
+                    let status = match s.status {
+                        Status::Active => "active",
+                        Status::Completed => "completed",
+                        Status::Failed => "failed",
+                        Status::Killed => "killed",
+                        Status::Orphaned => "orphaned",
+                        Status::Promoted => "promoted",
+                    }
+                    .to_owned();
+                    let total_tokens = s
+                        .tokens
+                        .map(|t| t.prompt.saturating_add(t.completion))
+                        .unwrap_or(0);
+                    SubagentRow {
+                        sub_sid: s.sub_sid,
+                        agent_type: s.agent_type,
+                        background: s.background,
+                        notified: s.notified,
+                        status,
+                        description: s.description,
+                        total_tokens,
+                    }
+                })
+                .collect();
+            let custom_types_count = self
+                .templates
+                .definitions()
+                .list()
+                .into_iter()
+                .filter(|d| d.origin != Origin::Builtin)
+                .count();
+            Ok(AgentsPanelView::Rows {
+                show_all,
+                current_sid,
+                rows,
+                project_total,
+                custom_types_count,
+            })
+        })
+    }
+}
 pub(super) async fn run(
     mut options: Options,
     session: SessionRuntime,
@@ -186,6 +311,8 @@ pub(super) async fn run(
         })))
     };
     let worktrees = session.worktrees.clone();
+    let subagents = session.subagents.clone();
+    let agent_templates = session.agent_templates.clone();
     let session = Arc::new(SessionHost::new(
         session,
         template,
@@ -203,6 +330,10 @@ pub(super) async fn run(
     ports.no_save = options.no_save;
     ports.m4_slots.worktrees =
         worktrees.map(|manager| Arc::new(Worktrees(manager)) as Arc<dyn WorktreePanelProvider>);
+    ports.m4_slots.subagents = Some(Arc::new(Subagents {
+        manager: subagents,
+        templates: agent_templates,
+    }));
     ports.upgrade = Some(upgrader.clone());
     let host = Arc::new(Services {
         session: session.clone(),
@@ -481,9 +612,10 @@ impl Host for Services {
                     .await
                     .map_err(describe)?
                 }
-                Request::Upgrade(_) | Request::Buffered { .. } | Request::Worktrees => {
-                    Err("invalid host request".into())
-                }
+                Request::Upgrade(_)
+                | Request::Buffered { .. }
+                | Request::Worktrees
+                | Request::Agents(_) => Err("invalid host request".into()),
             }
         })
     }
@@ -622,5 +754,216 @@ fn checkpoint(
             Ok(Response::Blocks(blocks))
         }
         _ => Err("unknown checkpoint command".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arbitrate_agent::{
+        AgentConfig, Lane,
+        hooks::{PrePromptHook, PrePromptIn},
+        session::{SessionBuilder, Storage},
+        subagent::Notifier,
+    };
+    use arbitrate_core::paths::canonical_project_root;
+    use arbitrate_llm::{ChatRequest, Provider, ProviderFuture};
+    use arbitrate_state::{
+        session::{Session, Store},
+        subagents::{Event, SubagentStore, Tokens},
+    };
+    use arbitrate_tools::{cancel::CancelSource, permission::Preference};
+    use arbitrate_tui::ports::{AgentsQuery, SubagentPanelProvider};
+    use std::fs::OpenOptions;
+    use tokio::sync::watch;
+
+    struct IdleProvider;
+    impl Provider for IdleProvider {
+        fn name(&self) -> &str {
+            "idle"
+        }
+        fn chat_stream<'a>(
+            &'a self,
+            _: &'a ChatRequest,
+            _: watch::Receiver<bool>,
+        ) -> ProviderFuture<'a> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn installed_channels_coalesce_manager_backfill_and_wake_on_delivery() {
+        struct Warnings;
+        impl CheckpointSink for Warnings {
+            fn warn(&self, message: &str) {
+                panic!("unexpected warning: {message}");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = canonical_project_root(dir.path()).unwrap();
+        let paths = Paths::from_root(cwd.join("home"));
+        let store = Store::at(paths.sessions()).unwrap();
+        let session = Session::new("model", "", "", false, false).unwrap();
+        let (_source, signal) = CancelSource::new();
+        let cfg = AgentConfig::new(Lane::Provider(Arc::new(IdleProvider)), "model");
+        let mut builder = SessionBuilder::new(&paths, &cwd, cfg, Preference::Deny, "date").unwrap();
+        let mut channels = Channels::install(&mut builder, signal.clone(), Arc::new(Warnings));
+        let rt = builder
+            .start(Storage::Create { store, session }, &signal)
+            .await
+            .unwrap();
+
+        let manager = rt.subagents.clone().unwrap();
+        let wakes = channels.events.m4_wake_rx.as_mut().unwrap();
+        let sub_store = SubagentStore::new(&paths, &cwd);
+        for (description, ended_at) in [("first", 1_700_000_005), ("latest", 1_700_000_006)] {
+            let sid = sub_store.allocate(&rt.id, 1_700_000_000).unwrap();
+            sub_store
+                .append_event(
+                    &Event::started(
+                        sid.clone(),
+                        1_700_000_000,
+                        rt.id.clone(),
+                        1,
+                        "explore".into(),
+                        description.into(),
+                        None,
+                    )
+                    .with_background(true),
+                )
+                .unwrap();
+            sub_store
+                .append_event(&Event::completed(sid, ended_at, Tokens::default()))
+                .unwrap();
+            assert_eq!(manager.recover_notices().await.unwrap(), 1);
+        }
+
+        let wake = wakes
+            .try_recv()
+            .expect("manager backfill must wake the TUI");
+        assert_eq!(wake.source, "subagent");
+        assert!(wake.summary.is_empty());
+        assert!(matches!(
+            wakes.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            manager.latest_pending_notice().unwrap().description,
+            "latest"
+        );
+        assert_eq!(manager.pending_done_count(), 2);
+
+        let pre = Notifier::new(manager.clone())
+            .on_pre_prompt(
+                PrePromptIn {
+                    user_text: "hi",
+                    history: &[],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pre.prepend.len(), 2);
+        pre.on_commit.unwrap()();
+        let wake = wakes.try_recv().expect("notice delivery must wake the TUI");
+        assert_eq!(wake.source, "subagent");
+        assert!(wake.summary.is_empty());
+        assert_eq!(manager.pending_done_count(), 0);
+        assert!(rt.shutdown().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn subagents_query_panel_cancels_while_notified_flush_blocks_on_index_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("arbitrate-tui-host-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cwd = dir.join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd = canonical_project_root(&cwd).unwrap();
+        let paths = Paths::from_root(dir.join("home"));
+
+        let store = Store::at(paths.sessions()).unwrap();
+        let session = Session::new("model", "", "", false, false).unwrap();
+        let (_src, start_cancel) = CancelSource::new();
+        let cfg = AgentConfig::new(Lane::Provider(Arc::new(IdleProvider)), "model");
+        let rt = SessionBuilder::new(&paths, &cwd, cfg, Preference::Deny, "date")
+            .unwrap()
+            .start(Storage::Create { store, session }, &start_cancel)
+            .await
+            .unwrap();
+
+        // Seed one completed background subagent row for this session and recover it into inbox.
+        let sub_store = SubagentStore::new(&paths, &cwd);
+        let sub_sid = sub_store.allocate(&rt.id, 1_700_000_000).unwrap();
+        sub_store
+            .append_event(
+                &Event::started(
+                    sub_sid.clone(),
+                    1_700_000_000,
+                    rt.id.clone(),
+                    1,
+                    "explore".into(),
+                    "blocked-flush".into(),
+                    None,
+                )
+                .with_background(true),
+            )
+            .unwrap();
+        sub_store
+            .append_event(&Event::completed(sub_sid, 1_700_000_005, Tokens::default()))
+            .unwrap();
+        let manager = rt.subagents.clone().unwrap();
+        assert_eq!(manager.recover_notices().await.unwrap(), 1);
+
+        // Hold `subagents.jsonl.lock` exclusively before committing delivery so
+        // `Event::notified` write blocks and `manager.list_project` waits in `flush_notified()`.
+        let lock_path = paths
+            .subagents_index(&cwd)
+            .with_file_name("subagents.jsonl.lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.lock().unwrap();
+
+        let notifier = Notifier::new(manager.clone());
+        let pre = notifier
+            .on_pre_prompt(
+                PrePromptIn {
+                    user_text: "hi",
+                    history: &[],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pre.prepend.len(), 1);
+        pre.on_commit.unwrap()();
+
+        let provider = Subagents {
+            manager: Some(manager),
+            templates: rt.agent_templates.clone(),
+        };
+
+        let (q_src, q_sig) = CancelSource::new();
+        let query_fut = provider.query_panel(AgentsQuery::Session, q_sig);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            q_src.cancel();
+        });
+        let result = tokio::time::timeout(Duration::from_secs(2), query_fut)
+            .await
+            .expect("query_panel must cancel immediately while flush_notified is blocked");
+        handle.await.unwrap();
+        assert_eq!(result.unwrap_err(), "cancelled");
+
+        let _ = lock_file.unlock();
+        drop(lock_file);
+        assert!(rt.shutdown().await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

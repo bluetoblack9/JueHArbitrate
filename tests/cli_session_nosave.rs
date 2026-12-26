@@ -925,3 +925,305 @@ fn no_save_executes_parent_tools_without_agent_and_preserves_three_trees_includi
         assert_eq!(snap(), before);
     }
 }
+
+#[test]
+fn no_save_skips_subagent_orphan_reconcile_and_notice_backfill_without_touching_index_or_locks() {
+    use serde_json::Value;
+
+    let root = TempRoot::new("d10-nosave-subagents");
+    let cwd = root.project_canonical("cwd");
+    let home = root.path.join("home");
+    let sessions = root.path.join("sessions");
+    let proj_dot = cwd.join(".arbitrate");
+    let paths = data(&root);
+
+    let proj_agents = proj_dot.join("agents");
+    fs::create_dir_all(&proj_agents).unwrap();
+    fs::write(
+        proj_agents.join("reviewer.md"),
+        "---\ndescription: Reviewer\ntools: [read]\n---\nReview role\n",
+    )
+    .unwrap();
+    let user_agents = paths.user_agents();
+    fs::create_dir_all(&user_agents).unwrap();
+    fs::write(
+        user_agents.join("helper.md"),
+        "---\ndescription: User helper\ntools: [read]\n---\nUser helper role\n",
+    )
+    .unwrap();
+
+    let index_path = paths.subagents_index(&cwd);
+    let sse = |delta: Value, finish: &str| {
+        let ev = json!({"choices":[{"delta":delta,"finish_reason":finish}],
+            "usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}});
+        Reply::Sse {
+            chunks: vec![format!("data: {ev}\n\ndata: [DONE]\n\n")],
+            delay_ms: 0,
+        }
+    };
+
+    // 1. Seed a saved session with an undelivered completed background subagent.
+    let index_for_completed = index_path.clone();
+    let seed_completed_srv = MockHttp::start_with(move |recorded| {
+        let req: Value = serde_json::from_str(&recorded.body).unwrap();
+        let has_tool = req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool");
+        let msg_str = req["messages"].to_string();
+        if !has_tool && msg_str.contains("completed child work") && !msg_str.contains("seed done") {
+            sse(json!({"content": "completed bg output"}), "stop")
+        } else if !has_tool && msg_str.contains("seed done") {
+            sse(
+                json!({"tool_calls":[{
+                    "index":0,
+                    "id":"bg-done",
+                    "type":"function",
+                    "function":{
+                        "name":"agent",
+                        "arguments":json!({
+                            "description": "completed bg",
+                            "prompt": "completed child work",
+                            "run_in_background": true
+                        }).to_string()
+                    }
+                }]}),
+                "tool_calls",
+            )
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if let Ok(raw) = fs::read_to_string(&index_for_completed)
+                    && raw
+                        .lines()
+                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                        .any(|v| v["event"] == "completed")
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            sse(json!({"content": "seed parent finished"}), "stop")
+        }
+    });
+    let out_seed = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+        .env("SEEK_HOME", &home)
+        .env("SEEK_SESSIONS_DIR", &sessions)
+        .env("SEEK_OPENCODE_CATALOG", "0")
+        .current_dir(&cwd)
+        .args([
+            "-provider",
+            "compatible",
+            "-base-url",
+            &format!("http://{}/chat", seed_completed_srv.addr),
+            "-model",
+            "local",
+            "-tools",
+            "agent",
+            "-no-suggest",
+            "-json",
+            "-p",
+            "seed done",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_seed.status.success(), "{out_seed:?}");
+    let completed_rows: Vec<Value> = fs::read_to_string(&index_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(completed_rows.len(), 2, "{completed_rows:?}");
+    let sid_completed = completed_rows[0]["parent_sid"].as_str().unwrap().to_owned();
+
+    // 2. Seed an Active (orphaned) background record in subagents.jsonl by killing a second parent.
+    let release_orphan = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_orphan_srv = release_orphan.clone();
+    let seed_orphan_srv = MockHttp::start_with(move |recorded| {
+        let req: Value = serde_json::from_str(&recorded.body).unwrap();
+        let has_tool = req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool");
+        let msg_str = req["messages"].to_string();
+        if !has_tool && msg_str.contains("seed orphan") {
+            sse(
+                json!({"tool_calls":[{
+                    "index":0,
+                    "id":"bg-orphan",
+                    "type":"function",
+                    "function":{
+                        "name":"agent",
+                        "arguments":json!({
+                            "description": "orphan bg",
+                            "prompt": "orphan child work",
+                            "run_in_background": true
+                        }).to_string()
+                    }
+                }]}),
+                "tool_calls",
+            )
+        } else {
+            Reply::PausedHeaders {
+                release: release_orphan_srv.clone(),
+            }
+        }
+    });
+    let mut orphan_child = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+        .env("SEEK_HOME", &home)
+        .env("SEEK_SESSIONS_DIR", &sessions)
+        .env("SEEK_OPENCODE_CATALOG", "0")
+        .current_dir(&cwd)
+        .args([
+            "-provider",
+            "compatible",
+            "-base-url",
+            &format!("http://{}/chat", seed_orphan_srv.addr),
+            "-model",
+            "local",
+            "-tools",
+            "agent",
+            "-no-suggest",
+            "-json",
+            "-p",
+            "seed orphan",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "orphan seed never wrote started event"
+        );
+        if let Ok(raw) = fs::read_to_string(&index_path)
+            && raw
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .any(|v| v["event"] == "started" && v["parent_sid"] != sid_completed)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = orphan_child.kill();
+    let _ = orphan_child.wait();
+    *release_orphan.0.lock().unwrap() = true;
+    release_orphan.1.notify_all();
+
+    let lock_files = || -> Vec<std::path::PathBuf> {
+        let mut out: Vec<_> = fs::read_dir(&sessions)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.ok()?.path();
+                (p.extension().and_then(|s| s.to_str()) == Some("lock")).then_some(p)
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let locks_before = lock_files();
+    let index_bytes_before = fs::read(&index_path).unwrap();
+    let dirs = [&home, &sessions, &proj_dot];
+    let snap = || dirs.map(|d| snapshot_tree(d));
+    let before = snap();
+
+    // 3. Headless --no-save (both -resume and fresh session) must skip orphan reconcile & backfill.
+    for resume_sid in [Some(sid_completed.as_str()), None] {
+        let server = MockHttp::start(vec![Reply::Sse {
+            chunks: vec![DONE.into()],
+            delay_ms: 0,
+        }]);
+        let mut cmd = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"));
+        cmd.env("SEEK_HOME", &home)
+            .env("SEEK_SESSIONS_DIR", &sessions)
+            .env("SEEK_OPENCODE_CATALOG", "0")
+            .current_dir(&cwd)
+            .args([
+                "-provider",
+                "compatible",
+                "-base-url",
+                &format!("http://{}/chat", server.addr),
+                "-model",
+                "local",
+                "-no-save",
+                "-no-suggest",
+                "-json",
+                "-p",
+                "no save check",
+            ]);
+        if let Some(sid) = resume_sid {
+            cmd.args(["-resume", sid]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "resume={resume_sid:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("subagent:"), "{stderr}");
+        let reqs = server.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        let user_texts: Vec<&str> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        for text in &user_texts {
+            for forbidden in ["<context>", "background done", "background lost"] {
+                assert!(!text.contains(forbidden), "{text}");
+            }
+        }
+        assert_eq!(fs::read(&index_path).unwrap(), index_bytes_before);
+        assert_eq!(lock_files(), locks_before);
+        assert_eq!(snap(), before);
+    }
+
+    // 4. Interactive --no-save -resume must also skip orphan reconcile & backfill with zero disk writes.
+    let tui_server = MockHttp::start(vec![Reply::Sse {
+        chunks: vec![DONE.into()],
+        delay_ms: 0,
+    }]);
+    let tui_out = host::command(
+        &root,
+        &tui_server,
+        &[
+            "-no-save",
+            "-no-suggest",
+            "-provider",
+            "openai",
+            "-resume",
+            &sid_completed,
+        ],
+    )
+    .env("OPENAI_API_KEY", "fixture")
+    .env("TEST_TTY", "1")
+    .env("TEST_INPUT", "no save interactive\n/exit")
+    .output()
+    .unwrap();
+    assert!(tui_out.status.success(), "{tui_out:?}");
+    let tui_stderr = String::from_utf8_lossy(&tui_out.stderr);
+    assert!(!tui_stderr.contains("subagent:"), "{tui_stderr}");
+    let tui_reqs = tui_server.requests.lock().unwrap();
+    assert_eq!(tui_reqs.len(), 1);
+    let tui_body: Value = serde_json::from_str(&tui_reqs[0].body).unwrap();
+    let tui_user_texts: Vec<&str> = tui_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    for text in &tui_user_texts {
+        for forbidden in ["<context>", "background done", "background lost"] {
+            assert!(!text.contains(forbidden), "{text}");
+        }
+    }
+    assert_eq!(fs::read(&index_path).unwrap(), index_bytes_before);
+    assert_eq!(lock_files(), locks_before);
+    assert_eq!(snap(), before);
+}

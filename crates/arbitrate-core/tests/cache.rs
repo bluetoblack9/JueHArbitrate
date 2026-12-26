@@ -467,6 +467,7 @@ fn deadlock_workload() {
                 while done.load(Ordering::Relaxed) < workers && iterations < 1_000_000 {
                     let _ = parent.cumulative();
                     let _ = parent.cumulative_cost();
+                    let _ = parent.cumulative_with_cost();
                     iterations += 1;
                 }
             })
@@ -595,4 +596,171 @@ fn tracker_reset_clears_totals_and_last_across_shared_arc_clones() {
         re_adopt.is_err(),
         "reset() must preserve child's has_parent marker"
     );
+}
+
+#[test]
+fn cumulative_with_cost_matches_separate_queries_across_base_extra_turns_and_children() {
+    use arbitrate_core::pricing;
+
+    let empty = Tracker::new();
+    assert_eq!(empty.cumulative_with_cost(), (Usage::default(), 0.0));
+
+    // Path 1: set_base + extra_cost + multi-model/tier turns + multiple children
+    let parent = Arc::new(Tracker::new());
+    parent.set_base(
+        usage(500, 100, 600, 300, 200),
+        MODEL_V41_FLASH,
+        Tier::Standard,
+    );
+    parent.record_flat_cost(0.00125);
+    parent.record(
+        usage(200, 50, 250, 100, 100),
+        MODEL_V41_FLASH,
+        Tier::OffPeak,
+    );
+    parent.record(usage(300, 80, 380, 250, 50), MODEL_V4_PRO, Tier::Standard);
+
+    let child_a = Arc::new(Tracker::new());
+    parent.adopt_child(&child_a);
+    child_a.record(
+        usage(400, 60, 460, 300, 100),
+        MODEL_V41_FLASH,
+        Tier::Standard,
+    );
+    child_a.record_flat_cost(0.0005);
+
+    let child_b = Arc::new(Tracker::new());
+    parent.adopt_child(&child_b);
+    child_b.record(usage(150, 40, 190, 50, 100), MODEL_V4_PRO, Tier::OffPeak);
+    child_b.record(
+        usage(250, 70, 320, 200, 50),
+        MODEL_V41_FLASH,
+        Tier::Standard,
+    );
+
+    let (u, c) = parent.cumulative_with_cost();
+    assert_eq!(u, parent.cumulative());
+    assert_eq!(c.to_bits(), parent.cumulative_cost().to_bits());
+    assert_eq!(u.prompt_tokens, 500 + 200 + 300 + 400 + 150 + 250);
+    assert_eq!(u.completion_tokens, 100 + 50 + 80 + 60 + 40 + 70);
+
+    // Path 2: set_base_locked + seal + subsequent turns
+    let locked_parent = Arc::new(Tracker::new());
+    let locked_base_cost = pricing::cost(
+        MODEL_V4_PRO,
+        Tier::Standard,
+        &usage(1000, 200, 1200, 800, 200),
+    );
+    locked_parent.set_base_locked(usage(1000, 200, 1200, 800, 200), locked_base_cost);
+    locked_parent.record(usage(100, 10, 110, 90, 10), MODEL_V41_FLASH, Tier::Standard);
+    locked_parent.seal();
+    let fresh_child = Arc::new(Tracker::new());
+    locked_parent.adopt_child(&fresh_child);
+    fresh_child.record(usage(50, 25, 75, 20, 30), MODEL_V41_FLASH, Tier::OffPeak);
+
+    let (lu, lc) = locked_parent.cumulative_with_cost();
+    assert_eq!(lu, locked_parent.cumulative());
+    assert_eq!(lc.to_bits(), locked_parent.cumulative_cost().to_bits());
+
+    locked_parent.reset();
+    assert_eq!(
+        locked_parent.cumulative_with_cost(),
+        (Usage::default(), 0.0)
+    );
+}
+
+#[test]
+fn cumulative_with_cost_concurrent_child_records_never_tear() {
+    use arbitrate_core::pricing;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let parent = Arc::new(Tracker::new());
+    parent.set_base_locked(usage(100, 20, 120, 80, 20), 0.25);
+    parent.record_flat_cost(0.05);
+    parent.record(usage(300, 40, 340, 200, 100), MODEL_V4_PRO, Tier::Standard);
+    let parent_fixed_usage = parent.cumulative();
+    let parent_fixed_cost = parent.cumulative_cost();
+
+    let child1 = Arc::new(Tracker::new());
+    let child2 = Arc::new(Tracker::new());
+    parent.adopt_child(&child1);
+    parent.adopt_child(&child2);
+
+    let unit1 = usage(1_000_000, 0, 1_000_000, 0, 1_000_000);
+    let unit2 = usage(0, 1_000_000, 1_000_000, 0, 0);
+    let cost1 = pricing::cost(MODEL_V41_FLASH, Tier::Standard, &unit1);
+    let cost2 = pricing::cost(MODEL_V4_PRO, Tier::Standard, &unit2);
+    assert!(cost1 > 0.0 && cost2 > 0.0);
+
+    const TURNS_PER_CHILD: i64 = 1500;
+    let barrier = Arc::new(Barrier::new(3));
+    let done = Arc::new(AtomicBool::new(false));
+
+    std::thread::scope(|s| {
+        let w1 = {
+            let child1 = Arc::clone(&child1);
+            let barrier = Arc::clone(&barrier);
+            s.spawn(move || {
+                barrier.wait();
+                for _ in 0..TURNS_PER_CHILD {
+                    child1.record(unit1, MODEL_V41_FLASH, Tier::Standard);
+                }
+            })
+        };
+        let w2 = {
+            let child2 = Arc::clone(&child2);
+            let barrier = Arc::clone(&barrier);
+            s.spawn(move || {
+                barrier.wait();
+                for _ in 0..TURNS_PER_CHILD {
+                    child2.record(unit2, MODEL_V4_PRO, Tier::Standard);
+                }
+            })
+        };
+
+        barrier.wait();
+        let mut samples = 0usize;
+        while !done.load(Ordering::Acquire) {
+            let (snap_usage, snap_cost) = parent.cumulative_with_cost();
+            let delta_prompt = snap_usage.prompt_tokens - parent_fixed_usage.prompt_tokens;
+            let delta_completion =
+                snap_usage.completion_tokens - parent_fixed_usage.completion_tokens;
+            assert_eq!(delta_prompt % unit1.prompt_tokens, 0);
+            assert_eq!(delta_completion % unit2.completion_tokens, 0);
+            let n1 = delta_prompt / unit1.prompt_tokens;
+            let n2 = delta_completion / unit2.completion_tokens;
+            assert!((0..=TURNS_PER_CHILD).contains(&n1));
+            assert!((0..=TURNS_PER_CHILD).contains(&n2));
+            assert_eq!(
+                snap_usage.total_tokens,
+                parent_fixed_usage.total_tokens + n1 * unit1.total_tokens + n2 * unit2.total_tokens
+            );
+
+            let mut c1_sum = 0.0;
+            for _ in 0..n1 {
+                c1_sum += cost1;
+            }
+            let mut c2_sum = 0.0;
+            for _ in 0..n2 {
+                c2_sum += cost2;
+            }
+            let expected_cost = parent_fixed_cost + c1_sum + c2_sum;
+            assert!(
+                (snap_cost - expected_cost).abs() < 1e-9,
+                "torn snapshot: usage=({n1}, {n2}) snap_cost={snap_cost} expected={expected_cost}"
+            );
+            samples += 1;
+            if n1 == TURNS_PER_CHILD && n2 == TURNS_PER_CHILD {
+                done.store(true, Ordering::Release);
+            }
+        }
+        w1.join().unwrap();
+        w2.join().unwrap();
+        assert!(samples >= 1);
+    });
+
+    let (final_usage, final_cost) = parent.cumulative_with_cost();
+    assert_eq!(final_usage, parent.cumulative());
+    assert_eq!(final_cost.to_bits(), parent.cumulative_cost().to_bits());
 }

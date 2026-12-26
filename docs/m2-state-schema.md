@@ -484,6 +484,7 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
 | `trusted-projects.json` & `hooks-audit.jsonl` | 禁止写盘（不弹窗授权、不追加审计） | 只读查询既有授权 |
 | `opencode-catalog.json` | `Catalogue::refresh` 传 `cache_path = None` | 仅在内存中发布新快照 |
 | 工作树（M4） | 跳过启动救援与孤儿回收，不自动创建管理目录、锁、引用或记录 | 只读列表可用，明确获批的创建和退出按 D11 独立执行 |
+| 子代理（M4） | 不开放 `agent` 工具，启动时严格跳过孤儿协调与通知回填，不写 `subagents.jsonl`、`.lock` 或子转录 | 只读加载自定义代理定义与 `/agents types` 可用；`/agents` 提示不可用 |
 | 显式获批工具（如 `-yolo` 下 `write`/`edit`/`bash`）与已信任 hook 自身外部副作用 | 按各自权限/信任契约独立处理，不属产品自动持久化 | — |
 
 ### 9.2 M2.4 / M2.5 Linux musl CI 演进计划
@@ -510,12 +511,16 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
 
 丢弃前用 `refs/arbitrate/discarded/<UTC 时间>-<16 位小写十六进制>` 固定可恢复对象。状态根的 `worktree-locks/<规范公共目录 SHA-256>.lock` 在救援期间共享持有，回收用非阻塞独占锁。救援默认保留 48 小时，孤儿默认满 168 小时才检查。显式丢弃和普通移除沿用 Git 默认忽略规则，ignored 文件不在救援范围内。
 
-## §11 代理定义与前台子会话（M4 Plan 2）
+## §11 代理定义与子会话（M4 Plan 2–3）
 
 `arbitrate agents` 读取项目 `.arbitrate/agents/*.md`、用户根 `agents/*.md`、Rust config 的 agents 覆盖和内置定义，同名取最先命中者。定义文件是 Markdown 与 frontmatter，不附加内部版本。只有 agentsmgr 发布或移除文件。项目创建须显式 `--project`，remove 仅操作用户定义。
 
-子记录锚定启动项目的状态目录 `projects/<pid>/`，不随工作树或 `SEEK_SESSIONS_DIR` 重定位。父、子 SID 使用 §2 的校验规则。`--no-save` 可读取定义，不开放 agent 工具，不写索引、锁或子转录。
+子记录锚定启动项目的状态目录 `projects/<pid>/`，不随工作树或 `SEEK_SESSIONS_DIR` 重定位。父、子 SID 使用 §2 的校验规则。`--no-save` 可只读加载定义（支持 `/agents types`），不开放 `agent` 工具，启动时严格跳过孤儿协调与通知回填，不写索引、锁或子转录。
 
-- `subagents.jsonl` 每行有 `schema_version = 1`、`sub_sid`、UTC Unix 秒 `ts` 和 `event`。started 保存 parent_sid、parent_turn、type、description 和可选 worktree_path。completed 保存 tokens（prompt、completion、cache_hit），failed 保存 reason，killed 无附加负载。索引不存提示或摘要。
-- 按项目持有常驻相邻锁 `subagents.jsonl.lock` 追加，LF 为提交边界。读取跳过坏行，报告无版本或版本不支持的记录，禁止跨版本续写。有效起点和首个终态各接受一次，无起点终态不参与投影。仅有起点时保留 active，恢复归 Plan 3。
-- `sessions/<parent_sid>/subagents/<sub_sid>/transcript.jsonl` 在成功时以独立相邻锁首次原子发布，禁止覆盖。沿用 §2 的 v1 头和消息行。投影核对版本与子 SID，只从已提交范围读取最后非空 assistant 内容。子历史不写回父历史。父累计包含新子成本，恢复时只载入已锁定的父基线。
+- `subagents.jsonl` 每行有 `schema_version = 1`、`sub_sid`、UTC Unix 秒 `ts` 和 `event`：
+  - `started` 保存 `parent_sid`、`parent_turn`、`type`、`description`、可选 `worktree_path`，以及可选 `background: bool`（`false` 时省略、反序列化默认 `false`）与 `resumed_from: Option<String>`（`None` 时省略；非空时必须通过 `session::validate_id` 且 `!= sub_sid`）。
+  - `completed` 保存 `tokens`（`prompt`、`completion`、`cache_hit`）；`failed` 保存 `reason`；`killed`、`orphaned`、`promoted` 无附加负载；`notified` 标记后台通知已投递（反序列化容忍可选 `parent_turn` 字段且折叠时绝不改写 `Subagent.parent_turn`）。索引不存提示或摘要。
+- 按项目持有常驻相邻锁 `subagents.jsonl.lock` 追加，LF 为提交边界。读取跳过坏行，报告无版本或版本不支持的记录，禁止跨版本续写。`notified` 在终态门禁之前处理（无论当前为 `Active` 或终态，均仅置 `Subagent.notified = true`、不改 `status`/`ended_at` 且不触发增量推送）。有效起点接受一次，合法终态迁移仅允许 `Active -> <任意终态>` 与 `Completed -> Promoted`（后者保留原 `tokens`），无起点终态与其他终态冲突不覆盖首次终态并报告诊断。
+- **D08 并行存活边界与旧父锁暂持**：`Store::probe_session_lock(id)` 先验 ID，再经 `open_private_regular` 只读打开 `<sessions-dir>/<id>.lock`（绝不创建 `.lock`，拒绝符号链接/重解析点/目录/FIFO/多硬链接），缺失返 `Inactive`，常规文件调用 `File::try_lock_shared()`（`WouldBlock` → `Alive`，获锁后立即 `unlock()` → `Inactive`，其他异常 → `Error`）。`SubagentStore::reconcile_orphans` 按唯一 `parent_sid` 缓存探针结果：本进程自有 `own_parent_sid` 短路直接标 `orphaned`，其余仅 `Inactive` 追加 `orphaned`，`Alive` 与 `Error` 保守跳过（后者记入诊断）。启动协调在项目索引写锁内复核候选仍为 `Active`，再批量追加，避免多个进程重复标记。等待锁约 1 秒仍未获得则返回诊断，不阻塞本次启动，后续启动可重试。`/compact` 与 `/branch` 在清理旧检查点后通过 `SessionWriter::into_lock()` 将旧父锁交由子代理管理器暂持，直至该旧父会话下全部活跃后台子代理终态写盘完毕后释放。
+- **增量跟踪 `Follower`**：位于 `arbitrate-state::subagents`（纯 `std::fs`，零 `tokio`/网络，与 `Manager` 解耦供 M5 SSE 复用）。构造与轮询均经 `open_private_regular` 读取完整 `\n` 结尾的 v1 行：构造期单句柄静默预填 `by_sid` 并仅推进完整行偏移（不跳过末尾半行）；轮询期遇截断（`file_len < offset`）清空重置并重放，仅对新 `started` 与合法终态迁移产出 `FollowPush`，跳过 `notified`/重复起点/非 v1/坏行，且非常规文件或打开失败不改 `offset`。
+- `sessions/<parent_sid>/subagents/<sub_sid>/transcript.jsonl` 在成功时以独立相邻锁首次原子发布，禁止覆盖。沿用 §2 的 v1 头和消息行。`last_assistant` 核对版本与子 SID，只从已提交范围读取最后非空 assistant 内容。仅 `Completed` 可续作，未提交成功终态的残留转录不得恢复。续作经 `load_transcript` 校验父子 ID、祖先目录边界与 `open_private_regular` 后严格解码（校验 v1 头、`header.id == sub_sid`，拒绝已提交前缀错误与损坏尾行；仅含头允许空消息），并仅在内存中执行 `Session::repair()` 修补尾部未配对 `tool_calls`/空工具结果（零写盘）。子历史不写回父历史；续作生成新子 ID 与全新 `Tracker`，绝不重复计入旧转录成本。父累计通过 `Tracker::cumulative_with_cost()` 原子配对读取，恢复时只载入已锁定的父基线。

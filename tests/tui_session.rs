@@ -11,7 +11,9 @@ use arbitrate_agent::{
     session::{SessionBuilder, SessionRuntime, Storage},
 };
 use arbitrate_core::{paths::Paths, types::Message};
-use arbitrate_llm::{ChatRequest, Event, Provider, ProviderError, ProviderFuture, TurnDone};
+use arbitrate_llm::{
+    ChatRequest, Event, Provider, ProviderError, ProviderFuture, ToolCall as LlmToolCall, TurnDone,
+};
 use arbitrate_state::session::{Session, Store};
 use arbitrate_tools::{
     cancel::{CancelSignal, CancelSource},
@@ -377,4 +379,149 @@ async fn cancel_and_revoke_do_not_block_on_wait_idle_and_branch_revokes_plan_bat
         "batch pre-approval must not leak across /branch"
     );
     host.shutdown().await;
+}
+
+struct BgProvider;
+
+impl Provider for BgProvider {
+    fn name(&self) -> &str {
+        "fixture-bg"
+    }
+
+    fn chat_stream<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+        _cancel: watch::Receiver<bool>,
+    ) -> ProviderFuture<'a> {
+        Box::pin(async move {
+            let has_tool = request.messages.iter().any(|m| m.role == "tool");
+            let is_child = request
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.content.contains("child bg work"))
+                && !request
+                    .messages
+                    .iter()
+                    .any(|m| m.role == "user" && m.content.contains("parent bg trigger"));
+            let (send, receive) = mpsc::channel(4);
+            if is_child {
+                send.try_send(Event::TextDelta("bg child completed".into()))
+                    .unwrap();
+                send.try_send(Event::TurnDone(TurnDone {
+                    finish_reason: "stop".into(),
+                    input_tokens: 3,
+                    output_tokens: 2,
+                    cached_input_tokens: 0,
+                }))
+                .unwrap();
+            } else if !has_tool {
+                send.try_send(Event::ToolCallDone(LlmToolCall {
+                    id: "bg-call-1".into(),
+                    name: "agent".into(),
+                    arguments: serde_json::json!({
+                        "description": "bg task",
+                        "prompt": "child bg work",
+                        "run_in_background": true
+                    })
+                    .to_string(),
+                }))
+                .unwrap();
+                send.try_send(Event::TurnDone(TurnDone {
+                    finish_reason: "tool_calls".into(),
+                    input_tokens: 3,
+                    output_tokens: 2,
+                    cached_input_tokens: 0,
+                }))
+                .unwrap();
+            } else {
+                send.try_send(Event::TextDelta("parent done".into()))
+                    .unwrap();
+                send.try_send(Event::TurnDone(TurnDone {
+                    finish_reason: "stop".into(),
+                    input_tokens: 3,
+                    output_tokens: 2,
+                    cached_input_tokens: 0,
+                }))
+                .unwrap();
+            }
+            Ok(receive)
+        })
+    }
+}
+
+async fn start_bg_runtime(
+    fixture: &Fixture,
+    provider: &Arc<dyn Provider>,
+    storage: Storage,
+    sig: &CancelSignal,
+) -> SessionRuntime {
+    let config = AgentConfig::new(Lane::Provider(provider.clone()), "fixture-initial");
+    SessionBuilder::new(
+        &fixture.paths,
+        &fixture.cwd,
+        config,
+        Preference::Ask,
+        "fixture date",
+    )
+    .unwrap()
+    .start(storage, sig)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn snapshot_reports_bg_done_badge_for_undelivered_background_notice() {
+    let fixture = Fixture::new("session-bg-snapshot", None);
+    let (_source, signal) = CancelSource::new();
+    let provider: Arc<dyn Provider> = Arc::new(BgProvider);
+
+    let runtime = start_bg_runtime(&fixture, &provider, fixture.new_storage(), &signal).await;
+    let id = runtime.id.clone();
+    let subagents = runtime.subagents.clone().unwrap();
+    let host = SessionHost::new(runtime, fixture.template(), None);
+    drain(host.prompt("parent bg trigger", signal.clone()).unwrap()).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if subagents.pending_done_count() == 1 && subagents.active_count() == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background subagent did not finish in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    host.wait_idle().await;
+    let live_start = host.startup();
+    assert_eq!(live_start.status.agents, 0);
+    assert_eq!(live_start.status.bg_done, 1);
+    assert!(host.shutdown().await.is_empty());
+
+    let writer = fixture.store().open_for_resume(&id).unwrap().writer;
+    let (_source2, signal2) = CancelSource::new();
+    let runtime2 = start_bg_runtime(&fixture, &provider, Storage::Save(writer), &signal2).await;
+    assert_eq!(
+        runtime2
+            .subagents
+            .as_ref()
+            .unwrap()
+            .recover_notices()
+            .await
+            .unwrap(),
+        1
+    );
+    let host2 = SessionHost::new(
+        runtime2,
+        Startup {
+            resumed: true,
+            ..fixture.template()
+        },
+        None,
+    );
+    let resumed_start = host2.startup();
+    assert_eq!(resumed_start.status.agents, 0);
+    assert_eq!(resumed_start.status.bg_done, 1);
+    assert!(host2.shutdown().await.is_empty());
 }

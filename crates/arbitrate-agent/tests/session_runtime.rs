@@ -3616,3 +3616,1167 @@ async fn session_switches_wait_for_managed_tasks_before_handoff_and_session_end(
 
     let _ = rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn shutdown_drains_background_subagents_before_tools_and_lock_release() {
+    use arbitrate_agent::hooks::{HookFuture, Observer, SessionEndEvent};
+    use arbitrate_core::paths::canonical_project_root;
+    use arbitrate_state::{
+        session::SessionLockProbe,
+        subagents::{ListFilter, Status, SubagentStore},
+    };
+    use arbitrate_tools::cancel::{CancelSignal, ExecContext};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{Notify, mpsc, watch};
+
+    struct BgShutdownProvider {
+        entered: Arc<Notify>,
+        saw_cancel: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl arbitrate_llm::Provider for BgShutdownProvider {
+        fn name(&self) -> &str {
+            "bg-shutdown"
+        }
+        fn chat_stream<'a>(
+            &'a self,
+            _: &'a arbitrate_llm::ChatRequest,
+            mut cancel: watch::Receiver<bool>,
+        ) -> arbitrate_llm::ProviderFuture<'a> {
+            let entered = self.entered.clone();
+            let saw_cancel = self.saw_cancel.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                let (_tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    entered.notify_one();
+                    while !*cancel.borrow() {
+                        if cancel.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                    saw_cancel.notify_one();
+                    release.notified().await;
+                    drop(_tx);
+                });
+                Ok(rx)
+            })
+        }
+    }
+
+    struct VerifySubagentSettledOnSessionEnd {
+        sub_store: SubagentStore,
+        parent_id: String,
+        verified: Arc<AtomicBool>,
+    }
+    impl Observer<SessionEndEvent> for VerifySubagentSettledOnSessionEnd {
+        fn observe<'a>(
+            &'a self,
+            _: &'a SessionEndEvent,
+            _: Option<&'a CancelSignal>,
+        ) -> HookFuture<'a, ()> {
+            let list = self
+                .sub_store
+                .list_project(&ListFilter {
+                    parent_sid: Some(self.parent_id.clone()),
+                    status: None,
+                })
+                .unwrap();
+            assert_eq!(list.subagents.len(), 1);
+            assert_eq!(list.subagents[0].status, Status::Failed);
+            assert_eq!(list.subagents[0].reason.as_deref(), Some("canceled"));
+            self.verified.store(true, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+
+    // 1. Shutdown drains background child BEFORE tools.shutdown(), SessionEnd, and lock release.
+    {
+        let dir = Dir::new();
+        let cwd = canonical_project_root(&dir.0).unwrap();
+        let paths = Paths::from_root(cwd.join("home"));
+        let store = Store::at(paths.sessions()).unwrap();
+        let sub_store = SubagentStore::new(&paths, &cwd);
+        let initial = Session::new("model", "", "", false, false).unwrap();
+        let parent_id = initial.id.clone();
+
+        let entered = Arc::new(Notify::new());
+        let saw_cancel = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let verified_end = Arc::new(AtomicBool::new(false));
+
+        let mut cfg = AgentConfig::new(
+            Lane::Provider(Arc::new(BgShutdownProvider {
+                entered: entered.clone(),
+                saw_cancel: saw_cancel.clone(),
+                release: release.clone(),
+            })),
+            "model",
+        );
+        cfg.retry_backoff = Duration::ZERO;
+        cfg.hooks.register_session_end(
+            "verify-bg-settled",
+            Arc::new(VerifySubagentSettledOnSessionEnd {
+                sub_store,
+                parent_id: parent_id.clone(),
+                verified: verified_end.clone(),
+            }),
+        );
+
+        let rt = SessionBuilder::new(&paths, &cwd, cfg, Preference::Yolo, "date")
+            .unwrap()
+            .start(
+                Storage::Create {
+                    store: store.clone(),
+                    session: initial,
+                },
+                &CancelSource::new().1,
+            )
+            .await
+            .unwrap();
+        let ctx = ExecContext::new(rt.policy().clone());
+
+        #[cfg(unix)]
+        {
+            let bg_cmd = rt
+                .tools
+                .registry()
+                .dispatch(
+                    &ctx,
+                    "bash",
+                    r#"{"command":"printf READY; exec /bin/sleep 30","run_in_background":true}"#,
+                )
+                .await
+                .unwrap();
+            assert!(bg_cmd.contains("bg-1"), "{bg_cmd}");
+        }
+
+        let tools_handle = rt.tools.clone();
+        let spawned = rt
+            .tools
+            .registry()
+            .dispatch(
+                &ctx,
+                "agent",
+                r#"{"description":"bg-drain","prompt":"wait","run_in_background":true}"#,
+            )
+            .await
+            .unwrap();
+        assert!(spawned.starts_with("[agent: background started sub-sid="));
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+
+        let mut shut_task = tokio::spawn(async move { rt.shutdown().await });
+        tokio::time::timeout(Duration::from_secs(5), saw_cancel.notified())
+            .await
+            .unwrap();
+
+        // While background subagent is still draining:
+        // - D08 session lock is STILL Alive;
+        // - SessionTools (e.g. bg-1) has NOT been shut down yet;
+        // - SessionEnd has NOT fired yet.
+        assert!(matches!(
+            store.probe_session_lock(&parent_id),
+            SessionLockProbe::Alive
+        ));
+        assert!(!verified_end.load(Ordering::SeqCst));
+        #[cfg(unix)]
+        {
+            let poll = tools_handle
+                .registry()
+                .dispatch(&ctx, "monitor", r#"{"job":"bg-1"}"#)
+                .await
+                .unwrap();
+            assert!(
+                poll.contains("running"),
+                "tools must not shut down before subagents: {poll}"
+            );
+        }
+
+        release.notify_one();
+        let warnings = tokio::time::timeout(Duration::from_secs(5), &mut shut_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(verified_end.load(Ordering::SeqCst));
+        assert!(matches!(
+            store.probe_session_lock(&parent_id),
+            SessionLockProbe::Inactive
+        ));
+        #[cfg(unix)]
+        {
+            let poll_after = tools_handle
+                .registry()
+                .dispatch(&ctx, "monitor", r#"{"job":"bg-1"}"#)
+                .await
+                .unwrap();
+            assert!(!poll_after.contains("running"), "{poll_after}");
+        }
+    }
+
+    // 2. Teardown diagnostic during shutdown() is delivered once via on_subagent_diagnostic
+    //    without duplicating into shutdown() return warnings.
+    {
+        let dir = Dir::new();
+        let cwd = canonical_project_root(&dir.0).unwrap();
+        let paths = Paths::from_root(cwd.join("home"));
+        let store = Store::at(paths.sessions()).unwrap();
+        let initial = Session::new("model", "", "", false, false).unwrap();
+
+        let entered = Arc::new(Notify::new());
+        let saw_cancel = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut cfg = AgentConfig::new(
+            Lane::Provider(Arc::new(BgShutdownProvider {
+                entered: entered.clone(),
+                saw_cancel: saw_cancel.clone(),
+                release: release.clone(),
+            })),
+            "model",
+        );
+        cfg.retry_backoff = Duration::ZERO;
+
+        let diags = Arc::new(Mutex::new(Vec::new()));
+        let diags_sink = diags.clone();
+        let mut b = SessionBuilder::new(&paths, &cwd, cfg, Preference::Deny, "date").unwrap();
+        b.on_subagent_diagnostic = Some(Arc::new(move |m| diags_sink.lock().unwrap().push(m)));
+        let rt = b
+            .start(
+                Storage::Create {
+                    store,
+                    session: initial,
+                },
+                &CancelSource::new().1,
+            )
+            .await
+            .unwrap();
+        let ctx = ExecContext::new(rt.policy().clone());
+        let spawned = rt
+            .tools
+            .registry()
+            .dispatch(
+                &ctx,
+                "agent",
+                r#"{"description":"bg-diag","prompt":"wait","run_in_background":true}"#,
+            )
+            .await
+            .unwrap();
+        assert!(spawned.starts_with("[agent: background started sub-sid="));
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+
+        let idx = paths.subagents_index(&cwd);
+        std::fs::rename(&idx, idx.with_extension("bak")).unwrap();
+        std::fs::create_dir(&idx).unwrap();
+
+        let shut_task = tokio::spawn(async move { rt.shutdown().await });
+        tokio::time::timeout(Duration::from_secs(5), saw_cancel.notified())
+            .await
+            .unwrap();
+        release.notify_one();
+        let warnings = shut_task.await.unwrap();
+        let emitted = diags.lock().unwrap().clone();
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert!(emitted[0].contains("terminal index:"), "{emitted:?}");
+        assert!(
+            !warnings.iter().any(|w| w.contains("terminal index:")),
+            "shutdown must not duplicate diagnostics: {warnings:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hook_order_bg_notifier_before_shell_runner_and_child_hook_isolation() {
+    use arbitrate_agent::hooks::{HookFuture, ProcessCommand, ProcessExecutor, ProcessOutput};
+    use arbitrate_core::paths::canonical_project_root;
+    use arbitrate_state::{
+        memory::{Entry, ProjectMemory},
+        subagents::ListFilter,
+    };
+    use arbitrate_tools::{bgjob::CaptureStatus, cancel::CancelSignal};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    struct ToggleExec {
+        runs: Mutex<Vec<String>>,
+    }
+    impl ProcessExecutor for ToggleExec {
+        fn run<'a>(
+            &'a self,
+            request: ProcessCommand,
+            _: Option<&'a CancelSignal>,
+        ) -> HookFuture<'a, ProcessOutput> {
+            let is_syntax = request.args.first().is_some_and(|a| a == "-n");
+            if !is_syntax
+                && let Some((_, sid)) = request.env.iter().find(|(k, _)| k == "SEEK_SESSION_ID")
+            {
+                self.runs.lock().unwrap().push(sid.clone());
+            }
+            Box::pin(async move {
+                ProcessOutput {
+                    status: CaptureStatus::Exited(0),
+                    stdout: b"hook injected\n".to_vec(),
+                    stderr: Vec::new(),
+                    cleanup_error: None,
+                }
+            })
+        }
+    }
+
+    struct HookProbeProvider {
+        parent_requests: Mutex<Vec<arbitrate_llm::ChatRequest>>,
+        child_requests: Mutex<Vec<arbitrate_llm::ChatRequest>>,
+        bg_step: AtomicUsize,
+    }
+    impl arbitrate_llm::Provider for HookProbeProvider {
+        fn name(&self) -> &str {
+            "hook-probe"
+        }
+        fn chat_stream<'a>(
+            &'a self,
+            req: &'a arbitrate_llm::ChatRequest,
+            _: tokio::sync::watch::Receiver<bool>,
+        ) -> arbitrate_llm::ProviderFuture<'a> {
+            let is_bg = req
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.content.starts_with("bg task"));
+            let is_fg = req
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.content.starts_with("fg task"));
+            if is_bg {
+                self.child_requests.lock().unwrap().push(req.clone());
+                self.bg_step.fetch_add(1, Ordering::SeqCst);
+            } else if is_fg {
+                self.child_requests.lock().unwrap().push(req.clone());
+            } else {
+                self.parent_requests.lock().unwrap().push(req.clone());
+            }
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let msg = if is_bg {
+                        "bg secret result"
+                    } else if is_fg {
+                        "fg child done"
+                    } else {
+                        "parent ok"
+                    };
+                    for ev in answer(msg) {
+                        let _ = tx.send(ev).await;
+                    }
+                });
+                Ok(rx)
+            })
+        }
+    }
+
+    let dir = Dir::new();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    let paths = Paths::from_root(cwd.join("home"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let user_hooks = paths.user_hooks_toml();
+    std::fs::create_dir_all(user_hooks.parent().unwrap()).unwrap();
+    std::fs::write(
+        &user_hooks,
+        "[[pre_prompt_inject]]\nname = 'shell-gate'\ncommand = 'echo gate'\n",
+    )
+    .unwrap();
+
+    let project_mem = Arc::new(ProjectMemory::load_or_create(&paths, &cwd, 1_700_000_000).unwrap());
+    project_mem
+        .add(Entry::new("rule-a", "tagline", "body"), 1_700_000_000)
+        .unwrap();
+
+    let exec = Arc::new(ToggleExec {
+        runs: Mutex::new(Vec::new()),
+    });
+    let provider = Arc::new(HookProbeProvider {
+        parent_requests: Mutex::new(Vec::new()),
+        child_requests: Mutex::new(Vec::new()),
+        bg_step: AtomicUsize::new(0),
+    });
+    let mut cfg = AgentConfig::new(Lane::Provider(provider.clone()), "model");
+    cfg.retry_backoff = Duration::ZERO;
+
+    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
+    let mut b = SessionBuilder::new(&paths, &cwd, cfg, Preference::Deny, "date").unwrap();
+    b.executor = exec.clone();
+    b.memory.project = Some(project_mem);
+    b.memory.clock = Arc::new(|| 1_700_000_000);
+    b.on_subagent_wake = Some(Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+
+    let rt = b
+        .start(
+            Storage::Create {
+                store,
+                session: Session::new("model", "", "", false, false).unwrap(),
+            },
+            &CancelSource::new().1,
+        )
+        .await
+        .unwrap();
+    let manager = rt.subagents.as_ref().unwrap().clone();
+    let ctx = arbitrate_tools::cancel::ExecContext::new(rt.policy().clone());
+
+    // 1. Spawn bg task and wait for notice to enter pending queue.
+    let bg = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"bg-hook","prompt":"bg task","run_in_background":true}"#,
+        )
+        .await
+        .unwrap();
+    assert!(bg.starts_with("[agent: background started sub-sid="));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while manager.pending_done_count() < 1 {
+            wake_rx.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. Run a foreground child while parent has a pending bg notice:
+    //    child must NOT absorb parent's notice, and must NOT duplicate MemoryHook or ShellRunner.
+    let fg = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"fg-hook","prompt":"fg task"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(fg.starts_with("[agent: completed] fg child done"), "{fg}");
+    assert_eq!(manager.pending_done_count(), 1);
+
+    let list = manager.list_project(ListFilter::default()).await.unwrap();
+    let fg_sid = &list
+        .subagents
+        .iter()
+        .find(|s| s.description == "fg-hook")
+        .unwrap()
+        .sub_sid;
+    {
+        let child_reqs = provider.child_requests.lock().unwrap();
+        let fg_req = child_reqs.last().unwrap();
+        assert!(
+            fg_req.messages.iter().all(
+                |m| !m.content.contains("bg secret result") && !m.content.contains("<context>")
+            ),
+            "child must not absorb parent pending notice: {:?}",
+            fg_req.messages
+        );
+        let mem_msgs = fg_req
+            .messages
+            .iter()
+            .filter(|m| m.content.contains("memory.index"))
+            .count();
+        assert_eq!(mem_msgs, 1, "child must not mount duplicate MemoryHook");
+    }
+    assert_eq!(
+        exec.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| *id == fg_sid)
+            .count(),
+        1,
+        "child must not mount duplicate ShellRunner: {:?}",
+        exec.runs.lock().unwrap()
+    );
+
+    // A registry supplied by a host may already contain a parent notifier,
+    // under an arbitrary registration name. Its children must not inherit it.
+    let mut reused = AgentConfig::new(Lane::Provider(provider.clone()), "model");
+    reused.hooks.register_pre_prompt(
+        "external-notifier",
+        Arc::new(arbitrate_agent::subagent::Notifier::new(manager.clone())),
+    );
+    let mut second = SessionBuilder::new(&paths, &cwd, reused, Preference::Deny, "date").unwrap();
+    second.executor = exec.clone();
+    let other = second
+        .start(
+            Storage::Create {
+                store: Store::at(paths.sessions()).unwrap(),
+                session: Session::new("model", "", "", false, false).unwrap(),
+            },
+            &CancelSource::new().1,
+        )
+        .await
+        .unwrap();
+    let result = other
+        .tools
+        .registry()
+        .dispatch(
+            &arbitrate_tools::cancel::ExecContext::new(other.policy().clone()),
+            "agent",
+            r#"{"description":"external-hook","prompt":"fg task"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(
+        result.starts_with("[agent: completed] fg child done"),
+        "{result}"
+    );
+    assert_eq!(
+        manager.pending_done_count(),
+        1,
+        "inherited notifier stole the parent's notice"
+    );
+    assert!(other.shutdown().await.is_empty());
+
+    // 3. Parent turn runs PrePrompt hooks in exact order:
+    //    MemoryHook -> bgNotifier -> ShellRunner (pre_prompt_inject) -> user prompt.
+    run(&rt.agent, "parent succeeds").await;
+    assert_eq!(manager.pending_done_count(), 0);
+    {
+        let preqs = provider.parent_requests.lock().unwrap();
+        assert_eq!(preqs.len(), 1);
+        let msgs = &preqs[0].messages;
+        let mem_idx = msgs
+            .iter()
+            .position(|m| m.content.contains("memory.index"))
+            .expect("memory.index present");
+        let bg_idx = msgs
+            .iter()
+            .position(|m| m.content.contains("bg secret result"))
+            .expect("bg notice present");
+        let shell_idx = msgs
+            .iter()
+            .position(|m| m.content.contains("hook injected"))
+            .expect("shell pre_prompt_inject present");
+        let user_idx = msgs
+            .iter()
+            .position(|m| m.content.starts_with("parent succeeds"))
+            .expect("user message present");
+        assert!(
+            mem_idx < bg_idx && bg_idx < shell_idx && shell_idx < user_idx,
+            "expected MemoryHook < bgNotifier < ShellRunner < user; got mem={mem_idx}, bg={bg_idx}, shell={shell_idx}, user={user_idx}: {msgs:?}"
+        );
+    }
+    assert!(
+        manager
+            .list_project(ListFilter::default())
+            .await
+            .unwrap()
+            .subagents
+            .iter()
+            .find(|s| s.description == "bg-hook")
+            .unwrap()
+            .notified
+    );
+    assert!(rt.shutdown().await.is_empty());
+}
+
+#[test]
+fn cancel_after_new_header_publication_keeps_the_original_session() {
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(cancel_after_new_header_publication());
+}
+
+async fn cancel_after_new_header_publication() {
+    use arbitrate_core::paths::canonical_project_root;
+    let dir = Dir::new();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    let paths = Paths::from_root(cwd.join("home"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let (source, cancel) = CancelSource::new();
+    let initial = Session::new("model", "", "", false, false).unwrap();
+    let original = initial.id.clone();
+    let mut rt = SessionBuilder::new(
+        &paths,
+        &cwd,
+        Script::new(vec![]).config(),
+        Preference::Deny,
+        "date",
+    )
+    .unwrap()
+    .start(
+        Storage::Create {
+            store: store.clone(),
+            session: initial,
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let reset = rt.reset_for_new(&cancel, None, None, |id| {
+            tokio::task::spawn_blocking(move || blocked.recv_timeout(Duration::from_secs(5)));
+            tx.send(id.to_owned()).unwrap();
+            None
+        });
+        tokio::pin!(reset);
+        // Stop polling the switch while the blocking pool publishes the new header.
+        let prepared = tokio::select! {
+            biased;
+            id = rx => id.unwrap(),
+            result = &mut reset => panic!("unexpected early reset: {result:?}"),
+        };
+        release.send(()).unwrap();
+        let path = store.dir().join(format!("{prepared}.jsonl"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        source.cancel();
+        assert_eq!(reset.await.unwrap_err(), "new session cancelled");
+        assert!(!path.exists());
+    }
+    assert_eq!(rt.id, original);
+    assert_eq!(rt.subagents.as_ref().unwrap().active_parent_id(), original);
+    assert!(rt.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn reset_for_new_preserves_bg_on_cancel_and_drains_without_marking_notified_for_resume() {
+    use arbitrate_agent::hooks::{HookFuture, Observer, SessionEndEvent};
+    use arbitrate_core::paths::canonical_project_root;
+    use arbitrate_state::subagents::{ListFilter, Status};
+    use arbitrate_tools::cancel::{CancelSignal, ExecContext};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::{Notify, mpsc, watch};
+
+    // During SessionEnd the old parent is still published, even after its children drain.
+    struct HoldEnd(Notify, Notify);
+    impl Observer<SessionEndEvent> for HoldEnd {
+        fn observe<'a>(
+            &'a self,
+            _: &'a SessionEndEvent,
+            _: Option<&'a CancelSignal>,
+        ) -> HookFuture<'a, ()> {
+            Box::pin(async move {
+                self.0.notify_one();
+                self.1.notified().await;
+            })
+        }
+    }
+    struct ResetBgProvider {
+        step: AtomicUsize,
+        bg2_entered: Arc<Notify>,
+        bg2_release: Arc<Notify>,
+        p2_requests: Mutex<Vec<arbitrate_llm::ChatRequest>>,
+    }
+    impl arbitrate_llm::Provider for ResetBgProvider {
+        fn name(&self) -> &str {
+            "reset-bg"
+        }
+        fn chat_stream<'a>(
+            &'a self,
+            req: &'a arbitrate_llm::ChatRequest,
+            mut cancel: watch::Receiver<bool>,
+        ) -> arbitrate_llm::ProviderFuture<'a> {
+            if req
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.content.starts_with("p2 check"))
+            {
+                self.p2_requests.lock().unwrap().push(req.clone());
+                return Box::pin(async move {
+                    let (tx, rx) = mpsc::channel(4);
+                    tokio::spawn(async move {
+                        for ev in answer("p2 ok") {
+                            let _ = tx.send(ev).await;
+                        }
+                    });
+                    Ok(rx)
+                });
+            }
+            let n = self.step.fetch_add(1, Ordering::SeqCst);
+            let bg2_entered = self.bg2_entered.clone();
+            let bg2_release = self.bg2_release.clone();
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    match n {
+                        0 => {
+                            for ev in answer("bg1 completed before clear") {
+                                let _ = tx.send(ev).await;
+                            }
+                        }
+                        1 => {
+                            bg2_entered.notify_one();
+                            tokio::select! {
+                                _ = bg2_release.notified() => {
+                                    for ev in answer("bg2 should not reach here on reset") {
+                                        let _ = tx.send(ev).await;
+                                    }
+                                }
+                                _ = async {
+                                    while !*cancel.borrow() {
+                                        if cancel.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } => {}
+                            }
+                        }
+                        _ => {
+                            for ev in answer("bg3 on new session") {
+                                let _ = tx.send(ev).await;
+                            }
+                        }
+                    }
+                });
+                Ok(rx)
+            })
+        }
+    }
+
+    let dir = Dir::new();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    let paths = Paths::from_root(cwd.join("home"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let (_src, cancel) = CancelSource::new();
+
+    let bg2_entered = Arc::new(Notify::new());
+    let bg2_release = Arc::new(Notify::new());
+    let provider = Arc::new(ResetBgProvider {
+        step: AtomicUsize::new(0),
+        bg2_entered: bg2_entered.clone(),
+        bg2_release: bg2_release.clone(),
+        p2_requests: Mutex::new(Vec::new()),
+    });
+    let mut cfg = AgentConfig::new(Lane::Provider(provider.clone()), "model");
+    let hold = Arc::new(HoldEnd(Notify::new(), Notify::new()));
+    cfg.hooks.register_session_end("hold-end", hold.clone());
+    cfg.retry_backoff = Duration::ZERO;
+
+    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
+    let mut b = SessionBuilder::new(&paths, &cwd, cfg, Preference::Deny, "date").unwrap();
+    b.on_subagent_wake = Some(Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+    let initial = Session::new("model", "", "", false, false).unwrap();
+    let p1_id = initial.id.clone();
+
+    let mut rt = b
+        .start(
+            Storage::Create {
+                store: store.clone(),
+                session: initial,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let manager = rt.subagents.as_ref().unwrap().clone();
+    let ctx = ExecContext::new(rt.policy().clone());
+
+    // 1. bg1 finishes undelivered on P1; bg2 starts and blocks.
+    rt.tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"bg1-undelivered","prompt":"work1","run_in_background":true}"#,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while manager.pending_done_count() < 1 {
+            wake_rx.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    rt.tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"bg2-running","prompt":"work2","run_in_background":true}"#,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), bg2_entered.notified())
+        .await
+        .unwrap();
+
+    // 2. Failing / cancelled reset_for_new leaves P1, bg2 (Active), and bg1 pending notice untouched.
+    let err_cp = rt
+        .reset_for_new(&cancel, None, None, |_| {
+            Some(make_checkpoint(paths.root(), &cwd, &p1_id, false, None))
+        })
+        .await
+        .unwrap_err();
+    assert!(err_cp.contains("does not match"));
+    let (mid_src, mid_sig) = CancelSource::new();
+    let err_cancel = rt
+        .reset_for_new(
+            &mid_sig,
+            None,
+            Some(Box::new(move || {
+                mid_src.cancel();
+                Ok(Arc::new(arbitrate_state::skill::SkillSet::new()))
+            })),
+            |_| None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_cancel, "new session cancelled");
+    assert_eq!(rt.id, p1_id);
+    assert_eq!(manager.active_count(), 1);
+    assert_eq!(manager.pending_done_count(), 1);
+
+    // 3. Real reset_for_new drains & cancels bg2, clears in-memory pending WITHOUT writing Event::notified,
+    //    and allows P2 to launch bg3 normally.
+    let tools = rt.tools.clone();
+    let new_out = {
+        let reset = rt.reset_for_new(&cancel, None, None, |_| None);
+        tokio::pin!(reset);
+        tokio::select! {
+            result = &mut reset => panic!("reset finished before SessionEnd: {result:?}"),
+            () = hold.0.notified() => {}
+        }
+        let refused = tools.registry().dispatch(
+            &ctx, "agent",
+            r#"{"description":"between-parents","prompt":"must not run","run_in_background":true}"#,
+        ).await.unwrap();
+        hold.1.notify_one();
+        assert!(
+            refused.starts_with("[agent: failed reason=spawn_error]"),
+            "{refused:?}"
+        );
+        reset.await.unwrap()
+    };
+    hold.1.notify_one(); // final shutdown
+    assert_ne!(new_out.active_id, p1_id);
+    assert_eq!(manager.active_count(), 0);
+    assert_eq!(manager.pending_done_count(), 0);
+
+    let list_after_reset = manager.list_project(ListFilter::default()).await.unwrap();
+    let bg1_row = list_after_reset
+        .subagents
+        .iter()
+        .find(|s| s.description == "bg1-undelivered")
+        .unwrap();
+    let bg2_row = list_after_reset
+        .subagents
+        .iter()
+        .find(|s| s.description == "bg2-running")
+        .unwrap();
+    assert_eq!(bg1_row.status, Status::Completed);
+    assert!(
+        !bg1_row.notified,
+        "reset must NOT mark old notices notified on disk"
+    );
+    assert_eq!(bg2_row.status, Status::Failed);
+    assert_eq!(bg2_row.reason.as_deref(), Some("canceled"));
+    assert!(!bg2_row.notified);
+
+    rt.tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"bg3-new","prompt":"work3","run_in_background":true}"#,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while manager.pending_done_count() < 1 {
+            wake_rx.recv().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    run(&rt.agent, "p2 check").await;
+    {
+        let p2_reqs = provider.p2_requests.lock().unwrap();
+        assert_eq!(p2_reqs.len(), 1);
+        assert!(
+            p2_reqs[0]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("bg3 on new session"))
+        );
+        assert!(
+            p2_reqs[0]
+                .messages
+                .iter()
+                .all(|m| !m.content.contains("bg1 completed before clear"))
+        );
+    }
+    assert!(rt.shutdown().await.is_empty());
+
+    // 4. Reopening old parent P1 recovers BOTH bg1 (resumed) and bg2 (failed canceled).
+    let reopened = store.open_for_resume(&p1_id).unwrap().writer;
+    let rt_p1 = SessionBuilder::new(
+        &paths,
+        &cwd,
+        Script::new(vec![]).config(),
+        Preference::Deny,
+        "date",
+    )
+    .unwrap()
+    .start(Storage::Save(reopened), &cancel)
+    .await
+    .unwrap();
+    let p1_mgr = rt_p1.subagents.as_ref().unwrap();
+    assert_eq!(p1_mgr.recover_notices().await.unwrap(), 2);
+    let recovered = p1_mgr.pending_notices();
+    assert_eq!(recovered.len(), 2);
+    assert!(
+        recovered
+            .iter()
+            .any(|n| n.sub_sid == bg1_row.sub_sid
+                && n.summary.contains("bg1 completed before clear"))
+    );
+    assert!(
+        recovered
+            .iter()
+            .any(|n| n.sub_sid == bg2_row.sub_sid && n.summary.contains("reason=canceled"))
+    );
+    assert!(rt_p1.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn fork_and_compact_retain_parent_lock_while_bg_active_and_release_on_drain() {
+    use arbitrate_core::paths::canonical_project_root;
+    use arbitrate_core::types::Usage;
+    use arbitrate_state::{
+        session::SessionLockProbe,
+        subagents::{ListFilter, Status},
+    };
+    use arbitrate_tools::cancel::ExecContext;
+    use tokio::sync::{Notify, mpsc, watch};
+
+    struct LockTestProvider {
+        bg1_entered: Arc<Notify>,
+        bg1_release: Arc<Notify>,
+        bg2_entered: Arc<Notify>,
+        bg2_release: Arc<Notify>,
+    }
+    impl arbitrate_llm::Provider for LockTestProvider {
+        fn name(&self) -> &str {
+            "lock-retain"
+        }
+        fn chat_stream<'a>(
+            &'a self,
+            req: &'a arbitrate_llm::ChatRequest,
+            _: watch::Receiver<bool>,
+        ) -> arbitrate_llm::ProviderFuture<'a> {
+            let user = req
+                .messages
+                .iter()
+                .find(|m| m.role == "user")
+                .map(|m| m.content.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let bg1_entered = self.bg1_entered.clone();
+            let bg1_release = self.bg1_release.clone();
+            let bg2_entered = self.bg2_entered.clone();
+            let bg2_release = self.bg2_release.clone();
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    let reply = if user.starts_with("bg1") {
+                        bg1_entered.notify_one();
+                        bg1_release.notified().await;
+                        "bg1 done"
+                    } else if user.starts_with("bg2") {
+                        bg2_entered.notify_one();
+                        bg2_release.notified().await;
+                        "bg2 done"
+                    } else {
+                        "parent turn ok"
+                    };
+                    for ev in answer(reply) {
+                        let _ = tx.send(ev).await;
+                    }
+                });
+                Ok(rx)
+            })
+        }
+    }
+
+    let dir = Dir::new();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    let paths = Paths::from_root(cwd.join("home"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let (_src, cancel) = CancelSource::new();
+
+    let bg1_entered = Arc::new(Notify::new());
+    let bg1_release = Arc::new(Notify::new());
+    let bg2_entered = Arc::new(Notify::new());
+    let bg2_release = Arc::new(Notify::new());
+    let provider = Arc::new(LockTestProvider {
+        bg1_entered: bg1_entered.clone(),
+        bg1_release: bg1_release.clone(),
+        bg2_entered: bg2_entered.clone(),
+        bg2_release: bg2_release.clone(),
+    });
+    let mut cfg = AgentConfig::new(Lane::Provider(provider), "model");
+    cfg.retry_backoff = Duration::ZERO;
+
+    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
+    let mut b = SessionBuilder::new(&paths, &cwd, cfg, Preference::Deny, "date").unwrap();
+    b.on_subagent_wake = Some(Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+    let initial = Session::new("model", "", "", false, false).unwrap();
+    let p1 = initial.id.clone();
+
+    let mut rt = b
+        .start(
+            Storage::Create {
+                store: store.clone(),
+                session: initial,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let manager = rt.subagents.as_ref().unwrap().clone();
+    let ctx = ExecContext::new(rt.policy().clone());
+
+    run(&rt.agent, "seed").await;
+    let (ledger_usage, ledger_cost) = rt.tracker.cumulative_with_cost();
+    let p1_disk = store.load(&p1).unwrap().session;
+    assert_eq!(p1_disk.usage, ledger_usage);
+    assert!((p1_disk.cumulative_cost_usd - ledger_cost).abs() < 1e-12);
+
+    // 1. /branch while bg1 is active on P1 retains P1's D08 lock until bg1 drains.
+    rt.tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"bg1-on-p1","prompt":"bg1","run_in_background":true}"#,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), bg1_entered.notified())
+        .await
+        .unwrap();
+
+    let fork = rt.fork_session(|_| None).await.unwrap();
+    let p2 = fork.active_id.clone();
+    assert_eq!(fork.parent_id, p1);
+    assert!(matches!(
+        store.probe_session_lock(&p1),
+        SessionLockProbe::Alive
+    ));
+    assert!(matches!(
+        store.probe_session_lock(&p2),
+        SessionLockProbe::Alive
+    ));
+
+    // Spawn bg2 on P2 while bg1 on P1 is still active.
+    rt.tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"bg2-on-p2","prompt":"bg2","run_in_background":true}"#,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), bg2_entered.notified())
+        .await
+        .unwrap();
+
+    // Release bg1 only -> P1 lock releases once bg1 finishes terminal write, even while bg2 is active!
+    bg1_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while manager.pending_done_count() < 1 {
+            wake_rx.recv().await.unwrap();
+        }
+        loop {
+            if matches!(store.probe_session_lock(&p1), SessionLockProbe::Inactive) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(manager.active_count(), 1);
+    assert!(
+        manager
+            .pending_notices()
+            .iter()
+            .any(|n| n.description == "bg1-on-p1" && n.status == "completed")
+    );
+
+    // 2. /compact while bg2 is active on P2 retains P2's lock until bg2 finishes, and preserves generation.
+    let token = rt.compact_token().unwrap();
+    let compact = rt
+        .apply_compact_summary(
+            &token,
+            "compacted".into(),
+            Usage::default(),
+            &cancel,
+            |_| None,
+        )
+        .await
+        .unwrap();
+    let p3 = compact.active_id.clone();
+    assert_eq!(compact.snapshot_id.as_deref(), Some(p2.as_str()));
+    assert!(matches!(
+        store.probe_session_lock(&p2),
+        SessionLockProbe::Alive
+    ));
+
+    bg2_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while manager.pending_done_count() < 2 {
+            wake_rx.recv().await.unwrap();
+        }
+        loop {
+            if matches!(store.probe_session_lock(&p2), SessionLockProbe::Inactive) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let list = manager.list_project(ListFilter::default()).await.unwrap();
+    assert_eq!(list.subagents.len(), 2);
+    assert!(list.subagents.iter().all(|s| s.status == Status::Completed));
+    assert_eq!(manager.pending_done_count(), 2);
+
+    // 3. /branch and /compact with NO active bg on P3 release old parent lock immediately.
+    let fork_clean = rt.fork_session(|_| None).await.unwrap();
+    assert!(matches!(
+        store.probe_session_lock(&p3),
+        SessionLockProbe::Inactive
+    ));
+    let p4 = fork_clean.active_id;
+    let tok4 = rt.compact_token().unwrap();
+    let _compact_clean = rt
+        .apply_compact_summary(&tok4, "clean".into(), Usage::default(), &cancel, |_| None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.probe_session_lock(&p4),
+        SessionLockProbe::Inactive
+    ));
+
+    assert!(rt.shutdown().await.is_empty());
+}

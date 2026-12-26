@@ -2192,3 +2192,808 @@ async fn concurrent_out_of_order_children_pair_tool_call_ids_in_call_order() {
     );
     assert!(rt.shutdown().await.is_empty());
 }
+
+async fn wait_for_pending_notices(
+    manager: &arbitrate_agent::subagent::Manager,
+    wake_rx: &mut mpsc::UnboundedReceiver<()>,
+    target: usize,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while manager.pending_done_count() < target {
+            wake_rx
+                .recv()
+                .await
+                .expect("wake channel closed before notice arrived");
+        }
+    })
+    .await
+    .expect("timed out waiting for background notice");
+}
+
+#[tokio::test]
+async fn background_subagent_full_turn_delivery_and_parent_turn_cancel_isolation() {
+    use tokio::sync::Notify;
+
+    struct BgE2eProvider {
+        parent_requests: Mutex<Vec<arbitrate_llm::ChatRequest>>,
+        child_entered: Arc<Notify>,
+        child_release: Arc<Notify>,
+        turn2_entered: Arc<Notify>,
+        parent_step: AtomicUsize,
+    }
+    impl arbitrate_llm::Provider for BgE2eProvider {
+        fn name(&self) -> &str {
+            "bg-e2e"
+        }
+        fn chat_stream<'a>(
+            &'a self,
+            req: &'a arbitrate_llm::ChatRequest,
+            mut cancel: watch::Receiver<bool>,
+        ) -> arbitrate_llm::ProviderFuture<'a> {
+            let is_child = req
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.content.starts_with("child work"));
+            if !is_child {
+                self.parent_requests.lock().unwrap().push(req.clone());
+                let step = self.parent_step.fetch_add(1, Ordering::SeqCst);
+                let turn2_entered = self.turn2_entered.clone();
+                return Box::pin(async move {
+                    let (tx, rx) = mpsc::channel(4);
+                    tokio::spawn(async move {
+                        match step {
+                            0 => {
+                                let _ = tx
+                                    .send(call(
+                                        "bg1",
+                                        "agent",
+                                        r#"{"description":"bg-job","prompt":"child work","run_in_background":true}"#,
+                                    ))
+                                    .await;
+                                let _ = tx.send(done("tool_calls")).await;
+                            }
+                            1 => {
+                                for ev in answer("parent turn 1 done") {
+                                    let _ = tx.send(ev).await;
+                                }
+                            }
+                            2 => {
+                                turn2_entered.notify_one();
+                                while !*cancel.borrow() {
+                                    if cancel.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {
+                                for ev in answer("parent saw bg") {
+                                    let _ = tx.send(ev).await;
+                                }
+                            }
+                        }
+                    });
+                    Ok(rx)
+                });
+            }
+
+            let child_entered = self.child_entered.clone();
+            let child_release = self.child_release.clone();
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    child_entered.notify_one();
+                    child_release.notified().await;
+                    for ev in answer("bg result") {
+                        let _ = tx.send(ev).await;
+                    }
+                });
+                Ok(rx)
+            })
+        }
+    }
+
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("home"));
+    let child_entered = Arc::new(Notify::new());
+    let child_release = Arc::new(Notify::new());
+    let turn2_entered = Arc::new(Notify::new());
+    let provider = Arc::new(BgE2eProvider {
+        parent_requests: Mutex::new(Vec::new()),
+        child_entered: child_entered.clone(),
+        child_release: child_release.clone(),
+        turn2_entered: turn2_entered.clone(),
+        parent_step: AtomicUsize::new(0),
+    });
+    let mut cfg = arbitrate_agent::AgentConfig::new(Lane::Provider(provider.clone()), "model");
+    cfg.retry_backoff = Duration::ZERO;
+
+    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
+    let mut b = SessionBuilder::new(&paths, &dir.0, cfg, Preference::Deny, "date").unwrap();
+    b.on_subagent_wake = Some(Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+    let rt = b
+        .start(create(&paths), &CancelSource::new().1)
+        .await
+        .unwrap();
+    let manager = rt.subagents.as_ref().unwrap().clone();
+
+    // Parent Turn 1 spawns background child and returns immediately.
+    run(&rt.agent, "start bg").await;
+    tokio::time::timeout(Duration::from_secs(5), child_entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(manager.active_count(), 1);
+    assert_eq!(manager.pending_done_count(), 0);
+    assert!(wake_rx.try_recv().is_ok());
+
+    {
+        let reqs = provider.parent_requests.lock().unwrap();
+        let tool_msg = reqs[1]
+            .messages
+            .iter()
+            .find(|m| m.tool_call_id == "bg1")
+            .unwrap();
+        assert!(
+            tool_msg
+                .content
+                .starts_with("[agent: background started sub-sid="),
+            "{}",
+            tool_msg.content
+        );
+    }
+
+    // Cancelling parent Turn 2 (Esc) must NOT kill the running background subagent.
+    let (_t2_src, t2_sig) = CancelSource::new();
+    let mut t2_rx = rt.agent.prompt("turn 2 to cancel", t2_sig).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), turn2_entered.notified())
+        .await
+        .unwrap();
+    rt.agent.control().cancel();
+    while t2_rx.recv().await.is_some() {}
+    rt.agent.wait_idle().await;
+    assert_eq!(manager.active_count(), 1);
+
+    // Release background child and wait deterministically for notice enqueue.
+    child_release.notify_one();
+    wait_for_pending_notices(&manager, &mut wake_rx, 1).await;
+    assert_eq!(manager.active_count(), 0);
+    let notice = manager.latest_pending_notice().unwrap();
+    assert_eq!(notice.status, "completed");
+    assert!(
+        notice
+            .summary
+            .starts_with("[agent: background done sub-sid="),
+        "{}",
+        notice.summary
+    );
+
+    // Next parent turn injects `<context>\n...\n</context>` and marks notified.
+    run(&rt.agent, "check bg result").await;
+    assert_eq!(manager.pending_done_count(), 0);
+    {
+        let reqs = provider.parent_requests.lock().unwrap();
+        let last_req = reqs.last().unwrap();
+        let ctx_msg = last_req
+            .messages
+            .iter()
+            .find(|m| {
+                m.role == "user" && m.content.starts_with("<context>\n[agent: background done")
+            })
+            .expect("background notice must be injected as <context> user message");
+        assert!(ctx_msg.content.contains("bg result"));
+        assert!(ctx_msg.content.ends_with("\n</context>"));
+    }
+    let list = manager.list_project(ListFilter::default()).await.unwrap();
+    assert_eq!(list.subagents.len(), 1);
+    assert_eq!(list.subagents[0].status, Status::Completed);
+    assert!(list.subagents[0].notified);
+    assert_eq!(rt.tracker.cumulative().total_tokens, 28);
+    assert!(rt.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn background_route_provider_and_invalid_route_rejected() {
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("home"));
+    let parent_script = Script::new(vec![answer("parent saw routed")]);
+    let glm_script = Script::new(vec![answer("glm bg ok")]);
+
+    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
+    let mut builder = SessionBuilder::new(
+        &paths,
+        &dir.0,
+        parent_script.config(),
+        Preference::Deny,
+        "date",
+    )
+    .unwrap();
+    builder.routes.glm = Some(Lane::Provider(glm_script.clone()));
+    builder.on_subagent_wake = Some(Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+    let rt = builder
+        .start(create(&paths), &CancelSource::new().1)
+        .await
+        .unwrap();
+    let manager = rt.subagents.as_ref().unwrap().clone();
+    let ctx = ExecContext::new(rt.policy().clone());
+
+    let bad = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"bad-route","prompt":"p","provider":"unknown","run_in_background":true}"#,
+        )
+        .await
+        .unwrap();
+    assert!(
+        bad.starts_with("[agent: failed reason=spawn_error]"),
+        "{bad}"
+    );
+    assert!(!paths.subagents_index(&dir.0).exists());
+
+    let ok = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"glm-route","prompt":"p","provider":"glm","run_in_background":true}"#,
+        )
+        .await
+        .unwrap();
+    assert!(
+        ok.starts_with("[agent: background started sub-sid="),
+        "{ok}"
+    );
+    wait_for_pending_notices(&manager, &mut wake_rx, 1).await;
+    assert_eq!(glm_script.requests.lock().unwrap().len(), 1);
+
+    run(&rt.agent, "deliver").await;
+    let parent_reqs = parent_script.requests.lock().unwrap();
+    assert!(
+        parent_reqs[0]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("glm bg ok"))
+    );
+    assert!(rt.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn sync_and_background_continuation_lifecycle_live_sysprompt_and_billing() {
+    use arbitrate_tools::spawner::{format_background_done, format_continued};
+
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("home"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let (_src, cancel) = CancelSource::new();
+
+    // Session 1: spawn initial child under old date & project_section.
+    let script1 = Script::new(vec![answer("first child answer")]);
+    let mut b1 = SessionBuilder::new(
+        &paths,
+        &dir.0,
+        script1.config(),
+        Preference::Deny,
+        "2026-01-01",
+    )
+    .unwrap();
+    b1.project_section = "OLD_PROJ_SECTION".into();
+    let rt1 = b1
+        .start(
+            Storage::Create {
+                store: store.clone(),
+                session: Session::new("model", "", "", false, false).unwrap(),
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let ctx1 = ExecContext::new(rt1.policy().clone());
+    let r1 = rt1
+        .tools
+        .registry()
+        .dispatch(
+            &ctx1,
+            "agent",
+            r#"{"description":"first-run","prompt":"step 1","subagent_type":"general-purpose"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(
+        r1.starts_with("[agent: completed] first child answer"),
+        "{r1}"
+    );
+    assert_eq!(rt1.tracker.cumulative().total_tokens, 7);
+
+    let list1 = rt1
+        .subagents
+        .as_ref()
+        .unwrap()
+        .list_project(ListFilter::default())
+        .await
+        .unwrap();
+    let child1_id = list1.subagents[0].sub_sid.clone();
+    let child1_transcript_path = paths
+        .subagent_session_dir(&dir.0, &rt1.id, &child1_id)
+        .unwrap()
+        .join("transcript.jsonl");
+    let child1_bytes_before = std::fs::read(&child1_transcript_path).unwrap();
+    assert!(rt1.shutdown().await.is_empty());
+
+    // Restart into a brand-new SessionRuntime with updated date, project_section, and a new skill.
+    let skill_dir = dir.0.join(".arbitrate").join("skills").join("fresh-skill");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: fresh-skill\ndescription: newly added skill\n---\nSkill body\n",
+    )
+    .unwrap();
+    let (loaded_skills, _) = arbitrate_state::skill::load(&arbitrate_state::skill::LoadOptions {
+        project_dir: Some(dir.0.clone()),
+        user_skills_dir: Some(paths.user_skills()),
+    });
+
+    let script2 = Script::new(vec![
+        answer("second child answer"),
+        answer("third bg answer"),
+        answer("parent ack"),
+    ]);
+    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
+    let mut b2 = SessionBuilder::new(
+        &paths,
+        &dir.0,
+        script2.config(),
+        Preference::Deny,
+        "2026-12-25",
+    )
+    .unwrap();
+    b2.project_section = "LIVE_NEW_PROJECT_SECTION".into();
+    b2.skills = Arc::new(loaded_skills);
+    b2.on_subagent_wake = Some(Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+    let rt2 = b2
+        .start(
+            Storage::Create {
+                store,
+                session: Session::new("model", "", "", false, false).unwrap(),
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let manager2 = rt2.subagents.as_ref().unwrap().clone();
+    let ctx2 = ExecContext::new(rt2.policy().clone());
+
+    // Sync continuation passing a mismatched subagent_type ("explore") -> rec.agent_type ("general-purpose") wins.
+    let r2 = rt2
+        .tools
+        .registry()
+        .dispatch(
+            &ctx2,
+            "agent",
+            &serde_json::json!({
+                "description": "cont-sync",
+                "prompt": "follow up 2",
+                "session_id": child1_id,
+                "subagent_type": "explore"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let list2 = manager2.list_project(ListFilter::default()).await.unwrap();
+    let child2_rec = list2
+        .subagents
+        .iter()
+        .find(|s| s.description == "cont-sync")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        r2,
+        format_continued(&child2_rec.sub_sid, &child1_id, "second child answer", 1, 7)
+    );
+    assert_eq!(child2_rec.resumed_from.as_deref(), Some(child1_id.as_str()));
+    assert!(!child2_rec.background);
+
+    // Original transcript untouched; new transcript self-contained; fresh system prompt assembled live;
+    // fresh Tracker bills only the 7 tokens of the continuation turn.
+    assert_eq!(
+        std::fs::read(&child1_transcript_path).unwrap(),
+        child1_bytes_before
+    );
+    assert_eq!(rt2.tracker.cumulative().total_tokens, 7);
+
+    {
+        let reqs = script2.requests.lock().unwrap();
+        let sys = &reqs[0].messages[0].content;
+        assert!(sys.contains("2026-12-25"), "{sys}");
+        assert!(sys.contains("LIVE_NEW_PROJECT_SECTION"), "{sys}");
+        assert!(sys.contains("fresh-skill"), "{sys}");
+        assert!(!sys.contains("2026-01-01"), "{sys}");
+        assert!(!sys.contains("OLD_PROJ_SECTION"), "{sys}");
+        let non_sys: Vec<(&str, &str)> = reqs[0]
+            .messages
+            .iter()
+            .skip(1)
+            .map(|m| (m.role.as_str(), m.content.as_str()))
+            .collect();
+        assert_eq!(non_sys.len(), 3, "{non_sys:?}");
+        assert_eq!(non_sys[0].0, "user");
+        assert!(non_sys[0].1.starts_with("step 1"), "{:?}", non_sys[0]);
+        assert_eq!(non_sys[1], ("assistant", "first child answer"));
+        assert_eq!(non_sys[2].0, "user");
+        assert!(non_sys[2].1.starts_with("follow up 2"), "{:?}", non_sys[2]);
+    }
+
+    let child2_loaded = arbitrate_state::subagents::SubagentStore::new(&paths, &dir.0)
+        .load_transcript(&rt2.id, &child2_rec.sub_sid)
+        .unwrap();
+    assert_eq!(child2_loaded.id, child2_rec.sub_sid);
+    assert_eq!(child2_loaded.messages[0].role, "system");
+    assert!(child2_loaded.messages[0].content.contains("2026-12-25"));
+    assert!(
+        child2_loaded.messages[0]
+            .content
+            .contains("LIVE_NEW_PROJECT_SECTION")
+    );
+    let child2_msgs: Vec<(&str, &str)> = child2_loaded
+        .messages
+        .iter()
+        .skip(1)
+        .map(|m| (m.role.as_str(), m.content.as_str()))
+        .collect();
+    assert_eq!(child2_msgs.len(), 4, "{child2_msgs:?}");
+    assert_eq!(child2_msgs[0].0, "user");
+    assert!(
+        child2_msgs[0].1.starts_with("step 1"),
+        "{:?}",
+        child2_msgs[0]
+    );
+    assert_eq!(child2_msgs[1], ("assistant", "first child answer"));
+    assert_eq!(child2_msgs[2].0, "user");
+    assert!(
+        child2_msgs[2].1.starts_with("follow up 2"),
+        "{:?}",
+        child2_msgs[2]
+    );
+    assert_eq!(child2_msgs[3], ("assistant", "second child answer"));
+
+    // Background continuation via short SID suffix.
+    let short2 = child2_rec.sub_sid.rsplit('-').next().unwrap();
+    let r3 = rt2
+        .tools
+        .registry()
+        .dispatch(
+            &ctx2,
+            "agent",
+            &serde_json::json!({
+                "description": "cont-bg",
+                "prompt": "follow up 3",
+                "session_id": short2,
+                "run_in_background": true
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        r3.starts_with("[agent: background started sub-sid="),
+        "{r3}"
+    );
+    wait_for_pending_notices(&manager2, &mut wake_rx, 1).await;
+
+    let list3 = manager2.list_project(ListFilter::default()).await.unwrap();
+    let child3_rec = list3
+        .subagents
+        .iter()
+        .find(|s| s.description == "cont-bg")
+        .unwrap();
+    assert!(child3_rec.background);
+    assert_eq!(
+        child3_rec.resumed_from.as_deref(),
+        Some(child2_rec.sub_sid.as_str())
+    );
+    let notice = manager2.latest_pending_notice().unwrap();
+    assert_eq!(
+        notice.summary,
+        format_background_done(
+            &child3_rec.sub_sid,
+            Some(&child2_rec.sub_sid),
+            "third bg answer",
+            1,
+            7
+        )
+    );
+
+    // Raw index line for child3 started event explicitly has background=true & resumed_from.
+    let raw = std::fs::read_to_string(paths.subagents_index(&dir.0)).unwrap();
+    let started3: serde_json::Value = raw
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["event"] == "started" && v["sub_sid"] == child3_rec.sub_sid)
+        .unwrap();
+    assert_eq!(started3["background"], true);
+    assert_eq!(started3["resumed_from"], child2_rec.sub_sid);
+
+    run(&rt2.agent, "deliver bg cont").await;
+    assert_eq!(manager2.pending_done_count(), 0);
+    assert!(rt2.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn continuation_max_turns_and_empty_reply_fail_without_reusing_old_assistant() {
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("home"));
+    std::fs::write(dir.0.join("note.txt"), "hello").unwrap();
+
+    let script = Script::new(vec![
+        // Initial child completes with valid assistant message.
+        answer("old valid assistant answer"),
+        // Continuation 1 hits max_turns=1 on a tool call.
+        vec![
+            call("r1", "read", r#"{"path":"note.txt"}"#),
+            done("tool_calls"),
+        ],
+        // Continuation 2 returns empty text twice (retry).
+        vec![done("stop")],
+        vec![done("stop")],
+        // Continuation 3 returns whitespace-only text.
+        vec![
+            arbitrate_llm::Event::TextDelta("   \n\t ".into()),
+            done("stop"),
+        ],
+    ]);
+    let mut cfg = script.config();
+    cfg.max_turns = 1;
+    let rt = SessionBuilder::new(&paths, &dir.0, cfg, Preference::Deny, "date")
+        .unwrap()
+        .start(create(&paths), &CancelSource::new().1)
+        .await
+        .unwrap();
+    let ctx = ExecContext::new(rt.policy().clone());
+
+    let seed = rt
+        .tools
+        .registry()
+        .dispatch(&ctx, "agent", INPUT)
+        .await
+        .unwrap();
+    assert!(
+        seed.starts_with("[agent: completed] old valid assistant answer"),
+        "{seed}"
+    );
+    let seed_sid = rt
+        .subagents
+        .as_ref()
+        .unwrap()
+        .list_project(ListFilter::default())
+        .await
+        .unwrap()
+        .subagents[0]
+        .sub_sid
+        .clone();
+
+    for label in ["max-turns", "empty", "whitespace"] {
+        let reply = rt
+            .tools
+            .registry()
+            .dispatch(
+                &ctx,
+                "agent",
+                &serde_json::json!({
+                    "description": label,
+                    "prompt": "continue",
+                    "session_id": seed_sid
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            reply.starts_with("[agent: failed reason=spawn_error]"),
+            "{label}: {reply}"
+        );
+        assert!(
+            !reply.contains("old valid assistant answer"),
+            "{label} must never reuse old history: {reply}"
+        );
+    }
+    assert!(rt.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn continuation_across_compact_plan_analyze_and_optional_new_worktree() {
+    use arbitrate_tools::permission::Workflow;
+
+    let dir = Dir::new();
+    let home = dir.0.join("home");
+    init_git(&dir.0, &home);
+    let paths = Paths::from_root(&home);
+    let (_src, cancel) = CancelSource::new();
+
+    let script = Script::new(vec![
+        answer("wt-1"),
+        answer("exp-1"),
+        answer("compact summary"),
+        answer("exp-cont"),
+        answer("cont-no-wt"),
+        answer("cont-new-wt"),
+    ]);
+    let mut rt = SessionBuilder::new(&paths, &dir.0, script.config(), Preference::Yolo, "date")
+        .unwrap()
+        .start(create(&paths), &cancel)
+        .await
+        .unwrap();
+    let ctx = ExecContext::new(rt.policy().clone());
+
+    let r_wt = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"wt-seed","prompt":"run","isolation":"worktree"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(r_wt.starts_with("[agent: completed] wt-1"), "{r_wt}");
+
+    let r_exp = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            r#"{"description":"exp-seed","prompt":"inspect","subagent_type":"explore"}"#,
+        )
+        .await
+        .unwrap();
+    assert!(r_exp.starts_with("[agent: completed] exp-1"), "{r_exp}");
+
+    let manager = rt.subagents.as_ref().unwrap().clone();
+    let list_before = manager.list_project(ListFilter::default()).await.unwrap();
+    let wt_seed = list_before
+        .subagents
+        .iter()
+        .find(|s| s.description == "wt-seed")
+        .unwrap()
+        .clone();
+    let exp_seed = list_before
+        .subagents
+        .iter()
+        .find(|s| s.description == "exp-seed")
+        .unwrap()
+        .clone();
+    let old_wt = wt_seed.worktree_path.clone().unwrap();
+
+    // Compact parent session -> active_id changes, continuation still resolves across /compact.
+    let compact = rt.compact_session(&cancel, |_| None).await.unwrap();
+    assert_ne!(compact.active_id, wt_seed.parent_sid);
+
+    // PlanAnalyze rejects non-readonly historical type even if caller passes "explore",
+    // and allows readonly historical type even without passing subagent_type.
+    rt.policy().set_workflow(Workflow::PlanAnalyze);
+    let denied = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            &serde_json::json!({
+                "description": "try-gp",
+                "prompt": "follow",
+                "session_id": wt_seed.sub_sid,
+                "subagent_type": "explore"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap_err();
+    assert!(denied.is_denied());
+
+    let allowed = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            &serde_json::json!({
+                "description": "cont-exp",
+                "prompt": "follow",
+                "session_id": exp_seed.sub_sid
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        allowed.starts_with("[agent: completed] exp-cont"),
+        "{allowed}"
+    );
+    rt.policy().set_workflow(Workflow::None);
+
+    // Sync continuation with isolation=none runs in parent cwd (does not inherit old_wt);
+    // sync continuation with isolation=worktree allocates a brand-new worktree.
+    let r_no_wt = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            &serde_json::json!({
+                "description": "cont-no-wt",
+                "prompt": "follow",
+                "session_id": wt_seed.sub_sid
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        r_no_wt.starts_with("[agent: completed] cont-no-wt"),
+        "{r_no_wt}"
+    );
+
+    let r_new_wt = rt
+        .tools
+        .registry()
+        .dispatch(
+            &ctx,
+            "agent",
+            &serde_json::json!({
+                "description": "cont-new-wt",
+                "prompt": "follow",
+                "session_id": wt_seed.sub_sid,
+                "isolation": "worktree"
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        r_new_wt.starts_with("[agent: completed] cont-new-wt"),
+        "{r_new_wt}"
+    );
+
+    let list_after = manager.list_project(ListFilter::default()).await.unwrap();
+    let rec_no_wt = list_after
+        .subagents
+        .iter()
+        .find(|s| s.description == "cont-no-wt")
+        .unwrap();
+    assert_eq!(rec_no_wt.parent_sid, compact.active_id);
+    assert_eq!(rec_no_wt.worktree_path, None);
+
+    let rec_new_wt = list_after
+        .subagents
+        .iter()
+        .find(|s| s.description == "cont-new-wt")
+        .unwrap();
+    let new_wt = rec_new_wt.worktree_path.as_ref().unwrap();
+    assert_ne!(new_wt, &old_wt);
+
+    {
+        let reqs = script.requests.lock().unwrap();
+        let no_wt_sys = &reqs[4].messages[0].content;
+        assert!(
+            no_wt_sys.contains(&dir.0.display().to_string()),
+            "{no_wt_sys}"
+        );
+        assert!(
+            !no_wt_sys.contains(&old_wt.display().to_string()),
+            "{no_wt_sys}"
+        );
+        let new_wt_sys = &reqs[5].messages[0].content;
+        assert!(
+            new_wt_sys.contains(&new_wt.display().to_string()),
+            "{new_wt_sys}"
+        );
+    }
+    assert!(rt.shutdown().await.is_empty());
+}

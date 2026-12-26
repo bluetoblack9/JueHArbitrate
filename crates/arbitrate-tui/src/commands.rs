@@ -218,7 +218,7 @@ pub(crate) const ALL: &[Command] = &[
     command(
         "/agents",
         "/agents [--all|types]",
-        "Subagent listing is planned for M4.",
+        "List subagents for this session (--all for project-wide, types for definitions).",
     ),
     command(
         "/worktrees",

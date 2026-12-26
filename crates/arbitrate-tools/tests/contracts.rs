@@ -74,9 +74,14 @@ impl AgentSpawner for StubSpawner {
     fn spawn(&self, ctx: ExecContext, request: SpawnRequest) -> SpawnFuture<'_> {
         Box::pin(async move {
             assert_eq!(ctx.policy().pref(), Preference::Deny);
+            let status = if request.background {
+                SpawnStatus::BackgroundStarted
+            } else {
+                SpawnStatus::Completed
+            };
             Ok(SpawnResult {
                 subagent_id: "sub-1".into(),
-                status: SpawnStatus::Completed,
+                status,
                 output: format!("echo:{}", request.prompt),
                 diagnostics: Vec::new(),
             })
@@ -172,9 +177,29 @@ async fn tools_decoupling_traits_and_provider_neutral_dto_work() {
                 model: String::new(),
                 isolation: Isolation::None,
                 parent_turn: 0,
+                background: false,
+                session_id: String::new(),
             },
         )
         .await
         .unwrap();
+    assert_eq!(spawned.status, SpawnStatus::Completed);
     assert_eq!(spawned.output, "echo:inspect");
+
+    let bg_ctx = ExecContext::new(Arc::new(Policy::new(".", Preference::Deny).unwrap()));
+    let bg_spawned = spawner
+        .spawn(
+            bg_ctx,
+            SpawnRequest {
+                description: "Check bg contract".into(),
+                agent_type: "research".into(),
+                prompt: "inspect-bg".into(),
+                background: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bg_spawned.status, SpawnStatus::BackgroundStarted);
+    assert_eq!(bg_spawned.output, "echo:inspect-bg");
 }

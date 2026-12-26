@@ -9,7 +9,10 @@ use crate::{
     markdown::ThemeKind,
     model::{Model, Startup},
     msg::{Effect, Msg},
-    ports::{CommandResult, Host, TuiOptions, WorktreePanelProvider},
+    ports::{
+        AgentsPanelView, AgentsQuery, CommandResult, Host, SubagentPanelProvider, TuiOptions,
+        WorktreePanelProvider,
+    },
     render::Block,
     terminal::InlineTerminal,
 };
@@ -122,7 +125,175 @@ fn truncate_column(text: &str, width: usize) -> String {
     if text.chars().count() <= width {
         return text.into();
     }
+    if width <= 1 {
+        return text.chars().take(width).collect();
+    }
     text.chars().take(width - 1).chain(['…']).collect()
+}
+
+fn collapse_one_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
+
+fn truncate_one_line(text: &str, max_scalars: usize) -> String {
+    let flat = collapse_one_line(text);
+    if flat.chars().count() <= max_scalars {
+        return flat;
+    }
+    flat.chars().take(max_scalars).chain(['…']).collect()
+}
+
+fn short_sub_sid(sub_sid: &str) -> &str {
+    match sub_sid.rsplit_once('-') {
+        Some((_, tail)) if !tail.is_empty() => tail,
+        _ => sub_sid,
+    }
+}
+
+async fn agents_panel(
+    provider: Option<&dyn SubagentPanelProvider>,
+    query: AgentsQuery,
+    parent: CancelSignal,
+) -> Vec<Block> {
+    let Some(provider) = provider else {
+        let msg = match query {
+            AgentsQuery::Types => {
+                "/agents types: unavailable (--no-save or session not initialised)"
+            }
+            AgentsQuery::Session | AgentsQuery::All => {
+                "/agents: unavailable (--no-save or session not initialised)"
+            }
+        };
+        return vec![Block::Notice(msg.into())];
+    };
+    let (cancel, signal) = parent.child();
+    let fut = provider.query_panel(query, signal);
+    tokio::pin!(fut);
+    let result = tokio::select! {
+        biased;
+        () = parent.cancelled() => {
+            cancel.cancel();
+            let _ = fut.await;
+            return vec![];
+        }
+        () = tokio::time::sleep(Duration::from_secs(5)) => {
+            cancel.cancel();
+            let _ = fut.await;
+            Err("timed out".into())
+        }
+        result = &mut fut => result,
+    };
+    let view = match result {
+        Ok(view) => view,
+        Err(error) => return vec![Block::Error(format!("/agents: {error}"))],
+    };
+    match view {
+        AgentsPanelView::Unavailable { message } => vec![Block::Notice(message)],
+        AgentsPanelView::Rows {
+            show_all,
+            current_sid,
+            rows,
+            project_total,
+            custom_types_count,
+        } => {
+            let mut blocks = Vec::new();
+            let project_wide = show_all || current_sid.is_empty();
+            if rows.is_empty() {
+                if !project_wide && project_total > 0 {
+                    blocks.push(Block::Notice(format!(
+                        "no subagents in this session yet — pass `--all` to see {project_total} from prior sessions in this project"
+                    )));
+                } else {
+                    blocks.push(Block::Notice(
+                        "no subagents in this project yet — the model spawns them via the `agent` tool".into(),
+                    ));
+                }
+            } else {
+                let banner = if project_wide {
+                    format!("scope: all project sessions ({} subagents)", rows.len())
+                } else {
+                    format!(
+                        "scope: current session {} ({} subagents) — pass `--all` for project-wide",
+                        short_sub_sid(&current_sid),
+                        rows.len()
+                    )
+                };
+                blocks.push(Block::Notice(banner));
+                let mut lines = vec![format!(
+                    "{:<8} {:<11} {:<4} {:<10} {:<50} {:>8}",
+                    "SUB-SID", "TYPE", "MODE", "STATUS", "DESCRIPTION", "TOKENS"
+                )];
+                lines.extend(rows.into_iter().map(|row| {
+                    let mode = if row.background && row.notified {
+                        "bg✓"
+                    } else if row.background {
+                        "bg"
+                    } else {
+                        "-"
+                    };
+                    let desc = collapse_one_line(&row.description);
+                    format!(
+                        "{:<8} {:<11} {:<4} {:<10} {:<50} {:>8}",
+                        truncate_column(short_sub_sid(&row.sub_sid), 8),
+                        truncate_column(&row.agent_type, 11),
+                        mode,
+                        truncate_column(&row.status, 10),
+                        truncate_column(&desc, 50),
+                        row.total_tokens
+                    )
+                }));
+                blocks.push(Block::Output(lines.join("\n")));
+            }
+            if custom_types_count > 0 {
+                blocks.push(Block::Notice(format!(
+                    "{custom_types_count} custom agent type(s) defined — /agents types to list them"
+                )));
+            }
+            blocks
+        }
+        AgentsPanelView::Types { rows } => {
+            let mut blocks = vec![Block::Notice(format!(
+                "{} agent type(s) defined (project > user > config > builtin on name collision)",
+                rows.len()
+            ))];
+            let mut lines = vec![format!(
+                "{:<18} {:<8} {:<22} DESCRIPTION",
+                "TYPE", "ORIGIN", "LANE"
+            )];
+            let mut overrides = Vec::new();
+            for row in rows {
+                let mut lane = match (!row.provider.is_empty(), !row.model.is_empty()) {
+                    (true, true) => format!("{}/{}", row.provider, row.model),
+                    (true, false) => row.provider,
+                    (false, true) => row.model,
+                    (false, false) => "inherit".into(),
+                };
+                if !row.effort.is_empty() {
+                    lane.push_str(&format!(" effort={}", row.effort));
+                }
+                let desc = collapse_one_line(&row.description);
+                lines.push(format!(
+                    "{:<18} {:<8} {:<22} {}",
+                    truncate_column(&row.name, 18),
+                    truncate_column(&row.origin, 8),
+                    truncate_column(&lane, 22),
+                    truncate_column(&desc, 60),
+                ));
+                if !row.shadowed.is_empty() {
+                    overrides.push(format!(
+                        "{} overrides: {}",
+                        row.name,
+                        row.shadowed.join(", ")
+                    ));
+                }
+            }
+            blocks.push(Block::Output(lines.join("\n")));
+            for line in overrides {
+                blocks.push(Block::Notice(line));
+            }
+            blocks
+        }
+    }
 }
 
 type Probe = Box<dyn FnOnce() -> (ThemeKind, Vec<TerminalInput>) + Send>;
@@ -342,6 +513,7 @@ impl Jobs {
                 let runner = rt.options.subcommands.clone();
                 let upgrade = rt.options.upgrade.clone();
                 let worktrees = rt.options.m4_slots.worktrees.clone();
+                let subagents = rt.options.m4_slots.subagents.clone();
                 self.tasks.spawn(async move {
                     use crate::ports::CommandRequest;
                     let result = match request {
@@ -376,6 +548,9 @@ impl Jobs {
                         },
                         CommandRequest::Worktrees => Ok(CommandResult::Blocks(
                             worktree_panel(worktrees.as_deref(), signal).await,
+                        )),
+                        CommandRequest::Agents(query) => Ok(CommandResult::Blocks(
+                            agents_panel(subagents.as_deref(), query, signal).await,
                         )),
                         other => host.command(other, signal).await,
                     };
@@ -545,10 +720,11 @@ pub async fn drive<B: Backend>(
         KeyLog::open(rt.keylog.as_deref(), protected).ok().flatten()
     };
     model.start.log_keys = log.is_some();
+    let mut last_announced_sub_sid: Option<String> = None;
     let result = async {
         let mut next = Some(Msg::Start);
         loop {
-            let msg = if let Some(msg) = next.take() {
+            let mut msg = if let Some(msg) = next.take() {
                 msg
             } else {
                 let period = if model.welcome() && model.frame < 4 {
@@ -624,6 +800,20 @@ pub async fn drive<B: Backend>(
             if rt.input_ack.is_some() && matches!(&msg, Msg::Core(CoreMsg::Key(_))) {
                 awaiting_ack = true;
             }
+            if let Msg::Core(CoreMsg::M4Wake(ref mut wake)) = msg
+                && wake.source == "subagent"
+                && wake.summary.is_empty()
+                && let Some(sub) = &rt.options.m4_slots.subagents
+                && let Some(latest) = sub.latest_pending_notice()
+                && last_announced_sub_sid.as_deref() != Some(latest.sub_sid.as_str())
+            {
+                last_announced_sub_sid = Some(latest.sub_sid.clone());
+                wake.summary = format!(
+                    "  ⤴ background agent {}: {} — send any message to ingest the result",
+                    latest.status,
+                    truncate_one_line(&latest.description, 60)
+                );
+            }
             let mut effects = VecDeque::from(model.update(msg));
             let mut quit = false;
             while let Some(effect) = effects.pop_front() {
@@ -647,6 +837,14 @@ pub async fn drive<B: Backend>(
             jobs.flush(terminal, model.theme()).map_err(backend_error)?;
             if quit {
                 break;
+            }
+            if let Some(sub) = &rt.options.m4_slots.subagents {
+                let (active, bg_done) = sub.badge_counts();
+                model.start.status.agents = active;
+                model.start.status.bg_done = bg_done;
+                if bg_done == 0 {
+                    last_announced_sub_sid = None;
+                }
             }
             loop_driver::render_model(terminal, model).map_err(backend_error)?;
             if awaiting_ack

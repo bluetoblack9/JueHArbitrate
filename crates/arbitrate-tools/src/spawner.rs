@@ -1,4 +1,4 @@
-//! Interfaces and validation for foreground child agents.
+//! Interfaces and validation for foreground, background, and continued child agents.
 
 use std::{collections::BTreeSet, future::Future, pin::Pin, sync::Arc};
 
@@ -19,12 +19,14 @@ pub(crate) const FIELDS: &[&str] = &[
     "prompt",
     "subagent_type",
     "isolation",
+    "run_in_background",
+    "session_id",
     "provider",
     "model",
 ];
 pub(crate) const GENERAL_PURPOSE: &str = "general-purpose";
 pub(crate) const DESCRIPTION_BYTES: usize = 120;
-const MAX_PROMPT_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_PROMPT_BYTES: usize = 32 * 1024;
 const MAX_SUMMARY_BYTES: usize = 4096;
 const EXCLUDED_TOOLS: &[&str] = &["agent", "ask_user"];
 
@@ -36,7 +38,7 @@ pub enum Isolation {
 }
 
 /// Request passed across the tools-to-agent boundary without referencing agent types.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpawnRequest {
     pub description: String,
     pub prompt: String,
@@ -45,11 +47,14 @@ pub struct SpawnRequest {
     pub model: String,
     pub isolation: Isolation,
     pub parent_turn: usize,
+    pub background: bool,
+    pub session_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnStatus {
     Completed,
+    BackgroundStarted,
     Failed,
     Killed,
 }
@@ -65,7 +70,7 @@ pub struct SpawnResult {
 pub type SpawnFuture<'a> =
     Pin<Box<dyn Future<Output = Result<SpawnResult, ToolError>> + Send + 'a>>;
 
-/// Trusted host implementation of the foreground execution boundary.
+/// Trusted host implementation of the foreground, background, and continuation execution boundary.
 pub trait AgentSpawner: Send + Sync {
     fn spawn(&self, ctx: ExecContext, request: SpawnRequest) -> SpawnFuture<'_>;
 }
@@ -328,14 +333,14 @@ fn unknown_file_tools<'a>(def: &'a Definition, parent: &BTreeSet<&str>) -> BTree
         .collect()
 }
 
-fn short_sid(sub_id: &str) -> &str {
+pub fn short_sid(sub_id: &str) -> &str {
     match sub_id.rsplit_once('-') {
         Some((_, last)) if !last.is_empty() => last,
         _ => sub_id,
     }
 }
 
-pub fn format_completed(sub_id: &str, summary: &str, turns: usize, total_tokens: i64) -> String {
+fn format_headline_and_body(summary: &str) -> (&str, &str, &'static str) {
     let headline = summary
         .lines()
         .map(str::trim)
@@ -350,9 +355,29 @@ pub fn format_completed(sub_id: &str, summary: &str, turns: usize, total_tokens:
     } else {
         (summary, "")
     };
+    (headline, body, suffix)
+}
+
+pub fn format_completed(sub_id: &str, summary: &str, turns: usize, total_tokens: i64) -> String {
+    let (headline, body, suffix) = format_headline_and_body(summary);
     let id = short_sid(sub_id);
     format!(
         "[agent: completed] {headline}\n\n{body}{suffix}\n\n— sub-sid: {id} · turns: {turns} · tokens: {total_tokens}"
+    )
+}
+
+pub fn format_continued(
+    sub_id: &str,
+    resumed_from: &str,
+    summary: &str,
+    turns: usize,
+    total_tokens: i64,
+) -> String {
+    let (headline, body, suffix) = format_headline_and_body(summary);
+    let id = short_sid(sub_id);
+    let old = short_sid(resumed_from);
+    format!(
+        "[agent: completed] {headline}\n\n{body}{suffix}\n\n— sub-sid: {id} · resumed-from: {old} · turns: {turns} · tokens: {total_tokens}"
     )
 }
 
@@ -360,4 +385,67 @@ pub fn format_failed(sub_id: &str, reason: &str, hint: &str) -> String {
     let gap = if hint.is_empty() { "" } else { " " };
     let id = short_sid(sub_id);
     format!("[agent: failed reason={reason}]{gap}{hint}\n\n— sub-sid: {id}")
+}
+
+pub fn format_background_started(full_sub_id: &str, description: &str) -> String {
+    format!(
+        "[agent: background started sub-sid={full_sub_id}] {description}\n\n— runner active; final summary will arrive as a <context> note on a later turn (or on resume). Track via /agents."
+    )
+}
+
+pub fn format_background_done(
+    full_sub_id: &str,
+    resumed_from: Option<&str>,
+    summary: &str,
+    turns: usize,
+    total_tokens: i64,
+) -> String {
+    let (headline, body, suffix) = format_headline_and_body(summary);
+    let id = short_sid(full_sub_id);
+    let lineage = match resumed_from.filter(|s| !s.is_empty()) {
+        Some(old) => format!(" · resumed-from: {}", short_sid(old)),
+        None => String::new(),
+    };
+    format!(
+        "[agent: background done sub-sid={full_sub_id}] {headline}\n\n{body}{suffix}\n\n— sub-sid: {id}{lineage} · turns: {turns} · tokens: {total_tokens}"
+    )
+}
+
+pub fn format_background_failed(sub_id: &str, reason: &str, hint: &str) -> String {
+    let gap = if hint.is_empty() { "" } else { " " };
+    let id = short_sid(sub_id);
+    format!("[agent: background failed reason={reason}]{gap}{hint}\n\n— sub-sid: {id}")
+}
+
+pub fn format_background_resumed(
+    full_sub_id: &str,
+    resumed_from: Option<&str>,
+    summary: &str,
+    total_tokens: u64,
+) -> String {
+    let (headline, body, suffix) = format_headline_and_body(summary);
+    let id = short_sid(full_sub_id);
+    let lineage = match resumed_from.filter(|s| !s.is_empty()) {
+        Some(old) => format!(" · resumed-from: {}", short_sid(old)),
+        None => String::new(),
+    };
+    format!(
+        "[agent: background done sub-sid={full_sub_id}] {headline}\n\n{body}{suffix}\n\n— sub-sid: {id}{lineage} · tokens: {total_tokens} — delivered on session resume"
+    )
+}
+
+pub fn format_background_lost(full_sub_id: &str, status: &str, description: &str) -> String {
+    let desc_part = if description.is_empty() {
+        String::new()
+    } else {
+        format!(" — {description}")
+    };
+    let why = if status == "orphaned" {
+        "owning process died before this run finished"
+    } else {
+        "transcript missing"
+    };
+    format!(
+        "[agent: background lost sub-sid={full_sub_id}] status={status}{desc_part}\n\n— no summary available ({why}); check /agents or re-spawn the task if still needed."
+    )
 }
