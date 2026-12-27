@@ -1,8 +1,10 @@
 //! Zero-daemon time-axis orchestration: cron schedules, job store, cross-process locks,
 //! run records, env overlays, triggers, GC, and tick execution.
 
+pub mod flock;
 pub mod job;
 pub mod schedule;
+pub mod store;
 
 use std::fmt;
 use std::io;
