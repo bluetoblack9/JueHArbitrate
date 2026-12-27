@@ -128,3 +128,11 @@ M3 已于 2026-12-22 按[验收矩阵](m3-test-matrix.md)签收（补验 PR #26�
 按[调度指南](guide-cron.md)在获准的隔离用户或测试机上使用唯一任务名和临时数据根，保留已有任务。逐平台记录系统与程序版本、时间、注册与查询、手动触发、实际等待一分钟周期触发、首次启动时延、日志、运行计次、防重入、停用及清理结果。将证据附在对应项下后再勾选。
 
 - M5 接手 Web/SSE、ACP 与真实语音输出。M4 保留可注入的语音回调，默认关闭。上面的 M3 终端手测及在线门控仍按原清单跟踪。
+
+# 重写后技术债与协议演进清理（M6 之后）
+
+> 以下条目属于**完成 M0–M6 等价重写与首版发布后**再安排的技术债清理与协议演进项，不改变 M5/M6 重写契约与既有门禁。
+
+- [ ] **评估并清理遗留 `arbitrate -rpc`（stdio 3 方法自定方言）**：M5 阶段按重写等价契约与 [CLI 源码审计](cli-source-audit.md) 保留冻结的 3 方法 stdio 服务（`agent/prompt`、`agent/info`、`session/list`）；M6 签收后可结合实际使用情况决定是否弃用并移除该自定 stdio 入口（保留面向 `serve` Web 资产面的 `POST /rpc` 或随前端演进统一迁移）。
+- [ ] **ACP 协议后续能力升级**：M5 先交付 ACP v1 基础协议栈（对齐 Zed / JetBrains / Paseo 现有握手、双锚定与模型切换）；M6 之后按需增量补齐 `session/request_permission`、`session/load`、MCP 透传及新版 ACP 远端能力。
+- [ ] **新前端与跨 Agent 标准协议评估（AG-UI / A2A）**：M5–M6 保持冻结 [webfrontend.html](../assets/webfrontend.html) 的既有 HTTP/SSE/`POST /rpc` 接口不变；M6 之后若替换冻结前端，可评估增加 **AG-UI** 事件流适配层，并按跨 Agent 协作需求评估新增 **A2A**（Agent Card + HTTP Task）入口。
