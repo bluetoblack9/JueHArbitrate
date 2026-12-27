@@ -12,6 +12,7 @@ pub mod mcptool;
 pub mod permission;
 pub mod registry;
 pub mod repeatguard;
+pub mod routines;
 pub mod sandbox;
 pub mod spawner;
 pub mod tools;
