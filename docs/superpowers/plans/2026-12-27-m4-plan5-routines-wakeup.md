@@ -18,8 +18,8 @@
 
 ### T1 调度表达式求值（纯 `std` UTC）与 `Job` 模型（`routines::{schedule, job}`）
 
-- [ ] 新增 `crates/arbitrate-tools/src/routines/mod.rs`、`schedule.rs`、`job.rs` 并在 `crates/arbitrate-tools/src/lib.rs` 导出 `pub mod routines;`。
-- [ ] 在 `routines::schedule` 实现零第三方时间库（`D05`）的 `Schedule` 与 `CronExpr`：
+- [x] 新增 `crates/arbitrate-tools/src/routines/mod.rs`、`schedule.rs`、`job.rs` 并在 `crates/arbitrate-tools/src/lib.rs` 导出 `pub mod routines;`。
+- [x] 在 `routines::schedule` 实现零第三方时间库（`D05`）的 `Schedule` 与 `CronExpr`：
   - 常量 `MIN_SCHEDULE_SECS: i64 = 60`（`@every` 最小间隔 1 分钟）。
   - `Schedule::parse(raw: &str) -> Result<Schedule, RoutineError>`（先 `trim()`，空串返回含 `@every` / 别名 / 5 字段提示的错误）：
     - 别名：`"@hourly"`（3600s）、`"@daily"` / `"@midnight"`（86400s）、`"@weekly"`（604800s），保留规范 `raw`。
@@ -29,7 +29,7 @@
     - `@every`/别名：返回 `after_unix_secs.checked_add(every_secs)`（严格大于 `after`）。
     - 五字段 cron：严格按 **UTC** 求值，起点为 `after_unix_secs - after_unix_secs.rem_euclid(60) + 60`（向后对齐到下一整分钟，保证 strictly after），复用 `arbitrate_state::atomic::civil_from_unix_secs` 并按 `(days + 4).rem_euclid(7)` 计算星期（1970-01-01 为周四 = 4，`0 = Sun .. 6 = Sat`），逐分钟前扫（上限 `366 * 24 * 60 * 4` 分钟 ≈ 4 年，无命中返回 `None`）。**`day_of_month` 与 `day_of_week` 取逻辑与（`&&`）**，与上游 `schedule.go:match` 一致。
   - `Schedule::is_zero(&self) -> bool`、`Schedule::raw(&self) -> &str`、`Schedule::every_secs(&self) -> Option<i64>`，以及 `format_go_duration_secs(secs: i64) -> String`（`3600 -> "1h0m0s"`、`300 -> "5m0s"`、`90 -> "1m30s"`、`60 -> "1m0s"`，供 `WakeupTool` 与 `Schedule::parse` 往返一致）。
-- [ ] 在 `routines::job` 定义状态、通知策略、`Job` 结构体与校验函数：
+- [x] 在 `routines::job` 定义状态、通知策略、`Job` 结构体与校验函数：
   - 状态枚举（小写蛇形 JSON 序列化稳定）：`Status::Scheduled ("scheduled")`、`Completed ("completed")`、`Failed ("failed")`、`Killed ("killed")`。
   - 通知策略枚举：`NotifyPolicy::Always ("always")`、`OnFailure ("on_failure")`、`Never ("never")`，`validate_notify(s: &str)` 接受空串（默认 `Always`）及三值，其余报错。
   - 名称校验 `validate_name(name: &str) -> Result<(), RoutineError>`：严格匹配 `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`（纯 ASCII 字节判定，拒绝空串、路径分隔符与 `..`，确保 `runs/<name>.lock` 路径安全）。
@@ -38,13 +38,13 @@
 
 ### T2 跨进程文件锁 `FileLock` 与持久化 `Store`（`routines::{flock, store}`）
 
-- [ ] 在 `crates/arbitrate-tools/src/routines/flock.rs` 实现基于 Rust 1.90 标准库 `std::fs::File::try_lock()` / `lock()` 的跨进程文件锁 `FileLock`：
+- [x] 在 `crates/arbitrate-tools/src/routines/flock.rs` 实现基于 Rust 1.90 标准库 `std::fs::File::try_lock()` / `lock()` 的跨进程文件锁 `FileLock`：
   - `FileLock::try_lock(path: &Path) -> Result<Option<FileLock>, io::Error>`（非阻塞）与 `pub(crate) fn lock_blocking(path: &Path) -> Result<FileLock, io::Error>`（供 `Store` 写序列化使用）：
     - 懒创建父目录（复用 `arbitrate_state::atomic::ensure_dir_0700`）；
     - 以私有普通文件方式打开或创建锁文件（不截断、不随释放删除，遵循 `D08` 常驻 inode 契约；Unix 使用 `OpenOptionsExt::custom_flags(libc::O_NOFOLLOW)` 并经 `fstat`/metadata 校验 `is_file()` 拒符号链接/目录/FIFO，设置 `0600`；Windows 使用纯 `std` `std::os::windows::fs::OpenOptionsExt::custom_flags(0x0020_0000 /* FILE_FLAG_OPEN_REPARSE_POINT */)` 打开，并通过 `MetadataExt::file_attributes() & 0x0400 /* FILE_ATTRIBUTE_REPARSE_POINT */ == 0` 与 `is_file()` 校验拒绝重解析点与目录，零新增 `windows-sys` 依赖；绝不引用 `arbitrate_state` 私有的 `fs_atomic`）；
     - `try_lock` 调用 `file.try_lock()`：`Ok(())` 返回 `Ok(Some(FileLock { file: Some(file) }))`；`Err(TryLockError::WouldBlock)` 立即关闭句柄返回 `Ok(None)`；`Err(TryLockError::Error(e))` 返回 `Err(e)`。
   - `FileLock::unlock(mut self) -> io::Result<()>` 与 `Drop` 实现：幂等释放（先 `file.unlock()` 再关闭句柄），重复释放安全无错。
-- [ ] 在 `crates/arbitrate-tools/src/routines/store.rs` 实现 `Store`：
+- [x] 在 `crates/arbitrate-tools/src/routines/store.rs` 实现 `Store`：
   - 构造：`Store::new(path: PathBuf)`（生产对应 `Paths::cron_jobs()`）与 `Store::with_clock(path, clock)`（测试注入固定时钟 `Arc<dyn Fn() -> i64 + Send + Sync>`）。
   - **并发与原子写保护**：内部持有进程内 `RwLock<()>`：写路径（`create`/`delete`/`mark_run`）先取进程内写锁再获取常驻相邻跨进程阻塞锁 `<jobs_path>.lock`（`FileLock::lock_blocking`），读-改-写通过 `arbitrate_state::atomic::write_atomic_0600`（同目录唯一 tmp + `sync_all` + `rename`，权限 `0600` / 目录 `0700`，已内置 Windows 共享冲突短退避重试）原子发布；读路径（`list`/`get`）取进程内读锁，当 `jobs.jsonl` 与 `<jobs_path>.lock` 均已存在时以只读非跟随句柄（绝不 `create(true)`，Unix `O_NOFOLLOW` / Windows 重解析点校验）持 `File::lock_shared()` 读取（`jobs.jsonl` 或 `.lock` 不存在时绝不创建任何文件/目录，严守 `D10` 零写盘）。
   - **严格损坏与版本报错（相对上游 `store.go:loadLocked` 的有意加固，见 M4 §3.4 / `D09`）**：
@@ -59,7 +59,7 @@
 
 ### T3 运行记录器 `RunRecorder`、环境文件 `env` 与双轴清理 `gc`（`routines::{run, env, gc}`）
 
-- [ ] 在 `crates/arbitrate-tools/src/routines/run.rs` 实现 `new_run_id` 与 `RunRecorder`：
+- [x] 在 `crates/arbitrate-tools/src/routines/run.rs` 实现 `new_run_id` 与 `RunRecorder`：
   - `new_run_id(now_unix_secs: i64) -> String`：复用 `arbitrate_state::atomic::{format_compact_utc, random_bytes_8}` 生成 `YYYYMMDD-HHMMSS-<16 小写 hex>`（64-bit 熵，与 `session`/`subagent` ID 一致；随机源极端失败时回退进程内原子计数器 + 纳秒混洗 hex，确保同秒高频不碰撞）。
   - `RunRecorder::create(runs_dir, run_id, job_name, project_root, command, yolo, started_at) -> Result<Self, io::Error>`（及 `with_clock` 变体供测试钉死事件 `ts`）：
     - 校验 `run_id` / `job_name` 非空；调用 `ensure_dir_0700(runs_dir)` 懒建目录；以 `create_new(true)` 独占创建 `<runs_dir>/<run_id>.jsonl` 并设 `0600`（`set_file_mode_0600`，已存在必报错）；
@@ -71,7 +71,7 @@
     - `write_failed(&self, exit_code: i32, duration_ms: u64, error: &str)` → `{ event: "failed", ts, exit_code, duration_ms, error }`
     - `write_killed(&self, reason: &str, duration_ms: u64)` → `{ event: "killed", ts, reason, duration_ms }`
     - `close(&self) -> io::Result<()>` 幂等关闭（已关闭时写方法返回明确错误或无副作用且绝不 panic）。
-- [ ] 在 `crates/arbitrate-tools/src/routines/env.rs` 实现外部 `cron/env` 解析与跨平台去重合并（公开外部文件契约，不套 `schema_version`）：
+- [x] 在 `crates/arbitrate-tools/src/routines/env.rs` 实现外部 `cron/env` 解析与跨平台去重合并（公开外部文件契约，不套 `schema_version`）：
   - `load_env_file(path: &Path) -> Result<Option<BTreeMap<String, String>>, EnvError>`：
     - 缺失返回 `Ok(None)`（opt-in，无告警）；路径为目录或不可读返回 `Err`；
     - 逐行忽略空行与 `#` 注释行（`trim()` 后判断）；无 `=` 或 `trim(key)` 为空报错（附路径与行号）；
@@ -79,7 +79,7 @@
   - `merge_env(base: &[(String, String)], overlay: Option<&BTreeMap<String, String>>) -> Vec<(String, String)>`：
     - 不修改 `base`；`overlay` 为空或 `None` 时返回 `base` 副本；
     - 存在 `overlay` 时，先从 `base` 过滤掉与 `overlay` 冲突的旧键（Unix 按精确键名匹配，Windows 按 ASCII 大小写不敏感匹配，避免 Windows `CreateProcessW` 重复键歧义），再按 `BTreeMap` 字典序追加 `overlay` 条目，保证全平台严格 **last-wins、零重复键、字节序确定**。
-- [ ] 在 `crates/arbitrate-tools/src/routines/gc.rs` 实现双轴清理 `gc_runs` 与 `gc_malformed_triggers`：
+- [x] 在 `crates/arbitrate-tools/src/routines/gc.rs` 实现双轴清理 `gc_runs` 与 `gc_malformed_triggers`：
   - 默认常量：`DEFAULT_RUNS_KEEP_RECENT = 100`、`DEFAULT_RUNS_MAX_AGE_SECS = 30 * 86_400`、`DEFAULT_MALFORMED_KEEP_RECENT = 20`、`DEFAULT_MALFORMED_MAX_AGE_SECS = 14 * 86_400`。
   - 选项使用显式枚举 `RetentionAxis<T> { Default, Disabled, Limit(T) }` 消除 `0/-1` 魔数歧义；`dir` 为空路径报错。
   - 仅扫描普通文件（经 `DirEntry::file_type()` 确认 `is_file()`，跳过子目录如 `.malformed/` 与符号链接）且严格匹配后缀（`gc_runs` 仅删 `.jsonl`，**绝不触碰同目录 `<job>.lock`**；`gc_malformed_triggers` 仅删 `.json`）。
@@ -87,13 +87,13 @@
 
 ### T4 通知/Webhook/Speaker 回调槽与子进程构建器（`routines::{notify, subprocess}`）
 
-- [ ] 在 `crates/arbitrate-tools/src/routines/notify.rs` 定义解耦回调接口（真实平台弹窗/Webhook/飞书/TTS 实现归 Plan 6 / M5，保持 `arbitrate-tools` 无 UI 与 TTS 依赖）：
+- [x] 在 `crates/arbitrate-tools/src/routines/notify.rs` 定义解耦回调接口（真实平台弹窗/Webhook/飞书/TTS 实现归 Plan 6 / M5，保持 `arbitrate-tools` 无 UI 与 TTS 依赖）：
   - `Notifier = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>`（`(title, body)`，best-effort）；
   - `WebhookDispatcher = Arc<dyn Fn(&str, &str, &str) + Send + Sync>`（`(event, title, body)`，事件名 `"cron.completed"` / `"cron.failed"` / `"cron.killed"` / `"trigger.completed"` / `"trigger.failed"` / `"trigger.killed"`，独立于 `Job.notify`）；
   - `SpeakerDispatcher = Arc<dyn Fn(&str, &str, &str) + Send + Sync>`（同签名，独立于 `Job.notify`，供 Plan 6 装配与 M5 `controlplane::Speaker` 接入）；
   - `should_notify(policy: NotifyPolicy, status: Status) -> bool`：`Always` 全发、`OnFailure` 仅 `status != Completed`、`Never` 不发；提供 `noop_notifier`；
   - 辅助 `dispatch_terminal_notifications(...)` 在 `spawn_blocking` 中同步执行并等待全部回调结束（防短命 `cron tick` 退出丢通知），每路回调单独用 `std::panic::catch_unwind` 隔离并记录诊断，互不干扰且永不回滚已提交的 `mark_run`。
-- [ ] 在 `crates/arbitrate-tools/src/routines/subprocess.rs` 定义子进程构造契约（复用 `crate::bgjob::SpawnSpec`）与默认构建器：
+- [x] 在 `crates/arbitrate-tools/src/routines/subprocess.rs` 定义子进程构造契约（复用 `crate::bgjob::SpawnSpec`）与默认构建器：
   - `SubprocessFn = Arc<dyn Fn(&Job, &str) -> Result<SpawnSpec, String> + Send + Sync>`（测试直接注入脚本/Rust 替身命令，零依赖真实 `arbitrate` 二进制）。
   - `default_subprocess_spec(bin: &Path, env_overlay_path: &Path, base_env: &[(String, String)], job: &Job) -> Result<SpawnSpec, String>`：
     - 三种入口精确参数映射（优先级 `autopilot > goal > plain`），**全部显式透传 `--no-cron-tick` 阻断自动 tick 递归（见 M4 §3.4）**：
@@ -105,7 +105,7 @@
 
 ### T5 外部触发文件 `trigger` 与调度执行引擎 `tick` / `run_one`（`routines::{trigger, tick}`）
 
-- [ ] 在 `crates/arbitrate-tools/src/routines/trigger.rs` 实现外部 JSON 触发收件箱处理（公开外部文件契约，不强加 `schema_version`）：
+- [x] 在 `crates/arbitrate-tools/src/routines/trigger.rs` 实现外部 JSON 触发收件箱处理（公开外部文件契约，不强加 `schema_version`）：
   - `Trigger` 结构体严格按上游 `trigger.go` 实际字段：`trigger_id: String`、`prompt: String`、`created_at: Option<String>`、`project_root: Option<String>`、`ttl_minutes: u64`（0 = 无 TTL）。
   - 纯 `std` `parse_rfc3339_to_unix_secs(s: &str) -> Result<i64, String>`：完整支持 `YYYY-MM-DD[T|t| ]HH:MM:SS[.fraction](Z|z|+HH:MM|-HH:MM)`，校验合法公历月日（含闰年）并换算为 UTC `i64` Unix 秒；`created_at` 为 `None` 或空串时跳过 TTL 校验；非空但格式非法时将触发文件移入 `.malformed/`。
   - 静置期常量 `TRIGGER_MTIME_QUIET_SECS = 1`（基于 `SystemTime` 对比 `now`：`mtime > now`（时钟回拨/未来时间戳）或 `now - mtime < 1s` 均静默跳过不告警、绝不因时间差反转报错或 panic，防半写竞争）。
@@ -115,7 +115,7 @@
     - `ttl_minutes > 0` 且 `created_at` 合法且 `now > created_at_secs + (ttl_minutes as i64) * 60` → 删除文件、记过期告警、计为未派发；
     - 合法未过期 → 构造内存临时 `Job { name: format!("trigger-{}", sanitize_display_id(&trig.trigger_id)), prompt, project_root, yolo: true, notify: NotifyPolicy::Always, .. }`（**永不写入 `jobs.jsonl`**；`sanitize_display_id` 将换行/控制字符替换为空格防标题/日志注入）；使用共享进程树执行器运行并受 `run_timeout` 与 `cancel` 约束（超时记 `Killed("timeout")`、取消记 `Killed("canceled")`、退出 0 记 `Completed`、其余记 `Failed`），写 `<runs_dir>/<run_id>.jsonl`；消费后**无论构造/建日志/启动/运行成败均删除原触发文件**（防重复触发）；其中 `subFn` / `RunRecorder::create` / `ProcessTree::spawn` 失败记诊断且返回未派发（不计入 `triggers_dispatched`，严格对齐 `trigger.go:165-187`），仅成功启动运行的触发计入 `triggers_dispatched`；
     - 终态通知：标题 `arbitrate trigger: <id> (<status>)`，依次触发 `notifier`、`webhook("trigger.<status>", ...)`、`speaker("trigger.<status>", ...)`（后两者独立于 `Job.notify`）；单条触发异常隔离。
-- [ ] 在 `crates/arbitrate-tools/src/routines/tick.rs` 实现 `TickOptions`、`TickResult`、`tick(...)` 与 `run_one(...)`：
+- [x] 在 `crates/arbitrate-tools/src/routines/tick.rs` 实现 `TickOptions`、`TickResult`、`tick(...)` 与 `run_one(...)`：
   - 常量 `DEFAULT_RUN_TIMEOUT = Duration::from_secs(30 * 60)`（30 分钟）、`SUMMARY_HEAD_BYTES = 1024`（stdout 摘要截断严格按合法 UTF-8 字符边界截取，绝不劈裂多字节字符）。
   - **共享跨平台进程树执行器（镜像 `bgjob/capture.rs` 已验证模式）**：
     - 将 `crates/arbitrate-tools/src/bgjob/proc_{unix,windows,other}.rs` 中的 `PipeReader::consume` 可见性从 `pub(super)` 放宽至 `pub(crate)`（不改变对外公共 API）；启动前校验 `program`/`args`/`env` 不含 `\0` 字节；
@@ -138,7 +138,7 @@
 
 ### T6 一次性唤醒工具 `schedule_wakeup` 实现与策略收紧（`tools::wakeup`）
 
-- [ ] 新增 `crates/arbitrate-tools/src/tools/wakeup.rs` 并在 `crates/arbitrate-tools/src/tools/mod.rs` 导出 `pub mod wakeup;`（暂不在 `tools/session.rs` 注册，留 Plan 6 开放至第 28 个静态工具）：
+- [x] 新增 `crates/arbitrate-tools/src/tools/wakeup.rs` 并在 `crates/arbitrate-tools/src/tools/mod.rs` 导出 `pub mod wakeup;`（暂不在 `tools/session.rs` 注册，留 Plan 6 开放至第 28 个静态工具）：
   - 常量与静态冻结 schema（`&'static str`，满足 `D03` 前缀缓存字节常量纪律）：
     - 工具名 `"schedule_wakeup"`；
     - 提示文案品牌适配为 `arbitrate -p`（保留 `[schedule: waking at <iso8601>]` 与 `[schedule: failed reason=<X>]` 协议前缀）；
@@ -175,16 +175,16 @@
 
 | 本地 Seek 源码或同包测试 | 任务与 Rust 验收场景 | 实施证据 |
 | --- | --- | --- |
-| `routines/schedule_test.go`（25 项：`HappyAliases`、`EveryWithGoDuration`、`BelowMinimumRejected`、`EmptyAndWhitespace`、`FiveFieldCronGivesUsefulHint`、`UnknownFormat`、`Next_*`、`IsZero`、`ParseCron_*`、`CronNext_*` 含跨时/跨月/跨年/工作日/逗号/步长/字段序） | T1，`crates/arbitrate-tools/tests/routines_schedule.rs` 覆盖别名（`@hourly`/`@daily`/`@midnight`/`@weekly`）、`@every` 组合/小数时长（含 `1.5m` = 90s）、`< 60s`（`1ns`/`100ms`/`30s`/`59s` 含 `"minimum is"` 提示）与 `>= 60s` 非整秒亚秒余数拒绝、5 字段 cron 位图与 3 字母月/周缩写（含 `lo > hi` 交换）、纯 `std` UTC `next()` 严格大于 `after`、跨小时/跨月/闰年 2 月 29 日/跨年、`DOM && DOW` 逻辑与及 `DOW 0–6`（拒绝 `7`） | 待实施 |
-| `routines/store_test.go`（19 项：`Job_RoundTripJSON`、`UnmarshalBadSchedule`、`ValidateName`、`ValidateNotify`、`ListOnMissingFile`、`CreateAndList`、`DuplicateRequiresForce`、`ForceOverwritesPreservingHistory`、`Get`/`Delete`、`MarkRun*` 自动删除 `MaxRuns`、`AtomicRewrite`、`SortedByName`、`ConcurrentCreateInProcess`；**`MalformedLineSkipped` 按 M4 §3.4 有意加固为硬报错；`NilSafe` 由 Rust 非空引用类型系统保障**） | T2，`crates/arbitrate-tools/tests/routines_store.rs` 覆盖 `schema_version = 1` + `i64` UTC 往返、坏 schedule/缺失或未知 `schema_version`/损坏 JSONL 行/重复 `name` 硬报错（**已批准加固偏差：保护 `jobs.jsonl` 重写不丢任务**）、缺失文件返回空且不建目录或 `.lock`、`ValidateName` 路径穿越拒收、`Create` 重名与 `force` 采用新周期 `next_run_at` 同时保留历史统计、`MarkRun` 推进 `next_run_at` 与到达 `max_runs` 自动删除、进程内 `RwLock` 与跨进程 `jobs.jsonl.lock` 读写并发互斥及 `0600` 原子替换 | 待实施 |
-| `routines/flock_test.go`（5 项：`AcquireAndRelease`、`HeldReturnsNotOK`、`LazyMkdirParent`、`NilSafeClose`、`CloseIsIdempotent`） | T2，`crates/arbitrate-tools/tests/routines_flock.rs` 覆盖 `File::try_lock()` 获锁/释锁、**经 `std::env::current_exe()` 自派生子进程在三平台（Unix + Windows）实测跨进程持锁返回 `Ok(None)`**（区别于真实 I/O 错误）、拒绝符号链接/重解析点/目录、懒建 `0700` 父目录、幂等 `unlock`/Drop 释放与锁文件常驻 | 待实施 |
-| `routines/run_test.go`（7 项：`NewRunID_FormatAndUniqueness`、`HeaderAndEvents`、`FailedAndKilledShapes`、`ConcurrentStdoutStderrSerialised`、`CloseIsIdempotent`、`ExclusiveOpen`；**`NilSafeMethods` 由 Rust 非空引用保障**） | T3，`crates/arbitrate-tools/tests/routines_run.rs` 覆盖 `YYYYMMDD-HHMMSS-<16 hex>` 唯一性（同秒 500 次零碰撞）、`schema_version = 1` 头与 `stdout`/`stderr`/`completed`/`failed`/`killed` 事件行、`0600` 权限、并发流写入单行无交错、`create_new` 独占创建与幂等关闭 | 待实施 |
-| `routines/env_test.go`（14 项：`LoadEnvFile_*` 7 项、`MergeEnv_*` 3 项、`DefaultSubprocess_EnvOverlay*` 4 项） | T3/T4，`crates/arbitrate-tools/tests/routines_env.rs` 覆盖缺文件 `Ok(None)`、注释/空行/空值/含 `=` 值/成对单双引号剥离/不成对保留/后者覆盖、缺 `=` 或空 key 或目录报错、`merge_env` 跨平台去重（Unix 精确键、Windows ASCII 大小写不敏感键，无重复键且字典序确定）、以及 `default_subprocess_spec` 应用覆盖与坏文件致命失败 | 待实施 |
-| `routines/gc_test.go`（11 项：`GCRuns_*` 10 项、`GCMalformedTriggers_OnlyJSONSuffix`） | T3，`crates/arbitrate-tools/tests/routines_gc.rs` 覆盖按数量/按时间/双轴合并裁剪、同秒 `mtime` 文件名降序破平局、**保护同目录 `<name>.lock` 不被删**、跳过子目录与符号链接、缺目录返 `Ok(0)`、默认常量、双轴禁用与 `.malformed/` 仅删 `.json` | 待实施 |
-| `routines/goal_job_test.go`（3 项）+ `routines/autopilot_job_test.go`（3 项） | T4，`crates/arbitrate-tools/tests/routines_subprocess.rs` 覆盖普通任务（`-p <prompt> --no-save --no-cron-tick [--yolo]`）、`goal`（`--no-cron-tick goal run <prompt>`）、`autopilot`（`--no-cron-tick autopilot run <prompt>`）、`autopilot` 优先于 `goal`、`project_root` 工作目录设置、`Job` JSON 往返与宿主环境+`cron/env` 不经 `childenv` 清洗透传 | 待实施 |
-| `routines/tick_test.go`（10 项：`NoDueJobs`、`DueJobRuns`、`FailedSubprocess`、`TimeoutKills`、`LockHeldSkipsSilently`、`SubprocessBuildFailureRecorded`、`MultipleDueJobsRunInParallel`、`PerJobLockSerialisesRetries`、`GCSweepsOldRunsAndMalformed`、`ConcurrentMarkRunRaceFree`）+ `routines/speaker_test.go`（4 项） | T5，`crates/arbitrate-tools/tests/routines_tick.rs` 用进程/通知替身覆盖：无到期仍跑 trigger+GC、`next_run_at = None` 视为立即到期、到期并发执行、失败/超时/取消均走 `mark_run` 且消耗 `max_runs=1`、子进程构造/`RunRecorder`/`spawn` 失败（含 `uncleaned` 回滚清理）仍尝试 `mark_run`、单任务锁冲突跳过不消耗次数、全局 `tick.lock` 冲突静默跳过、`run_one` 绕过 `tick.lock` 仅占单任务锁、跨块 UTF-8 缓冲与 1024B 摘要、大输出并发排空不死锁、超长子进程超时杀死进程树且受 `POST_KILL_PIPE_DRAIN_GRACE` 有界排空不挂起、取消后跳过新触发派发并返回 `Err(RoutineError::Cancelled { partial })`、以及 `Notifier`（受 `Job.notify` 门控）与 `Webhook`/`Speaker`（独立于 `Job.notify`、panic 隔离、同步等待完成，覆盖 `cron.*` 与 `trigger.*` 成败四场景）分发序 | 待实施 |
-| `routines/trigger_test.go`（8 项：`HappyPath`、`TTLExpired`、`MalformedQuarantined`、`MissingRequiredFields`、`FreshFileSkipped`、`MissingDirIsNotError`、`IgnoresNonJSON`、`Tick_TriggerDispatchedAlongsideJobs`） | T5，`crates/arbitrate-tools/tests/routines_trigger.rs` 覆盖 `trigger_id`/`prompt`/`created_at`/`project_root`/`ttl_minutes` 实际字段、纯 `std` RFC3339 解析（`Z`/`±HH:MM`/小数秒/闰年/非法时间隔离）、1 秒静置期及 `mtime > now` 未来时间戳静默跳过、按文件名确定性遍历、TTL 过期删除不运行、坏 JSON 与缺必填字段移入 `.malformed/`、跳过符号链接/子目录/非 `.json`、超时/取消杀进程树记 `Killed`、`subFn`/`RunRecorder`/`spawn` 失败仍删文件且不计入 `triggers_dispatched`、成功/失败均消费删除且不写 `jobs.jsonl`、单条失败不阻断其余触发及与 cron 任务同 tick 调度 | 待实施 |
-| `tools/wakeup/wakeup_test.go`（11 项：`Name`、`SchemaIdempotent`、`HappyPath`、`AutoNamePrefix`、`DelayBelowMinimum`、`DelayAboveMaximum`、`MissingFields`、`UnknownFieldRejected`、`PromptTooLong`、`StoreErrorReturnsWireFailure`；**`New_PanicsOnNilStore` 由 Rust 非空 `Arc<Store>` 类型系统在编译期保障**）+ `M4 §3.1/§3.4`（`PlanAnalyze` / 非只读 / `--no-save` / 端到端重启唤醒） | T6，`crates/arbitrate-tools/tests/wakeup_tool.rs` 覆盖工具名、静态冻结 schema 稳定、`60..=86400` 延迟（含负数 `-10` 与 `1/30/59` 走 `delay_too_short`、`86401` 走 `delay_too_long` 含 `24h`、`0`/缺失走 `InvalidArgs`）与 32 KiB 提示校验、未知字段拒收、`wakeup-<run_id>` 自动命名与 `[schedule: waking at <RFC3339>] (job ...)` 线格式、`@every <go_duration>` 往返、`store_error` 线格式失败、取消检查、**`is_read_only() == false` 与 `PlanAnalyze` 经 `Registry::dispatch` 及直调 `execute` 均返回 `PermissionDenied`**（已批准收紧偏差）、空目录与已有 `jobs.jsonl` 两基线在 `PlanAnalyze`/失败下零写盘、以及「`schedule_wakeup` 登记 → 重启新 `Store` → 固定时钟到期 `tick` → 执行一次并自动删除」完整闭环（完整 CLI `--no-save` 不注册 `schedule_wakeup` 归 Plan 6 验收） | 待实施 |
+| `routines/schedule_test.go`（25 项：`HappyAliases`、`EveryWithGoDuration`、`BelowMinimumRejected`、`EmptyAndWhitespace`、`FiveFieldCronGivesUsefulHint`、`UnknownFormat`、`Next_*`、`IsZero`、`ParseCron_*`、`CronNext_*` 含跨时/跨月/跨年/工作日/逗号/步长/字段序） | T1，`crates/arbitrate-tools/tests/routines_schedule.rs` 覆盖别名（`@hourly`/`@daily`/`@midnight`/`@weekly`）、`@every` 组合/小数时长（含 `1.5m` = 90s）、`< 60s`（`1ns`/`100ms`/`30s`/`59s` 含 `"minimum is"` 提示）与 `>= 60s` 非整秒亚秒余数拒绝、5 字段 cron 位图与 3 字母月/周缩写（含 `lo > hi` 交换）、纯 `std` UTC `next()` 严格大于 `after`、跨小时/跨月/闰年 2 月 29 日/跨年、`DOM && DOW` 逻辑与及 `DOW 0–6`（拒绝 `7`） | macOS arm64 本地通过：`crates/arbitrate-tools/tests/routines_schedule.rs`（10 passed, 0 failed） |
+| `routines/store_test.go`（19 项：`Job_RoundTripJSON`、`UnmarshalBadSchedule`、`ValidateName`、`ValidateNotify`、`ListOnMissingFile`、`CreateAndList`、`DuplicateRequiresForce`、`ForceOverwritesPreservingHistory`、`Get`/`Delete`、`MarkRun*` 自动删除 `MaxRuns`、`AtomicRewrite`、`SortedByName`、`ConcurrentCreateInProcess`；**`MalformedLineSkipped` 按 M4 §3.4 有意加固为硬报错；`NilSafe` 由 Rust 非空引用类型系统保障**） | T2，`crates/arbitrate-tools/tests/routines_store.rs` 覆盖 `schema_version = 1` + `i64` UTC 往返、坏 schedule/缺失或未知 `schema_version`/损坏 JSONL 行/重复 `name` 硬报错（**已批准加固偏差：保护 `jobs.jsonl` 重写不丢任务**）、缺失文件返回空且不建目录或 `.lock`、`ValidateName` 路径穿越拒收、`Create` 重名与 `force` 采用新周期 `next_run_at` 同时保留历史统计、`MarkRun` 推进 `next_run_at` 与到达 `max_runs` 自动删除、进程内 `RwLock` 与跨进程 `jobs.jsonl.lock` 读写并发互斥及 `0600` 原子替换 | macOS arm64 本地通过：`crates/arbitrate-tools/tests/routines_store.rs`（6 passed, 0 failed；含已批准加固偏差） |
+| `routines/flock_test.go`（5 项：`AcquireAndRelease`、`HeldReturnsNotOK`、`LazyMkdirParent`、`NilSafeClose`、`CloseIsIdempotent`） | T2，`crates/arbitrate-tools/tests/routines_flock.rs` 覆盖 `File::try_lock()` 获锁/释锁、**经 `std::env::current_exe()` 自派生子进程在三平台（Unix + Windows）实测跨进程持锁返回 `Ok(None)`**（区别于真实 I/O 错误）、拒绝符号链接/重解析点/目录、懒建 `0700` 父目录、幂等 `unlock`/Drop 释放与锁文件常驻 | macOS arm64 本地通过：`crates/arbitrate-tools/tests/routines_flock.rs`（4 passed, 0 failed；三平台实测待 CI） |
+| `routines/run_test.go`（7 项：`NewRunID_FormatAndUniqueness`、`HeaderAndEvents`、`FailedAndKilledShapes`、`ConcurrentStdoutStderrSerialised`、`CloseIsIdempotent`、`ExclusiveOpen`；**`NilSafeMethods` 由 Rust 非空引用保障**） | T3，`crates/arbitrate-tools/tests/routines_run.rs` 覆盖 `YYYYMMDD-HHMMSS-<16 hex>` 唯一性（同秒 500 次零碰撞）、`schema_version = 1` 头与 `stdout`/`stderr`/`completed`/`failed`/`killed` 事件行、`0600` 权限、并发流写入单行无交错、`create_new` 独占创建与幂等关闭 | macOS arm64 本地通过：`crates/arbitrate-tools/tests/routines_run.rs`（3 passed, 0 failed） |
+| `routines/env_test.go`（14 项：`LoadEnvFile_*` 7 项、`MergeEnv_*` 3 项、`DefaultSubprocess_EnvOverlay*` 4 项） | T3/T4，`crates/arbitrate-tools/tests/routines_env.rs` 覆盖缺文件 `Ok(None)`、注释/空行/空值/含 `=` 值/成对单双引号剥离/不成对保留/后者覆盖、缺 `=` 或空 key 或目录报错、`merge_env` 跨平台去重（Unix 精确键、Windows ASCII 大小写不敏感键，无重复键且字典序确定）、以及 `default_subprocess_spec` 应用覆盖与坏文件致命失败 | macOS arm64 本地通过：`crates/arbitrate-tools/tests/routines_env.rs`（3 passed, 0 failed） |
+| `routines/gc_test.go`（11 项：`GCRuns_*` 10 项、`GCMalformedTriggers_OnlyJSONSuffix`） | T3，`crates/arbitrate-tools/tests/routines_gc.rs` 覆盖按数量/按时间/双轴合并裁剪、同秒 `mtime` 文件名降序破平局、**保护同目录 `<name>.lock` 不被删**、跳过子目录与符号链接、缺目录返 `Ok(0)`、默认常量、双轴禁用与 `.malformed/` 仅删 `.json` | macOS arm64 本地通过：`crates/arbitrate-tools/tests/routines_gc.rs`（3 passed, 0 failed） |
+| `routines/goal_job_test.go`（3 项）+ `routines/autopilot_job_test.go`（3 项） | T4，`crates/arbitrate-tools/tests/routines_subprocess.rs` 覆盖普通任务（`-p <prompt> --no-save --no-cron-tick [--yolo]`）、`goal`（`--no-cron-tick goal run <prompt>`）、`autopilot`（`--no-cron-tick autopilot run <prompt>`）、`autopilot` 优先于 `goal`、`project_root` 工作目录设置、`Job` JSON 往返与宿主环境+`cron/env` 不经 `childenv` 清洗透传 | macOS arm64 本地通过：`crates/arbitrate-tools/tests/routines_subprocess.rs`（2 passed, 0 failed） |
+| `routines/tick_test.go`（10 项：`NoDueJobs`、`DueJobRuns`、`FailedSubprocess`、`TimeoutKills`、`LockHeldSkipsSilently`、`SubprocessBuildFailureRecorded`、`MultipleDueJobsRunInParallel`、`PerJobLockSerialisesRetries`、`GCSweepsOldRunsAndMalformed`、`ConcurrentMarkRunRaceFree`）+ `routines/speaker_test.go`（4 项） | T5，`crates/arbitrate-tools/tests/routines_tick.rs` 用进程/通知替身覆盖：无到期仍跑 trigger+GC、`next_run_at = None` 视为立即到期、到期并发执行、失败/超时/取消均走 `mark_run` 且消耗 `max_runs=1`、子进程构造/`RunRecorder`/`spawn` 失败（含 `uncleaned` 回滚清理）仍尝试 `mark_run`、单任务锁冲突跳过不消耗次数、全局 `tick.lock` 冲突静默跳过、`run_one` 绕过 `tick.lock` 仅占单任务锁、跨块 UTF-8 缓冲与 1024B 摘要、大输出并发排空不死锁、超长子进程超时杀死进程树且受 `POST_KILL_PIPE_DRAIN_GRACE` 有界排空不挂起、取消后跳过新触发派发并返回 `Err(RoutineError::Cancelled { partial })`、以及 `Notifier`（受 `Job.notify` 门控）与 `Webhook`/`Speaker`（独立于 `Job.notify`、panic 隔离、同步等待完成，覆盖 `cron.*` 与 `trigger.*` 成败四场景）分发序 | macOS arm64 本地通过：`crates/arbitrate-tools/tests/routines_tick.rs`（3 passed, 0 failed；三平台实测待 CI） |
+| `routines/trigger_test.go`（8 项：`HappyPath`、`TTLExpired`、`MalformedQuarantined`、`MissingRequiredFields`、`FreshFileSkipped`、`MissingDirIsNotError`、`IgnoresNonJSON`、`Tick_TriggerDispatchedAlongsideJobs`） | T5，`crates/arbitrate-tools/tests/routines_trigger.rs` 覆盖 `trigger_id`/`prompt`/`created_at`/`project_root`/`ttl_minutes` 实际字段、纯 `std` RFC3339 解析（`Z`/`±HH:MM`/小数秒/闰年/非法时间隔离）、1 秒静置期及 `mtime > now` 未来时间戳静默跳过、按文件名确定性遍历、TTL 过期删除不运行、坏 JSON 与缺必填字段移入 `.malformed/`、跳过符号链接/子目录/非 `.json`、超时/取消杀进程树记 `Killed`、`subFn`/`RunRecorder`/`spawn` 失败仍删文件且不计入 `triggers_dispatched`、成功/失败均消费删除且不写 `jobs.jsonl`、单条失败不阻断其余触发及与 cron 任务同 tick 调度 | macOS arm64 本地通过：`crates/arbitrate-tools/tests/routines_trigger.rs`（3 passed, 0 failed） |
+| `tools/wakeup/wakeup_test.go`（11 项：`Name`、`SchemaIdempotent`、`HappyPath`、`AutoNamePrefix`、`DelayBelowMinimum`、`DelayAboveMaximum`、`MissingFields`、`UnknownFieldRejected`、`PromptTooLong`、`StoreErrorReturnsWireFailure`；**`New_PanicsOnNilStore` 由 Rust 非空 `Arc<Store>` 类型系统在编译期保障**）+ `M4 §3.1/§3.4`（`PlanAnalyze` / 非只读 / `--no-save` / 端到端重启唤醒） | T6，`crates/arbitrate-tools/tests/wakeup_tool.rs` 覆盖工具名、静态冻结 schema 稳定、`60..=86400` 延迟（含负数 `-10` 与 `1/30/59` 走 `delay_too_short`、`86401` 走 `delay_too_long` 含 `24h`、`0`/缺失走 `InvalidArgs`）与 32 KiB 提示校验、未知字段拒收、`wakeup-<run_id>` 自动命名与 `[schedule: waking at <RFC3339>] (job ...)` 线格式、`@every <go_duration>` 往返、`store_error` 线格式失败、取消检查、**`is_read_only() == false` 与 `PlanAnalyze` 经 `Registry::dispatch` 及直调 `execute` 均返回 `PermissionDenied`**（已批准收紧偏差）、空目录与已有 `jobs.jsonl` 两基线在 `PlanAnalyze`/失败下零写盘、以及「`schedule_wakeup` 登记 → 重启新 `Store` → 固定时钟到期 `tick` → 执行一次并自动删除」完整闭环（完整 CLI `--no-save` 不注册 `schedule_wakeup` 归 Plan 6 验收） | macOS arm64 本地通过：`crates/arbitrate-tools/tests/wakeup_tool.rs`（3 passed, 0 failed；含已批准收紧偏差） |
 
 ## 4. T8 验证与交付
 
@@ -192,22 +192,22 @@
 
 ### 4.1 按任务定向测试（开发与修复循环使用）
 
-- [ ] **T1（`schedule` / `job`）**：`cargo test -p arbitrate-tools --locked --test routines_schedule -- -q`
-- [ ] **T2（`flock` / `store`）**：`cargo test -p arbitrate-tools --locked --test routines_flock --test routines_store -- -q`
-- [ ] **T3（`run` / `env` / `gc`）**：`cargo test -p arbitrate-tools --locked --test routines_run --test routines_env --test routines_gc -- -q`
-- [ ] **T4（`subprocess` / `notify`）**：`cargo test -p arbitrate-tools --locked --test routines_subprocess -- -q`
-- [ ] **T5（`trigger` / `tick` / `run_one`）**：`cargo test -p arbitrate-tools --locked --test routines_trigger --test routines_tick -- -q`
-- [ ] **T6（`tools::wakeup`）**：`cargo test -p arbitrate-tools --locked --test wakeup_tool -- -q`
+- [x] **T1（`schedule` / `job`）**：`cargo test -p arbitrate-tools --locked --test routines_schedule -- -q`（macOS arm64：10 passed）
+- [x] **T2（`flock` / `store`）**：`cargo test -p arbitrate-tools --locked --test routines_flock --test routines_store -- -q`（macOS arm64：4 + 6 passed）
+- [x] **T3（`run` / `env` / `gc`）**：`cargo test -p arbitrate-tools --locked --test routines_run --test routines_env --test routines_gc -- -q`（macOS arm64：3 + 3 + 3 passed）
+- [x] **T4（`subprocess` / `notify`）**：`cargo test -p arbitrate-tools --locked --test routines_subprocess -- -q`（macOS arm64：2 passed）
+- [x] **T5（`trigger` / `tick` / `run_one`）**：`cargo test -p arbitrate-tools --locked --test routines_trigger --test routines_tick -- -q`（macOS arm64：3 + 3 passed）
+- [x] **T6（`tools::wakeup`）**：`cargo test -p arbitrate-tools --locked --test wakeup_tool -- -q`（macOS arm64：3 passed）
 
 ### 4.2 跨模块回归与专项验收
 
-- [ ] **工具注册、权限与保留名回归**（验证 `D15` 27 工具白名单、`mcptool/bridge.rs` 保留名守卫及 `bgjob` 复用零回归）：
+- [x] **工具注册、权限与保留名回归**（验证 `D15` 27 工具白名单、`mcptool/bridge.rs` 保留名守卫及 `bgjob` 复用零回归；macOS arm64 全通过）：
 
 ```sh
 cargo test -p arbitrate-tools --locked --test registry_tools --test plan_mode_tools --test contracts --test worktree_tools --test agent_tool --test bgjob -- -q
 ```
 
-- [ ] **依赖图与外部依赖黑名单专项**（默认与 `--all-features` 双验，证明 `arbitrate-tools` 未反向依赖 `agent`/`tui`/`surfaces` 且未引入 `chrono`/`time` 或 C-sys）：
+- [x] **依赖图与外部依赖黑名单专项**（默认与 `--all-features` 双验，macOS arm64 均 9/9 passed，证明 `arbitrate-tools` 未反向依赖 `agent`/`tui`/`surfaces` 且未引入 `chrono`/`time` 或 C-sys）：
 
 ```sh
 cargo test --locked --test dependency_graph -- -q
