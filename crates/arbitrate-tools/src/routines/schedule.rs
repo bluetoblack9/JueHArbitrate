@@ -461,7 +461,9 @@ fn parse_cron_name_range(
 }
 
 fn parse_cron_range(s: &str, min: u32, max: u32) -> Result<u64, String> {
-    let (a, b) = s.split_once('-').ok_or_else(|| format!("bad range {s:?}"))?;
+    let (a, b) = s
+        .split_once('-')
+        .ok_or_else(|| format!("bad range {s:?}"))?;
     let lo = a
         .parse::<u32>()
         .map_err(|_| format!("bad range start {a:?}"))?;
@@ -496,7 +498,7 @@ fn apply_step(mask: u64, step: usize) -> u64 {
     let mut idx = 0usize;
     for bit in 0..64u32 {
         if ((mask >> bit) & 1) == 1 {
-            if idx % step == 0 {
+            if idx.is_multiple_of(step) {
                 result |= 1u64 << bit;
             }
             idx += 1;

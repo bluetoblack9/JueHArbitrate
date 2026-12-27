@@ -53,7 +53,9 @@ impl NotifyPolicy {
 /// Validates a job name (`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`).
 pub fn validate_name(name: &str) -> Result<(), RoutineError> {
     if name.is_empty() {
-        return Err(RoutineError::InvalidJob("routines: job name required".into()));
+        return Err(RoutineError::InvalidJob(
+            "routines: job name required".into(),
+        ));
     }
     let bytes = name.as_bytes();
     if bytes.len() > 64 {

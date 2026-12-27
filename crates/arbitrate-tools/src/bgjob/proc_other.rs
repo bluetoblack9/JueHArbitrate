@@ -9,7 +9,7 @@ use super::{BgJobError, Job, SpawnError, SpawnSpec};
 pub struct PipeReader;
 
 impl PipeReader {
-    pub(super) async fn consume(self, _capture: impl FnMut(&[u8])) -> std::io::Result<()> {
+    pub(crate) async fn consume(self, _capture: impl FnMut(&[u8])) -> std::io::Result<()> {
         Ok(())
     }
 

@@ -90,7 +90,10 @@ fn open_lock_file_rw(path: &Path) -> io::Result<File> {
         if !meta.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("routines: lock path is not a regular file: {}", path.display()),
+                format!(
+                    "routines: lock path is not a regular file: {}",
+                    path.display()
+                ),
             ));
         }
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -110,7 +113,10 @@ fn open_lock_file_rw(path: &Path) -> io::Result<File> {
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("routines: lock path is not a regular file: {}", path.display()),
+                format!(
+                    "routines: lock path is not a regular file: {}",
+                    path.display()
+                ),
             ));
         }
         Ok(file)
@@ -122,7 +128,10 @@ fn open_lock_file_rw(path: &Path) -> io::Result<File> {
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("routines: lock path is not a regular file: {}", path.display()),
+                format!(
+                    "routines: lock path is not a regular file: {}",
+                    path.display()
+                ),
             ));
         }
         Ok(file)
@@ -146,7 +155,10 @@ fn open_existing_readonly_nofollow(path: &Path) -> io::Result<Option<File>> {
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("routines: lock path is not a regular file: {}", path.display()),
+                format!(
+                    "routines: lock path is not a regular file: {}",
+                    path.display()
+                ),
             ));
         }
         Ok(Some(file))
@@ -169,7 +181,10 @@ fn open_existing_readonly_nofollow(path: &Path) -> io::Result<Option<File>> {
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("routines: lock path is not a regular file: {}", path.display()),
+                format!(
+                    "routines: lock path is not a regular file: {}",
+                    path.display()
+                ),
             ));
         }
         Ok(Some(file))
@@ -185,7 +200,10 @@ fn open_existing_readonly_nofollow(path: &Path) -> io::Result<Option<File>> {
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("routines: lock path is not a regular file: {}", path.display()),
+                format!(
+                    "routines: lock path is not a regular file: {}",
+                    path.display()
+                ),
             ));
         }
         Ok(Some(file))

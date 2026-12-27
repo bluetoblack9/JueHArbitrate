@@ -1,13 +1,22 @@
 //! Zero-daemon time-axis orchestration: cron schedules, job store, cross-process locks,
-//! run records, env overlays, triggers, GC, and tick execution.
+//! run records, env overlays, triggers, GC, notifications, and tick execution.
 
+pub mod env;
 pub mod flock;
+pub mod gc;
 pub mod job;
+pub mod notify;
+pub mod run;
 pub mod schedule;
 pub mod store;
+pub mod subprocess;
+pub mod tick;
+pub mod trigger;
 
 use std::fmt;
 use std::io;
+
+use self::tick::TickResult;
 
 /// Unified error type for routines scheduling, storage, and execution.
 #[derive(Debug)]
@@ -18,6 +27,7 @@ pub enum RoutineError {
     JobExists(String),
     CorruptStore { line: usize, reason: String },
     Env(String),
+    Cancelled { partial: TickResult },
     Io(io::Error),
     Other(String),
 }
@@ -38,6 +48,7 @@ impl fmt::Display for RoutineError {
                 write!(f, "routines: corrupt jobs.jsonl line {line}: {reason}")
             }
             Self::Env(msg) => f.write_str(msg),
+            Self::Cancelled { .. } => f.write_str("routines: tick cancelled"),
             Self::Io(err) => write!(f, "routines: io: {err}"),
             Self::Other(msg) => f.write_str(msg),
         }

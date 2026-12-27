@@ -15,10 +15,8 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new() -> std::io::Result<Self> {
         let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "arbitrate-store-test-{}-{n}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("arbitrate-store-test-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
         Ok(Self(dir))
@@ -63,7 +61,10 @@ fn list_on_missing_file_returns_empty_and_creates_nothing() {
     let store = Store::new(cron_dir.join("jobs.jsonl"));
 
     assert!(store.list().unwrap().is_empty());
-    assert!(!cron_dir.exists(), "read-only list must not create cron dir");
+    assert!(
+        !cron_dir.exists(),
+        "read-only list must not create cron dir"
+    );
 
     // Existing jobs.jsonl without a .lock file must still read cleanly without creating .lock.
     std::fs::create_dir_all(&cron_dir).unwrap();
@@ -92,7 +93,10 @@ fn create_list_sorted_get_delete_and_duplicate_guard() {
     );
 
     let created_b = store
-        .create(sample_job("beta", "@every 5m", "do b"), CreateOptions::default())
+        .create(
+            sample_job("beta", "@every 5m", "do b"),
+            CreateOptions::default(),
+        )
         .unwrap();
     assert_eq!(created_b.created_at, 1_780_000_000);
     assert_eq!(created_b.next_run_at, Some(1_780_000_300));
@@ -100,7 +104,10 @@ fn create_list_sorted_get_delete_and_duplicate_guard() {
     assert_eq!(created_b.notify, NotifyPolicy::Always);
 
     store
-        .create(sample_job("alpha", "@hourly", "do a"), CreateOptions::default())
+        .create(
+            sample_job("alpha", "@hourly", "do a"),
+            CreateOptions::default(),
+        )
         .unwrap();
 
     // Sorted by name.
@@ -117,8 +124,14 @@ fn create_list_sorted_get_delete_and_duplicate_guard() {
 
     // Delete & missing.
     store.delete("alpha").unwrap();
-    assert!(matches!(store.get("alpha"), Err(RoutineError::JobNotFound(_))));
-    assert!(matches!(store.delete("alpha"), Err(RoutineError::JobNotFound(_))));
+    assert!(matches!(
+        store.get("alpha"),
+        Err(RoutineError::JobNotFound(_))
+    ));
+    assert!(matches!(
+        store.delete("alpha"),
+        Err(RoutineError::JobNotFound(_))
+    ));
 
     // No orphan temp files remain.
     for entry in std::fs::read_dir(dir.path()).unwrap() {
@@ -138,7 +151,10 @@ fn create_force_recomputes_next_run_and_preserves_history() {
     );
 
     store
-        .create(sample_job("x", "@every 5m", "first"), CreateOptions::default())
+        .create(
+            sample_job("x", "@every 5m", "first"),
+            CreateOptions::default(),
+        )
         .unwrap();
     store
         .mark_run("x", "run-1", Status::Completed, "", 1_780_000_300)
@@ -148,7 +164,9 @@ fn create_force_recomputes_next_run_and_preserves_history() {
     now.store(1_780_000_500, Ordering::SeqCst);
     let mut updated = sample_job("x", "@hourly", "second");
     updated.notify = NotifyPolicy::OnFailure;
-    store.create(updated, CreateOptions { force: true }).unwrap();
+    store
+        .create(updated, CreateOptions { force: true })
+        .unwrap();
 
     let after = store.get("x").unwrap();
     assert_eq!(after.prompt, "second");
@@ -173,20 +191,32 @@ fn mark_run_advances_and_auto_deletes_at_max_runs() {
     oneshot.max_runs = 1;
     oneshot.next_run_at = Some(1_780_000_120);
     store.create(oneshot, CreateOptions::default()).unwrap();
-    assert_eq!(store.get("wakeup").unwrap().next_run_at, Some(1_780_000_120));
+    assert_eq!(
+        store.get("wakeup").unwrap().next_run_at,
+        Some(1_780_000_120)
+    );
 
     let out = store
         .mark_run("wakeup", "r1", Status::Completed, "", 1_780_000_125)
         .unwrap();
     assert_eq!(out, MarkRunOutcome::Deleted);
-    assert!(matches!(store.get("wakeup"), Err(RoutineError::JobNotFound(_))));
+    assert!(matches!(
+        store.get("wakeup"),
+        Err(RoutineError::JobNotFound(_))
+    ));
 
     let mut three = sample_job("multi", "@every 5m", "p");
     three.max_runs = 3;
     store.create(three, CreateOptions::default()).unwrap();
     for i in 1..=2 {
         let res = store
-            .mark_run("multi", &format!("r{i}"), Status::Completed, "", 1_780_000_000 + i * 300)
+            .mark_run(
+                "multi",
+                &format!("r{i}"),
+                Status::Completed,
+                "",
+                1_780_000_000 + i * 300,
+            )
             .unwrap();
         assert!(matches!(res, MarkRunOutcome::Updated(j) if j.run_count == i as u32));
     }
@@ -210,7 +240,10 @@ fn corrupt_unknown_version_and_duplicate_lines_fail_hard() {
 
     // Corrupt line fails hard instead of silently skipping.
     std::fs::write(&path, format!("{valid}\nnot json at all\n")).unwrap();
-    assert!(matches!(store.list(), Err(RoutineError::CorruptStore { line: 2, .. })));
+    assert!(matches!(
+        store.list(),
+        Err(RoutineError::CorruptStore { line: 2, .. })
+    ));
 
     // Unknown schema version fails hard.
     std::fs::write(
@@ -218,11 +251,17 @@ fn corrupt_unknown_version_and_duplicate_lines_fail_hard() {
         r#"{"schema_version":99,"name":"a","schedule":"@hourly","prompt":"p","created_at":1}"#,
     )
     .unwrap();
-    assert!(matches!(store.list(), Err(RoutineError::CorruptStore { line: 1, .. })));
+    assert!(matches!(
+        store.list(),
+        Err(RoutineError::CorruptStore { line: 1, .. })
+    ));
 
     // Duplicate name fails hard.
     std::fs::write(&path, format!("{valid}\n{valid}\n")).unwrap();
-    assert!(matches!(store.list(), Err(RoutineError::CorruptStore { line: 2, .. })));
+    assert!(matches!(
+        store.list(),
+        Err(RoutineError::CorruptStore { line: 2, .. })
+    ));
 }
 
 #[test]

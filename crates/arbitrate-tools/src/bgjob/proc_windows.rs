@@ -225,7 +225,7 @@ pub struct PipeReader {
 impl PipeReader {
     /// With a single reader, ReadFile never waits after PeekNamedPipe reports
     /// enough available bytes. Dropping this future closes the read handle.
-    pub(super) async fn consume(self, mut capture: impl FnMut(&[u8])) -> io::Result<()> {
+    pub(crate) async fn consume(self, mut capture: impl FnMut(&[u8])) -> io::Result<()> {
         let mut buf = [0u8; 8192];
         loop {
             let mut available = 0;

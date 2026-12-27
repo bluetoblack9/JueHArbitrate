@@ -20,7 +20,7 @@ pub struct CreateOptions {
 /// Outcome of [`Store::mark_run`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkRunOutcome {
-    Updated(Job),
+    Updated(Box<Job>),
     Deleted,
 }
 
@@ -167,7 +167,7 @@ impl Store {
                 MarkRunOutcome::Deleted
             } else {
                 job.next_run_at = job.schedule.next(ran_at);
-                MarkRunOutcome::Updated(job.clone())
+                MarkRunOutcome::Updated(Box::new(job.clone()))
             }
         };
 
@@ -190,12 +190,11 @@ impl Store {
                 continue;
             }
             let line_no = idx + 1;
-            let job = Job::from_v1_json_line(trimmed).map_err(|err| {
-                RoutineError::CorruptStore {
+            let job =
+                Job::from_v1_json_line(trimmed).map_err(|err| RoutineError::CorruptStore {
                     line: line_no,
                     reason: err.to_string(),
-                }
-            })?;
+                })?;
             if !seen.insert(job.name.clone()) {
                 return Err(RoutineError::CorruptStore {
                     line: line_no,

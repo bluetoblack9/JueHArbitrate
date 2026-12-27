@@ -1,9 +1,7 @@
 use arbitrate_tools::routines::job::{
     Job, NotifyPolicy, SCHEMA_VERSION, Status, validate_name, validate_notify,
 };
-use arbitrate_tools::routines::schedule::{
-    MIN_SCHEDULE_SECS, Schedule, format_go_duration_secs,
-};
+use arbitrate_tools::routines::schedule::{MIN_SCHEDULE_SECS, Schedule, format_go_duration_secs};
 
 /// Pure-std UTC timestamp helper matching Howard Hinnant's civil calendar (exact UTC seconds).
 fn utc(year: i64, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> i64 {
@@ -57,7 +55,13 @@ fn parse_schedule_every_with_go_duration() {
 #[test]
 fn parse_schedule_below_minimum_and_subsecond_rejected() {
     assert_eq!(MIN_SCHEDULE_SECS, 60);
-    for raw in ["@every 1ns", "@every 100ms", "@every 30s", "@every 59s", "@every 59.9s"] {
+    for raw in [
+        "@every 1ns",
+        "@every 100ms",
+        "@every 30s",
+        "@every 59s",
+        "@every 59.9s",
+    ] {
         let err = Schedule::parse(raw).expect_err(&format!("{raw} must fail"));
         assert!(
             err.to_string().contains("minimum is"),
@@ -122,21 +126,21 @@ fn parse_cron_valid_names_and_whitespace() {
 #[test]
 fn parse_cron_invalid_expressions() {
     for raw in [
-        "* * * *",       // 4 fields
-        "* * * * * *",   // 6 fields
-        "70 * * * *",    // minute out of range
-        "* 25 * * *",    // hour out of range
-        "* * 0 * *",     // day-of-month below 1
-        "* * 32 * *",    // day-of-month out of range
-        "* * * 0 *",     // month below 1
-        "* * * 13 *",    // month out of range
-        "* * * * 7",     // day-of-week 7 rejected (0-6 only)
-        "*/* * * * *",   // bad step
-        "*/ * * * *",    // empty step
-        "*/0 * * * *",   // zero step
-        "1-5/ * * * *",  // empty range step
-        "5-1 * * * *",   // reversed numeric range
-        "a * * * *",     // non-numeric
+        "* * * *",      // 4 fields
+        "* * * * * *",  // 6 fields
+        "70 * * * *",   // minute out of range
+        "* 25 * * *",   // hour out of range
+        "* * 0 * *",    // day-of-month below 1
+        "* * 32 * *",   // day-of-month out of range
+        "* * * 0 *",    // month below 1
+        "* * * 13 *",   // month out of range
+        "* * * * 7",    // day-of-week 7 rejected (0-6 only)
+        "*/* * * * *",  // bad step
+        "*/ * * * *",   // empty step
+        "*/0 * * * *",  // zero step
+        "1-5/ * * * *", // empty range step
+        "5-1 * * * *",  // reversed numeric range
+        "a * * * *",    // non-numeric
     ] {
         let err = Schedule::parse(raw).expect_err(&format!("{raw} must fail"));
         assert!(
@@ -260,13 +264,26 @@ fn validate_name_notify_and_job_v1_round_trip() {
     for ok in ["a", "daily-report", "job_01", &"a".repeat(64)] {
         assert!(validate_name(ok).is_ok(), "{ok} should pass");
     }
-    for bad in ["", "-dash", "_under", "../escape", "a/b", "a\\b", "has space", "中文", &"a".repeat(65)] {
+    for bad in [
+        "",
+        "-dash",
+        "_under",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "has space",
+        "中文",
+        &"a".repeat(65),
+    ] {
         assert!(validate_name(bad).is_err(), "{bad:?} should fail");
     }
 
     assert_eq!(validate_notify("").unwrap(), NotifyPolicy::Always);
     assert_eq!(validate_notify("always").unwrap(), NotifyPolicy::Always);
-    assert_eq!(validate_notify("on_failure").unwrap(), NotifyPolicy::OnFailure);
+    assert_eq!(
+        validate_notify("on_failure").unwrap(),
+        NotifyPolicy::OnFailure
+    );
     assert_eq!(validate_notify("never").unwrap(), NotifyPolicy::Never);
     for bad in ["ALWAYS", "sometimes", "yes"] {
         assert!(validate_notify(bad).is_err(), "{bad} should fail");
@@ -304,6 +321,16 @@ fn validate_name_notify_and_job_v1_round_trip() {
 
     // Missing or unsupported schema_version and bad schedule must fail loudly
     assert!(Job::from_v1_json_line(r#"{"name":"x","schedule":"@hourly","prompt":"p"}"#).is_err());
-    assert!(Job::from_v1_json_line(r#"{"schema_version":99,"name":"x","schedule":"@hourly","prompt":"p","created_at":1}"#).is_err());
-    assert!(Job::from_v1_json_line(r#"{"schema_version":1,"name":"x","schedule":"@every 5s","prompt":"p","created_at":1}"#).is_err());
+    assert!(
+        Job::from_v1_json_line(
+            r#"{"schema_version":99,"name":"x","schedule":"@hourly","prompt":"p","created_at":1}"#
+        )
+        .is_err()
+    );
+    assert!(
+        Job::from_v1_json_line(
+            r#"{"schema_version":1,"name":"x","schedule":"@every 5s","prompt":"p","created_at":1}"#
+        )
+        .is_err()
+    );
 }
