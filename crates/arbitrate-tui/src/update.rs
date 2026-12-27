@@ -407,7 +407,12 @@ impl Model {
                 C::StreamEnded => return self.idle(self.start.turn_version, None),
                 C::ExternalCancel => return self.defer(Deferred::Quit),
                 C::BackgroundNotice(s) => return vec![Effect::Commit(Block::Notice(s))],
-                C::M4Wake(w) => return vec![Effect::Commit(Block::Notice(w.summary))],
+                C::M4Wake(w) => {
+                    if w.summary.is_empty() {
+                        return vec![];
+                    }
+                    return vec![Effect::Commit(Block::Notice(w.summary))];
+                }
                 C::ApprovalRequested(_) | C::SingleAskRequested(_) | C::BatchAskRequested(_) => {
                     if self.start.interactive {
                         self.ui.modals.push(core);

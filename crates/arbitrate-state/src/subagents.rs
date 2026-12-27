@@ -1,10 +1,11 @@
 //! Project-scoped subagent lifecycle records and independent transcript storage.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use arbitrate_core::paths::Paths;
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,8 @@ use serde_json::Value;
 
 use crate::atomic::ensure_dir_0700;
 use crate::session::store::{
-    create_standalone_at, decode_disk_message, open_private_regular, parse_header_line,
+    SessionLockProbe, create_standalone_at, decode_disk_message, open_private_regular,
+    parse_header_line, parse_strict_bytes,
 };
 use crate::session::{Session, SessionError, generate_id_at, validate_id};
 
@@ -58,6 +60,10 @@ enum EventKind {
         description: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worktree_path: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        background: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resumed_from: Option<String>,
     },
     Completed {
         tokens: Tokens,
@@ -68,6 +74,11 @@ enum EventKind {
     Killed,
     Orphaned,
     Promoted,
+    Notified,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl Event {
@@ -89,8 +100,32 @@ impl Event {
                 agent_type,
                 description,
                 worktree_path,
+                background: false,
+                resumed_from: None,
             },
         )
+    }
+
+    pub fn with_background(mut self, background: bool) -> Self {
+        if let EventKind::Started {
+            background: ref mut slot,
+            ..
+        } = self.kind
+        {
+            *slot = background;
+        }
+        self
+    }
+
+    pub fn with_resumed_from(mut self, resumed_from: Option<String>) -> Self {
+        if let EventKind::Started {
+            resumed_from: ref mut slot,
+            ..
+        } = self.kind
+        {
+            *slot = resumed_from;
+        }
+        self
     }
 
     pub fn completed(sub_sid: String, ts: i64, tokens: Tokens) -> Self {
@@ -103,6 +138,30 @@ impl Event {
 
     pub fn killed(sub_sid: String, ts: i64) -> Self {
         Self::new(sub_sid, ts, EventKind::Killed)
+    }
+
+    pub fn orphaned(sub_sid: String, ts: i64) -> Self {
+        Self::new(sub_sid, ts, EventKind::Orphaned)
+    }
+
+    pub fn promoted(sub_sid: String, ts: i64) -> Self {
+        Self::new(sub_sid, ts, EventKind::Promoted)
+    }
+
+    pub fn notified(sub_sid: String, ts: i64) -> Self {
+        Self::new(sub_sid, ts, EventKind::Notified)
+    }
+
+    fn kind_name(&self) -> &'static str {
+        match self.kind {
+            EventKind::Started { .. } => "started",
+            EventKind::Completed { .. } => "completed",
+            EventKind::Failed { .. } => "failed",
+            EventKind::Killed => "killed",
+            EventKind::Orphaned => "orphaned",
+            EventKind::Promoted => "promoted",
+            EventKind::Notified => "notified",
+        }
     }
 
     fn new(sub_sid: String, ts: i64, kind: EventKind) -> Self {
@@ -121,11 +180,20 @@ impl Event {
                 parent_sid,
                 agent_type,
                 description,
+                resumed_from,
                 ..
             } => {
                 validate_id(parent_sid).map_err(invalid_data)?;
                 if agent_type.is_empty() || description.is_empty() {
                     return Err(invalid_data("started event requires type and description"));
+                }
+                if let Some(from) = resumed_from {
+                    validate_id(from).map_err(invalid_data)?;
+                    if from == &self.sub_sid {
+                        return Err(invalid_data(
+                            "started event resumed_from cannot equal sub_sid",
+                        ));
+                    }
                 }
             }
             EventKind::Failed { reason } if reason.is_empty() => {
@@ -145,11 +213,117 @@ pub struct Subagent {
     pub agent_type: String,
     pub description: String,
     pub worktree_path: Option<PathBuf>,
+    pub background: bool,
+    pub resumed_from: Option<String>,
+    pub notified: bool,
     pub started_at: i64,
     pub status: Status,
     pub ended_at: Option<i64>,
     pub tokens: Option<Tokens>,
     pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrphanOutcome {
+    pub orphaned: Vec<String>,
+    pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowPush {
+    pub event: String,
+    pub subagent: Subagent,
+}
+
+/// Pure file-based incremental tailer over `subagents.jsonl`, decoupled from `Manager`.
+#[derive(Debug)]
+pub struct Follower {
+    path: PathBuf,
+    offset: u64,
+    by_sid: HashMap<String, Subagent>,
+}
+
+impl Follower {
+    /// Opens `index_path` (if present and safe) on a single handle, silently pre-folding
+    /// complete `\n`-terminated v1 lines into `by_sid` without emitting initial pushes,
+    /// and anchors `offset` at the last complete `\n` byte boundary.
+    pub fn new(index_path: PathBuf) -> Self {
+        let mut follower = Self {
+            path: index_path,
+            offset: 0,
+            by_sid: HashMap::new(),
+        };
+        if let Ok(file) = open_private_regular(&follower.path, false) {
+            let mut reader = BufReader::new(file);
+            let mut line = Vec::new();
+            while matches!(read_line(&mut reader, &mut line), Ok(n) if n != 0) {
+                if !line.ends_with(b"\n") {
+                    break;
+                }
+                follower.offset += line.len() as u64;
+                if let Some(event) = decode_valid_v1_event(&line) {
+                    let _ = apply_event(&mut follower.by_sid, event);
+                }
+            }
+        }
+        follower
+    }
+
+    /// Reads newly committed `\n`-terminated v1 events since the last poll.
+    /// Tolerates missing/non-regular files without mutating `offset`, refolds from start
+    /// on truncation, and leaves trailing partial lines unconsumed for the next poll.
+    pub fn poll(&mut self) -> Vec<FollowPush> {
+        let mut file = match open_private_regular(&self.path, false) {
+            Ok(file) => file,
+            Err(_) => return Vec::new(),
+        };
+        let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+            return Vec::new();
+        };
+        if file_len < self.offset {
+            self.offset = 0;
+            self.by_sid.clear();
+        }
+        if file_len == self.offset {
+            return Vec::new();
+        }
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return Vec::new();
+        }
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut pushes = Vec::new();
+        while matches!(read_line(&mut reader, &mut line), Ok(n) if n != 0) {
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            self.offset += line.len() as u64;
+            let Some(event) = decode_valid_v1_event(&line) else {
+                continue;
+            };
+            let kind_name = event.kind_name();
+            let sid = event.sub_sid.clone();
+            if matches!(apply_event(&mut self.by_sid, event), Ok(true))
+                && let Some(sub) = self.by_sid.get(&sid)
+            {
+                pushes.push(FollowPush {
+                    event: kind_name.to_owned(),
+                    subagent: sub.clone(),
+                });
+            }
+        }
+        pushes
+    }
+}
+
+fn decode_valid_v1_event(line: &[u8]) -> Option<Event> {
+    let version = indexed_version(line)?;
+    if !version.is_supported() {
+        return None;
+    }
+    let event = serde_json::from_slice::<Event>(line).ok()?;
+    event.validate().ok()?;
+    Some(event)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -211,6 +385,11 @@ impl SubagentStore {
         }
     }
 
+    /// Returns the project's `subagents.jsonl` path for read-only consumers such as [`Follower`].
+    pub fn index_path(&self) -> &Path {
+        &self.index
+    }
+
     /// Reserves a fresh, private transcript directory without touching the parent session.
     pub fn allocate(&self, parent: &str, now: i64) -> Result<String, Error> {
         for _ in 0..8 {
@@ -243,9 +422,8 @@ impl SubagentStore {
             ));
         }
         event.validate().map_err(|error| at(&self.index, error))?;
-        let mut encoded =
-            serde_json::to_vec(event).map_err(|error| at(&self.index, invalid_data(error)))?;
-        encoded.push(b'\n');
+        let mut encoded = Vec::new();
+        encode_event(event, &mut encoded).map_err(|error| at(&self.index, error))?;
         let directory = self.directory(self.index.parent().expect("index has a parent"), true)?;
         let path = directory.join("subagents.jsonl");
         let lock_path = directory.join(INDEX_LOCK);
@@ -272,13 +450,17 @@ impl SubagentStore {
             }
             Err(error) => return Err(at(&path, error)),
         };
+        Self::list_index(file, &path, filter)
+    }
+
+    fn list_index(file: impl Read, path: &Path, filter: &ListFilter) -> Result<ListOutcome, Error> {
         let mut outcome = ListOutcome::default();
         let mut rows = HashMap::new();
         let mut order = Vec::new();
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
         let mut line_no = 0;
-        while read_line(&mut reader, &mut line).map_err(|error| at(&path, error))? != 0 {
+        while read_line(&mut reader, &mut line).map_err(|error| at(path, error))? != 0 {
             if !line.ends_with(b"\n") {
                 break;
             }
@@ -336,6 +518,100 @@ impl SubagentStore {
         let path = self.directory(&dir, false)?.join(TRANSCRIPT);
         create_standalone_at(&path, session, now)?;
         Ok(())
+    }
+
+    /// Returns the expected location for diagnostics without opening a transcript.
+    pub fn transcript_path(&self, parent: &str, sub_sid: &str) -> Result<PathBuf, Error> {
+        Ok(self.child_dir(parent, sub_sid)?.join(TRANSCRIPT))
+    }
+
+    /// Strictly loads a child transcript for continuation, verifying directory ancestry,
+    /// regular non-link file identity, v1 header/ID, committed prefix and tail integrity,
+    /// and repairing trailing unpaired tool calls in memory without modifying disk.
+    pub fn load_transcript(&self, parent: &str, sub_sid: &str) -> Result<Session, Error> {
+        let dir = self.child_dir(parent, sub_sid)?;
+        let path = self.directory(&dir, false)?.join(TRANSCRIPT);
+        let mut file = open_private_regular(&path, false).map_err(|error| at(&path, error))?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| at(&path, error))?;
+        let mut session = parse_strict_bytes(&bytes, Some(sub_sid))?;
+        session.repair();
+        Ok(session)
+    }
+
+    /// Reconciles dangling `Active` rows against D08 parent session locks.
+    /// Rows belonging to `own_parent_sid` are always orphaned (avoiding same-process
+    /// `try_lock` self-collision); other parents are probed once per unique `parent_sid`.
+    pub fn reconcile_orphans(
+        &self,
+        own_parent_sid: Option<&str>,
+        mut probe: impl FnMut(&str) -> SessionLockProbe,
+        now: i64,
+    ) -> Result<OrphanOutcome, Error> {
+        let filter = ListFilter {
+            parent_sid: None,
+            status: Some(Status::Active),
+        };
+        let list = self.list_project(&filter)?;
+        let mut outcome = OrphanOutcome {
+            orphaned: Vec::new(),
+            diagnostics: list.diagnostics,
+        };
+        let mut cache: HashMap<String, bool> = HashMap::new();
+        let mut candidates = Vec::new();
+        for row in list.subagents {
+            let should_orphan = if own_parent_sid.is_some_and(|own| own == row.parent_sid) {
+                true
+            } else if let Some(&cached) = cache.get(&row.parent_sid) {
+                cached
+            } else {
+                let mark = match probe(&row.parent_sid) {
+                    SessionLockProbe::Inactive => true,
+                    SessionLockProbe::Alive => false,
+                    SessionLockProbe::Error(error) => {
+                        outcome
+                            .diagnostics
+                            .push(format!("probe session lock {}: {error}", row.parent_sid));
+                        false
+                    }
+                };
+                cache.insert(row.parent_sid.clone(), mark);
+                mark
+            };
+            if should_orphan {
+                candidates.push(row.sub_sid);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(outcome);
+        }
+
+        // Another startup can reconcile these same rows while we probe their parents.
+        // Recheck the active rows under the writer's project lock before appending.
+        let directory = self.directory(self.index.parent().expect("index has a parent"), false)?;
+        let lock_path = directory.join(INDEX_LOCK);
+        let _lock = lock_for_reconciliation(&lock_path)?;
+        let path = directory.join("subagents.jsonl");
+        let mut file = open_private_regular(&path, true).map_err(|error| at(&path, error))?;
+        let still_active: HashSet<_> = Self::list_index(&mut file, &path, &filter)?
+            .subagents
+            .into_iter()
+            .map(|row| row.sub_sid)
+            .collect();
+        let mut encoded = Vec::new();
+        for sid in candidates {
+            if still_active.contains(&sid) {
+                encode_event(&Event::orphaned(sid.clone(), now), &mut encoded)
+                    .map_err(|error| at(&path, error))?;
+                outcome.orphaned.push(sid);
+            }
+        }
+        if !encoded.is_empty() {
+            file.rewind().map_err(|error| at(&path, error))?;
+            append_locked(&mut file, &encoded).map_err(|error| at(&path, error))?;
+        }
+        Ok(outcome)
     }
 
     /// Returns the last nonempty assistant body in the committed transcript prefix.
@@ -417,7 +693,8 @@ impl SubagentStore {
     }
 }
 
-/// Applies one event in file order. A first terminal transition is immutable.
+/// Applies one event in file order. A first terminal transition is immutable,
+/// except `Completed -> Promoted` which preserves recorded tokens.
 pub fn apply_event(rows: &mut HashMap<String, Subagent>, event: Event) -> Result<bool, String> {
     let Event {
         sub_sid, ts, kind, ..
@@ -429,6 +706,8 @@ pub fn apply_event(rows: &mut HashMap<String, Subagent>, event: Event) -> Result
             agent_type,
             description,
             worktree_path,
+            background,
+            resumed_from,
         } => {
             use std::collections::hash_map::Entry;
 
@@ -442,6 +721,9 @@ pub fn apply_event(rows: &mut HashMap<String, Subagent>, event: Event) -> Result
                 agent_type,
                 description,
                 worktree_path,
+                background,
+                resumed_from,
+                notified: false,
                 started_at: ts,
                 status: Status::Active,
                 ended_at: None,
@@ -449,6 +731,12 @@ pub fn apply_event(rows: &mut HashMap<String, Subagent>, event: Event) -> Result
                 reason: None,
             });
             return Ok(true);
+        }
+        EventKind::Notified => {
+            if let Some(row) = rows.get_mut(&sub_sid) {
+                row.notified = true;
+            }
+            return Ok(false);
         }
         EventKind::Completed { tokens } => (Status::Completed, Some(tokens), None),
         EventKind::Failed { reason } => (Status::Failed, None, Some(reason)),
@@ -459,15 +747,21 @@ pub fn apply_event(rows: &mut HashMap<String, Subagent>, event: Event) -> Result
     let Some(row) = rows.get_mut(&sub_sid) else {
         return Ok(false);
     };
-    if row.status != Status::Active {
+    let allowed = row.status == Status::Active
+        || (row.status == Status::Completed && status == Status::Promoted);
+    if !allowed {
         return Err(format!(
             "ignored duplicate or conflicting terminal event for {sub_sid}"
         ));
     }
     row.status = status;
     row.ended_at = Some(ts);
-    row.tokens = tokens;
-    row.reason = reason;
+    if let Some(tokens) = tokens {
+        row.tokens = Some(tokens);
+    }
+    if let Some(reason) = reason {
+        row.reason = Some(reason);
+    }
     Ok(true)
 }
 
@@ -508,6 +802,35 @@ fn indexed_version(line: &[u8]) -> Option<IndexedVersion> {
             .remove("schema_version")
             .map_or(IndexedVersion::Missing, IndexedVersion::Present),
     )
+}
+
+fn encode_event(event: &Event, encoded: &mut Vec<u8>) -> io::Result<()> {
+    serde_json::to_writer(&mut *encoded, event).map_err(invalid_data)?;
+    encoded.push(b'\n');
+    Ok(())
+}
+
+fn lock_for_reconciliation(path: &Path) -> Result<IndexLock, Error> {
+    const RETRY_DELAY: Duration = Duration::from_millis(10);
+    const TIMEOUT: Duration = Duration::from_secs(1);
+    let file = open_private_regular(path, true).map_err(|error| at(path, error))?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(IndexLock(file)),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(at(
+                        path,
+                        io::Error::new(io::ErrorKind::TimedOut, "subagent index lock is busy"),
+                    ));
+                }
+                std::thread::sleep(remaining.min(RETRY_DELAY));
+            }
+            Err(TryLockError::Error(error)) => return Err(at(path, error)),
+        }
+    }
 }
 
 fn append_locked(file: &mut File, encoded: &[u8]) -> io::Result<()> {

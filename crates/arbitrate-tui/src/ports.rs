@@ -173,10 +173,76 @@ pub trait GoalPanelProvider: Send + Sync {
     fn render_summary(&self) -> String;
 }
 
-/// M4 placeholder for `/agents` subagent panel and status badge.
+/// Requested view for the interactive `/agents` command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentsQuery {
+    Session,
+    All,
+    Types,
+}
+
+/// Non-blocking preview of the latest pending background notice for TUI wake announcements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentNoticePreview {
+    pub sub_sid: String,
+    pub status: String,
+    pub description: String,
+}
+
+/// One row rendered by `/agents` or `/agents --all`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentRow {
+    pub sub_sid: String,
+    pub agent_type: String,
+    pub background: bool,
+    pub notified: bool,
+    pub status: String,
+    pub description: String,
+    pub total_tokens: u64,
+}
+
+/// One definition row rendered by `/agents types`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentTypeRow {
+    pub name: String,
+    pub origin: String,
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+    pub description: String,
+    pub shadowed: Vec<String>,
+}
+
+/// Structured result of an asynchronous `/agents` query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentsPanelView {
+    Rows {
+        show_all: bool,
+        current_sid: String,
+        rows: Vec<SubagentRow>,
+        project_total: usize,
+        custom_types_count: usize,
+    },
+    Types {
+        rows: Vec<AgentTypeRow>,
+    },
+    Unavailable {
+        message: String,
+    },
+}
+
+/// M4 provider for `/agents` subagent panel, `/agents types`, wake previews, and status badges.
 pub trait SubagentPanelProvider: Send + Sync {
-    fn active_count(&self) -> usize;
-    fn render_panel(&self, include_all: bool) -> String;
+    /// Non-blocking in-memory snapshot of `(active_count, pending_bg_done_count)`.
+    fn badge_counts(&self) -> (usize, usize);
+    /// Non-blocking PEEK of the latest pending background notice (never drains).
+    fn latest_pending_notice(&self) -> Option<SubagentNoticePreview>;
+    /// Async read-only panel query for `/agents`, `/agents --all`, or `/agents types`.
+    fn query_panel(
+        &self,
+        query: AgentsQuery,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<AgentsPanelView, String>>;
 }
 
 /// Data rendered by the worktree panel, independent of the Git manager.
@@ -420,6 +486,7 @@ pub enum CommandRequest {
     },
     SkillsUsed,
     Worktrees,
+    Agents(AgentsQuery),
     Upgrade(UpgradeRunOpts),
     Review(crate::review::Request),
     DistillMemory,

@@ -301,6 +301,28 @@ impl Tracker {
         sum
     }
 
+    /// 原子快照累计用量与锁定成本：父 Tracker 与每个子 Tracker 均在单次持锁内
+    /// 读取配对的 `(usage, cost)`，避免活跃后台子代理并发 `record()` 时落盘撕裂。
+    /// 保持与 `cumulative()`/`cumulative_cost()` 相同的无双锁递归顺序。
+    pub fn cumulative_with_cost(&self) -> (Usage, f64) {
+        let (mut usage, mut cost, children) = {
+            let g = self.inner.lock().unwrap();
+            let mut u = g.base_usage;
+            let mut c = g.base_cost + g.extra_cost;
+            for r in &g.turns {
+                u += r.usage;
+                c += r.cost;
+            }
+            (u, c, g.children.clone())
+        };
+        for child in children {
+            let (cu, cc) = child.cumulative_with_cost();
+            usage += cu;
+            cost += cc;
+        }
+        (usage, cost)
+    }
+
     /// 最近记录轮的 Usage；无轮则零值。预算指示器用：显示当前上下文
     /// 窗口占用（最近轮 prompt 大小），不是跨轮累计和。
     pub fn last(&self) -> Usage {

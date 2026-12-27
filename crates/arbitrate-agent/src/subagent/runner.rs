@@ -245,7 +245,8 @@ impl Production {
             tools: tools.clone(),
             bridge,
         });
-        let agent = Agent::new(cfg, vec![]);
+        let initial_history = job.initial_history.clone();
+        let agent = Agent::new(cfg, initial_history);
         let result = drive(&agent, &job, &sink).await;
         let mut warnings = tools.shutdown().await;
         let safe_to_clean = warnings.is_empty();
@@ -262,6 +263,7 @@ impl Production {
 }
 
 async fn drive(agent: &Agent, job: &Job, sink: &ChildSink) -> Result<RunResult, Failure> {
+    let prior_len = agent.messages().len();
     let mut events = agent
         .prompt(&job.request.prompt, job.cancel.clone())
         .map_err(Failure::Error)?;
@@ -291,7 +293,8 @@ async fn drive(agent: &Agent, job: &Job, sink: &ChildSink) -> Result<RunResult, 
     let (turns, tool_calls, usage) =
         terminal.ok_or_else(|| Failure::Error("child stream closed without AgentEnd".into()))?;
     let messages = agent.messages();
-    let summary = messages
+    let new_messages = messages.get(prior_len..).unwrap_or(&[]);
+    let summary = new_messages
         .iter()
         .rev()
         .find(|m| m.role == "assistant" && m.tool_calls.is_empty())

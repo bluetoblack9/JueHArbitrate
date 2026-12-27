@@ -57,6 +57,11 @@ impl PromptCommit {
 }
 
 pub trait PrePromptHook: Send + Sync {
+    /// Hooks that consume a parent session's private state opt out of inheritance.
+    fn inherit_in_subagent(&self) -> bool {
+        true
+    }
+
     fn on_pre_prompt<'a>(
         &'a self,
         input: PrePromptIn<'a>,
@@ -326,6 +331,14 @@ observer_slots!(
 );
 
 impl Registry {
+    pub(crate) fn clone_for_subagent(&self) -> Self {
+        let mut snapshot = self.clone();
+        snapshot
+            .pre_prompt
+            .retain(|entry| entry.hook.inherit_in_subagent());
+        snapshot
+    }
+
     pub(crate) fn prepend_prompt_hook(&mut self, name: &str, hook: Arc<dyn PrePromptHook>) {
         self.register_pre_prompt(name, hook);
         self.pre_prompt.rotate_right(1);

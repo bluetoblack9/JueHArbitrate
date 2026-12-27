@@ -1,7 +1,17 @@
 #[path = "support/host.rs"]
 mod host;
 mod support;
-use support::{TempRoot, mock_http::MockHttp};
+use arbitrate_core::paths::Paths;
+use serde_json::json;
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+use support::{
+    TempRoot,
+    mock_http::{MockHttp, Reply},
+    snapshot_tree,
+};
 
 #[test]
 fn interactive_entry_runs_commands_and_shuts_down_without_writing_ephemeral_state() {
@@ -563,4 +573,335 @@ fn worktrees_renders_managed_worktree_table_end_to_end() {
     assert!(screen.contains(&wt.id), "{screen}");
     assert!(screen.contains("tui-branch"), "{screen}");
     assert!(screen.contains("arbitrate worktree gc"), "{screen}");
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn seed_session_with_subagent(
+    root: &TempRoot,
+    description: &str,
+    child_prompt: &str,
+    background: bool,
+) -> String {
+    use serde_json::Value;
+
+    let cwd = root.project_canonical("cwd");
+    let home = root.path.join("home");
+    let sessions = root.path.join("sessions");
+    let paths = Paths::from_root(&home);
+    let index_path = paths.subagents_index(&cwd);
+    let before_count = fs::read_to_string(&index_path)
+        .map(|s| s.lines().count())
+        .unwrap_or(0);
+
+    let desc_srv = description.to_owned();
+    let child_prompt_srv = child_prompt.to_owned();
+    let index_srv = index_path.clone();
+    let server = MockHttp::start_with(move |recorded| {
+        let req: Value = serde_json::from_str(&recorded.body).unwrap();
+        let has_tool = req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool");
+        let msg_str = req["messages"].to_string();
+        let sse = |delta: Value, finish: &str| {
+            let ev = json!({"choices":[{"delta":delta,"finish_reason":finish}],
+                "usage":{"prompt_tokens":7,"completion_tokens":2,"total_tokens":9}});
+            Reply::Sse {
+                chunks: vec![format!("data: {ev}\n\ndata: [DONE]\n\n")],
+                delay_ms: 0,
+            }
+        };
+        if !has_tool && msg_str.contains(&child_prompt_srv) && !msg_str.contains("seed parent") {
+            sse(
+                json!({"content": format!("{desc_srv} child result")}),
+                "stop",
+            )
+        } else if !has_tool && msg_str.contains("seed parent") {
+            sse(
+                json!({"tool_calls":[{
+                    "index":0,
+                    "id":"seed-agent",
+                    "type":"function",
+                    "function":{
+                        "name":"agent",
+                        "arguments":json!({
+                            "description": desc_srv,
+                            "prompt": child_prompt_srv,
+                            "run_in_background": background
+                        }).to_string()
+                    }
+                }]}),
+                "tool_calls",
+            )
+        } else {
+            if background {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    if let Ok(raw) = fs::read_to_string(&index_srv) {
+                        let done = raw
+                            .lines()
+                            .skip(before_count)
+                            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                            .any(|v| v["event"] == "completed");
+                        if done {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            sse(json!({"content": "seed parent done"}), "stop")
+        }
+    });
+
+    let out = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+        .env("SEEK_HOME", &home)
+        .env("SEEK_SESSIONS_DIR", &sessions)
+        .env("SEEK_OPENCODE_CATALOG", "0")
+        .current_dir(&cwd)
+        .args([
+            "-provider",
+            "compatible",
+            "-base-url",
+            &format!("http://{}/chat", server.addr),
+            "-model",
+            "local",
+            "-tools",
+            "agent",
+            "-no-suggest",
+            "-json",
+            "-p",
+            "seed parent",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let raw = fs::read_to_string(&index_path).unwrap();
+    let new_events: Vec<Value> = raw
+        .lines()
+        .skip(before_count)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        new_events.iter().any(|e| e["event"] == "completed"),
+        "{new_events:?}"
+    );
+    new_events[0]["parent_sid"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn agents_commands_render_tables_overrides_and_custom_types_hint_in_real_host() {
+    let root = TempRoot::new("tui-agents-panel");
+    let cwd = root.project_canonical("cwd");
+    let home = root.path.join("home");
+    let paths = Paths::from_root(&home);
+
+    let user_agents = paths.user_agents();
+    fs::create_dir_all(&user_agents).unwrap();
+    fs::write(
+        user_agents.join("reviewer.md"),
+        "---\ndescription: User reviewer\ntools: [read]\n---\nUser reviewer.\n",
+    )
+    .unwrap();
+    let proj_agents = cwd.join(".arbitrate").join("agents");
+    fs::create_dir_all(&proj_agents).unwrap();
+    fs::write(
+        proj_agents.join("reviewer.md"),
+        "---\ndescription: Project reviewer\nprovider: glm\ntools: [read]\n---\nProject reviewer.\n",
+    )
+    .unwrap();
+
+    let sid_1 = seed_session_with_subagent(&root, "bg task one", "child one work", true);
+    let _sid_2 = seed_session_with_subagent(&root, "fg task two", "child two work", false);
+
+    let server = MockHttp::start(vec![]);
+    let out_session = host::command(
+        &root,
+        &server,
+        &["-provider", "openai", "-resume", &sid_1, "-no-suggest"],
+    )
+    .env("OPENAI_API_KEY", "fixture")
+    .env("TEST_TTY", "1")
+    .env("TEST_INPUT", "@scrollback\n/agents\n/exit")
+    .output()
+    .unwrap();
+    assert!(out_session.status.success(), "{out_session:?}");
+    let screen_session = strip_ansi(&String::from_utf8(out_session.stdout).unwrap());
+    for expected in [
+        "SUB-SID",
+        "TYPE",
+        "MODE",
+        "STATUS",
+        "DESCRIPTION",
+        "TOKENS",
+        "bg task one",
+        "1 custom agent type(s) defined — /agents types to list them",
+    ] {
+        assert!(
+            screen_session.contains(expected),
+            "missing {expected:?} in:\n{screen_session}"
+        );
+    }
+    assert!(
+        !screen_session.contains("fg task two"),
+        "current session /agents should not include other session:\n{screen_session}"
+    );
+
+    let out_all_types = host::command(
+        &root,
+        &server,
+        &["-provider", "openai", "-resume", &sid_1, "-no-suggest"],
+    )
+    .env("OPENAI_API_KEY", "fixture")
+    .env("TEST_TTY", "1")
+    .env(
+        "TEST_INPUT",
+        "@scrollback\n/agents --all\n/agents types\n/exit",
+    )
+    .output()
+    .unwrap();
+    assert!(out_all_types.status.success(), "{out_all_types:?}");
+    let screen_all = strip_ansi(&String::from_utf8(out_all_types.stdout).unwrap());
+    for expected in [
+        "bg task one",
+        "fg task two",
+        "1 custom agent type(s) defined — /agents types to list them",
+        "ORIGIN",
+        "LANE",
+        "reviewer",
+        "reviewer overrides:",
+    ] {
+        assert!(
+            screen_all.contains(expected),
+            "missing {expected:?} in:\n{screen_all}"
+        );
+    }
+    let unwrapped_all: String = screen_all.lines().collect();
+    let user_override = std::path::Path::new("home")
+        .join("agents")
+        .join("reviewer.md");
+    assert!(
+        unwrapped_all.contains(user_override.to_str().unwrap()),
+        "expected shadowed user path in:\n{screen_all}"
+    );
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn resumed_tui_prints_backfill_notice_to_stderr_and_renders_bg_done_badge_on_first_frame() {
+    let root = TempRoot::new("tui-resume-bg-badge");
+    let sid = seed_session_with_subagent(&root, "pending bg", "pending bg work", true);
+
+    let server = MockHttp::start(vec![]);
+    let out = host::command(
+        &root,
+        &server,
+        &["-provider", "openai", "-resume", &sid, "-no-suggest"],
+    )
+    .env("OPENAI_API_KEY", "fixture")
+    .env("TEST_TTY", "1")
+    .env("TEST_INPUT", "@scrollback\n/exit")
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "subagent: 1 background notice(s) from a prior session — delivered on your next message"
+        ),
+        "{stderr}"
+    );
+    let screen = strip_ansi(&String::from_utf8(out.stdout).unwrap());
+    assert!(screen.contains("bg done 1"), "{screen}");
+    assert!(server.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn no_save_interactive_host_supports_agents_types_and_preserves_all_three_trees() {
+    for populated in [false, true] {
+        let root = TempRoot::new("tui-nosave-agents");
+        let cwd = root.project_canonical("cwd");
+        let home = root.path.join("home");
+        let sessions = root.path.join("sessions");
+        let proj_dot = cwd.join(".arbitrate");
+
+        if populated {
+            seed_session_with_subagent(&root, "existing bg", "existing bg work", true);
+            let proj_agents = proj_dot.join("agents");
+            fs::create_dir_all(&proj_agents).unwrap();
+            fs::write(
+                proj_agents.join("custom-reviewer.md"),
+                "---\ndescription: Custom reviewer\nprovider: glm\ntools: [read]\n---\nReview\n",
+            )
+            .unwrap();
+        }
+
+        let dirs = [&home, &sessions, &proj_dot];
+        let snap = || dirs.map(|d| snapshot_tree(d));
+        let before = snap();
+        assert_eq!(
+            before.iter().map(Option::is_some).collect::<Vec<_>>(),
+            vec![populated; 3]
+        );
+
+        let server = MockHttp::start(vec![]);
+        let out = host::command(
+            &root,
+            &server,
+            &["-no-save", "-no-suggest", "-provider", "openai"],
+        )
+        .env("OPENAI_API_KEY", "fixture")
+        .env("TEST_TTY", "1")
+        .env("TEST_INPUT", "@scrollback\n/agents types\n/agents\n/exit")
+        .output()
+        .unwrap();
+        assert!(out.status.success(), "populated={populated}: {out:?}");
+
+        let screen = strip_ansi(&String::from_utf8(out.stdout).unwrap());
+        for expected in [
+            "TYPE",
+            "ORIGIN",
+            "LANE",
+            "explore",
+            "plan",
+            "general-purpose",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "populated={populated} missing {expected:?}:\n{screen}"
+            );
+        }
+        if populated {
+            assert!(screen.contains("custom-reviewer"), "{screen}");
+        }
+        let displayed: String = screen.lines().collect();
+        assert!(
+            displayed.contains("/agents: unavailable (--no-save or session not initialised)"),
+            "{screen}"
+        );
+        assert!(server.requests.lock().unwrap().is_empty());
+        assert_eq!(snap(), before, "populated={populated} wrote to disk");
+    }
 }

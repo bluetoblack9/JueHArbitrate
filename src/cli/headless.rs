@@ -491,6 +491,30 @@ async fn execute(
             eprintln!("{warning}");
         }
     }
+    if !cancel.is_cancelled()
+        && !flags.no_save
+        && let Some(subagents) = &runtime.subagents
+    {
+        if let Some(store) = runtime.store() {
+            match subagents.reconcile_orphans(store).await {
+                Ok(outcome) => {
+                    for diag in outcome.diagnostics {
+                        eprintln!("subagent: orphan recover: {diag}");
+                    }
+                }
+                Err(err) => eprintln!("subagent: orphan recover: {err}"),
+            }
+        }
+        match subagents.recover_notices().await {
+            Ok(n) if n > 0 => {
+                eprintln!(
+                    "subagent: {n} background notice(s) from a prior session — delivered on your next message"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => eprintln!("subagent: notice recover: {err}"),
+        }
+    }
     if cancel.is_cancelled() {
         for warning in runtime.shutdown().await {
             eprintln!("{warning}");

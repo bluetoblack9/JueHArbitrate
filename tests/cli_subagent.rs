@@ -905,3 +905,469 @@ fn json_mode_emits_definition_config_route_and_unknown_tool_warnings_to_stderr_o
         "{stderr}"
     );
 }
+
+fn command_with(
+    cwd: &Path,
+    home: &Path,
+    sessions: &Path,
+    server: &MockHttp,
+    tool_names: &str,
+    prompt: &str,
+) -> Command {
+    let mut command = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"));
+    command
+        .env("SEEK_HOME", home)
+        .env("SEEK_SESSIONS_DIR", sessions)
+        .env("SEEK_OPENCODE_CATALOG", "0")
+        .current_dir(cwd)
+        .args([
+            "-provider",
+            "compatible",
+            "-base-url",
+            &format!("http://{}/chat", server.addr),
+            "-model",
+            "local",
+            "-tools",
+            tool_names,
+            "-no-suggest",
+            "-json",
+            "-p",
+            prompt,
+        ]);
+    command
+}
+
+fn wait_for_subagent_event(
+    index_path: &Path,
+    timeout: Duration,
+    pred: impl Fn(&Value) -> bool,
+) -> Option<Value> {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(index_path) {
+            for line in raw.lines() {
+                if let Ok(val) = serde_json::from_str::<Value>(line)
+                    && pred(&val)
+                {
+                    return Some(val);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+#[test]
+fn persistent_background_spawn_injects_context_on_next_turn_and_supports_continuation() {
+    let root = TempRoot::new("bg-e2e-resume-continue");
+    let cwd = root.project_canonical("repo");
+    let home = root.user_root();
+    let sessions = root.path.join("parent-sessions");
+    let paths = Paths::from_root(&home);
+    let index_path = paths.subagents_index(&cwd);
+
+    let index_for_server = index_path.clone();
+    let server1 = MockHttp::start_with(move |recorded| {
+        let req = body(recorded);
+        let msg_str = req["messages"].to_string();
+        if !has_tool_result(&req)
+            && msg_str.contains("bg child task")
+            && !msg_str.contains("parent private")
+        {
+            text("bg child secret result")
+        } else if !has_tool_result(&req) && msg_str.contains("parent private") {
+            delegate(json!({
+                "description": "bg audit",
+                "prompt": "bg child task",
+                "run_in_background": true
+            }))
+        } else if has_tool_result(&req) {
+            let res = tool_result(&req, "delegate1");
+            assert!(
+                res.starts_with("[agent: background started sub-sid="),
+                "{res}"
+            );
+            let completed =
+                wait_for_subagent_event(&index_for_server, Duration::from_secs(10), |ev| {
+                    ev["event"] == "completed"
+                });
+            assert!(
+                completed.is_some(),
+                "background subagent never wrote completed event"
+            );
+            text("parent round 1 done")
+        } else {
+            panic!("unexpected round 1 request: {req}");
+        }
+    });
+
+    let out1 = command_with(&cwd, &home, &sessions, &server1, "agent", "parent private")
+        .output()
+        .unwrap();
+    assert_ndjson(&out1);
+
+    let idx1 = events(&paths, &cwd);
+    assert_eq!(idx1.len(), 2, "{idx1:?}");
+    assert_eq!(idx1[0]["event"], "started");
+    assert_eq!(idx1[0]["background"], true);
+    assert_eq!(idx1[1]["event"], "completed");
+    assert_eq!(idx1[0]["sub_sid"], idx1[1]["sub_sid"]);
+    let parent_sid = idx1[0]["parent_sid"].as_str().unwrap().to_owned();
+    let sub_sid = idx1[0]["sub_sid"].as_str().unwrap().to_owned();
+
+    let sub_sid_for_server = sub_sid.clone();
+    let server2 = MockHttp::start_with(move |recorded| {
+        let req = body(recorded);
+        let msg_str = req["messages"].to_string();
+        let has_delegate2 = req["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m["tool_call_id"] == "delegate2");
+        if !has_tool_result(&req)
+            && msg_str.contains("continue child task")
+            && !msg_str.contains("next parent turn")
+        {
+            assert!(msg_str.contains("bg child task"), "{req}");
+            assert!(msg_str.contains("bg child secret result"), "{req}");
+            assert!(!msg_str.contains("parent private"), "{req}");
+            assert!(!msg_str.contains("next parent turn"), "{req}");
+            text("continued child result")
+        } else if !has_delegate2 && msg_str.contains("next parent turn") {
+            let msgs = req["messages"].as_array().unwrap();
+            let ctx_msg = msgs
+                .iter()
+                .find(|m| {
+                    m["role"] == "user"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|c| c.starts_with("<context>\n[agent: background done"))
+                })
+                .unwrap_or_else(|| panic!("missing injected <context> user message: {req}"))
+                ["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                ctx_msg.starts_with(&format!(
+                    "<context>\n[agent: background done sub-sid={sub_sid_for_server}]"
+                )),
+                "unexpected injected context: {ctx_msg}"
+            );
+            assert!(ctx_msg.contains("</context>"), "{ctx_msg}");
+            assert!(ctx_msg.contains("bg child secret result"), "{ctx_msg}");
+            tools(&[tool_call(
+                0,
+                "delegate2",
+                "agent",
+                json!({
+                    "session_id": sub_sid_for_server,
+                    "prompt": "continue child task"
+                }),
+            )])
+        } else if has_delegate2 {
+            let res = tool_result(&req, "delegate2");
+            assert!(
+                res.starts_with("[agent: completed] continued child result"),
+                "{res}"
+            );
+            assert!(res.contains("resumed-from:"), "{res}");
+            text("parent round 2 done")
+        } else {
+            panic!("unexpected round 2 request: {req}");
+        }
+    });
+
+    let out2 = command_with(
+        &cwd,
+        &home,
+        &sessions,
+        &server2,
+        "agent",
+        "next parent turn",
+    )
+    .args(["-resume", &parent_sid])
+    .output()
+    .unwrap();
+    assert_ndjson(&out2);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        stderr2.contains(
+            "subagent: 1 background notice(s) from a prior session — delivered on your next message"
+        ),
+        "{stderr2}"
+    );
+
+    let idx2 = events(&paths, &cwd);
+    assert!(
+        idx2.iter()
+            .any(|ev| ev["event"] == "notified" && ev["sub_sid"] == sub_sid),
+        "{idx2:?}"
+    );
+    let continued_start = idx2
+        .iter()
+        .find(|ev| ev["event"] == "started" && ev["resumed_from"] == sub_sid)
+        .unwrap_or_else(|| panic!("missing continued started event: {idx2:?}"));
+    let sub_sid_2 = continued_start["sub_sid"].as_str().unwrap();
+    assert_ne!(sub_sid_2, sub_sid);
+    assert!(
+        idx2.iter()
+            .any(|ev| ev["event"] == "completed" && ev["sub_sid"] == sub_sid_2),
+        "{idx2:?}"
+    );
+}
+
+#[test]
+fn startup_orphan_reconciliation_respects_cross_process_d08_lock_and_keeps_json_clean() {
+    use std::process::Stdio;
+
+    let root = TempRoot::new("orphan-d08-lock");
+    let cwd = root.project_canonical("repo");
+    let home = root.user_root();
+    let sessions = root.path.join("sessions");
+    let paths = Paths::from_root(&home);
+    let index_path = paths.subagents_index(&cwd);
+
+    // 1. Seed P_dead as a committed session on disk.
+    let seed_server = MockHttp::start(vec![text("dead seeded")]);
+    let seed_out = command_with(&cwd, &home, &sessions, &seed_server, "agent", "seed dead")
+        .output()
+        .unwrap();
+    assert_ndjson(&seed_out);
+    let store = arbitrate_state::session::Store::at(&sessions).unwrap();
+    let (saved_list, load_errs) = store.list().unwrap();
+    assert!(load_errs.is_empty(), "{load_errs:?}");
+    assert_eq!(saved_list.len(), 1);
+    let p_dead = saved_list[0].id.clone();
+
+    // 2. Resume P_dead to spawn a background child, then SIGKILL/terminate it so Active remains with dead D08 lock.
+    let release_dead = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_dead_srv = release_dead.clone();
+    let dead_server = MockHttp::start_with(move |recorded| {
+        let req = body(recorded);
+        let msg_str = req["messages"].to_string();
+        if !has_tool_result(&req) && msg_str.contains("spawn dead bg") {
+            delegate(json!({
+                "description": "dead bg job",
+                "prompt": "dead child work",
+                "run_in_background": true
+            }))
+        } else {
+            Reply::PausedHeaders {
+                release: release_dead_srv.clone(),
+            }
+        }
+    });
+    let mut child_dead = command_with(
+        &cwd,
+        &home,
+        &sessions,
+        &dead_server,
+        "agent",
+        "spawn dead bg",
+    )
+    .args(["-resume", &p_dead])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let dead_started = wait_for_subagent_event(&index_path, Duration::from_secs(10), |ev| {
+        ev["event"] == "started" && ev["parent_sid"] == p_dead
+    })
+    .expect("P_dead never wrote started event");
+    let dead_sub_sid = dead_started["sub_sid"].as_str().unwrap().to_owned();
+    let _ = child_dead.kill();
+    let _ = child_dead.wait();
+    *release_dead.0.lock().unwrap() = true;
+    release_dead.1.notify_all();
+
+    // 3. Start P_alive in a separate live child process holding its own D08 .lock and an Active background child.
+    let release_alive = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_alive_srv = release_alive.clone();
+    let alive_done_sse = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"delta":{"content":"alive done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":2,"total_tokens":13}})
+    );
+    let alive_server = MockHttp::start_with(move |recorded| {
+        let req = body(recorded);
+        let msg_str = req["messages"].to_string();
+        if !has_tool_result(&req) && msg_str.contains("spawn alive bg") {
+            delegate(json!({
+                "description": "alive bg job",
+                "prompt": "alive child work",
+                "run_in_background": true
+            }))
+        } else {
+            Reply::SseAfterRelease {
+                release: release_alive_srv.clone(),
+                body: alive_done_sse.clone(),
+            }
+        }
+    });
+    let child_alive = command_with(
+        &cwd,
+        &home,
+        &sessions,
+        &alive_server,
+        "agent",
+        "spawn alive bg",
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    let alive_started = wait_for_subagent_event(&index_path, Duration::from_secs(10), |ev| {
+        ev["event"] == "started" && ev["parent_sid"] != p_dead
+    })
+    .expect("P_alive never wrote started event");
+    let p_alive = alive_started["parent_sid"].as_str().unwrap().to_owned();
+    let alive_sub_sid = alive_started["sub_sid"].as_str().unwrap().to_owned();
+    assert_ne!(p_alive, p_dead);
+
+    // 4. Resume P_dead while P_alive is still holding its D08 lock.
+    let dead_sub_for_srv = dead_sub_sid.clone();
+    let resume_server = MockHttp::start_with(move |recorded| {
+        let req = body(recorded);
+        let msgs = req["messages"].as_array().unwrap();
+        let ctx_msg = msgs
+            .iter()
+            .find(|m| {
+                m["role"] == "user"
+                    && m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.starts_with("<context>\n[agent: background lost"))
+            })
+            .unwrap_or_else(|| panic!("missing orphan <context> message: {req}"))["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx_msg.starts_with(&format!(
+                "<context>\n[agent: background lost sub-sid={dead_sub_for_srv}] status=orphaned"
+            )),
+            "unexpected orphan backfill prompt: {ctx_msg}"
+        );
+        assert!(ctx_msg.contains("dead bg job"), "{ctx_msg}");
+        assert!(
+            ctx_msg.contains("owning process died before this run finished"),
+            "{ctx_msg}"
+        );
+        assert!(
+            msgs.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("after orphan"),
+            "{req}"
+        );
+        text("orphan recovered")
+    });
+    let out_resume = command_with(
+        &cwd,
+        &home,
+        &sessions,
+        &resume_server,
+        "agent",
+        "after orphan",
+    )
+    .args(["-resume", &p_dead])
+    .output()
+    .unwrap();
+    assert_ndjson(&out_resume);
+    let stderr_resume = String::from_utf8_lossy(&out_resume.stderr);
+    assert!(
+        stderr_resume.contains(
+            "subagent: 1 background notice(s) from a prior session — delivered on your next message"
+        ),
+        "{stderr_resume}"
+    );
+
+    // Verify P_dead record is orphaned + notified, while P_alive remains purely active.
+    let idx = events(&paths, &cwd);
+    assert!(
+        idx.iter()
+            .any(|ev| ev["event"] == "orphaned" && ev["sub_sid"] == dead_sub_sid),
+        "{idx:?}"
+    );
+    assert!(
+        idx.iter()
+            .any(|ev| ev["event"] == "notified" && ev["sub_sid"] == dead_sub_sid),
+        "{idx:?}"
+    );
+    let alive_events: Vec<_> = idx
+        .iter()
+        .filter(|ev| ev["sub_sid"] == alive_sub_sid)
+        .collect();
+    assert_eq!(alive_events.len(), 1, "{alive_events:?}");
+    assert_eq!(alive_events[0]["event"], "started");
+
+    // 5. Release P_alive cleanly and confirm it finishes.
+    *release_alive.0.lock().unwrap() = true;
+    release_alive.1.notify_all();
+    let out_alive = child_alive.wait_with_output().unwrap();
+    assert_ndjson(&out_alive);
+}
+
+#[test]
+fn headless_exit_cancels_and_drains_paused_background_subagent_cleanly() {
+    let root = TempRoot::new("headless-drain-bg");
+    let cwd = root.project_canonical("repo");
+    let home = root.user_root();
+    let sessions = root.path.join("sessions");
+    let paths = Paths::from_root(&home);
+
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let child_entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_srv = release.clone();
+    let child_entered_srv = child_entered.clone();
+    let child_entered_parent = child_entered.clone();
+
+    let server = MockHttp::start_with(move |recorded| {
+        let req = body(recorded);
+        let msg_str = req["messages"].to_string();
+        if !has_tool_result(&req)
+            && msg_str.contains("hang child")
+            && !msg_str.contains("parent private")
+        {
+            *child_entered_srv.0.lock().unwrap() = true;
+            child_entered_srv.1.notify_all();
+            Reply::PausedHeaders {
+                release: release_srv.clone(),
+            }
+        } else if !has_tool_result(&req) && msg_str.contains("parent private") {
+            delegate(json!({
+                "description": "slow bg",
+                "prompt": "hang child",
+                "run_in_background": true
+            }))
+        } else if has_tool_result(&req) {
+            let (entered, wake) = &*child_entered_parent;
+            let guard = entered.lock().unwrap();
+            let (guard, _) = wake
+                .wait_timeout_while(guard, Duration::from_secs(10), |ready| !*ready)
+                .unwrap();
+            assert!(*guard, "background child never reached HTTP server");
+            let res = tool_result(&req, "delegate1");
+            assert!(
+                res.starts_with("[agent: background started sub-sid="),
+                "{res}"
+            );
+            text("parent finished immediately")
+        } else {
+            panic!("unexpected request: {req}");
+        }
+    });
+
+    let output = command_with(&cwd, &home, &sessions, &server, "agent", "parent private")
+        .output()
+        .unwrap();
+    *release.0.lock().unwrap() = true;
+    release.1.notify_all();
+    assert_ndjson(&output);
+
+    let idx = events(&paths, &cwd);
+    assert_eq!(idx.len(), 2, "{idx:?}");
+    assert_eq!(idx[0]["event"], "started");
+    assert_eq!(idx[0]["background"], true);
+    assert_eq!(idx[1]["event"], "failed");
+    assert_eq!(idx[1]["reason"], "canceled");
+    assert_eq!(idx[0]["sub_sid"], idx[1]["sub_sid"]);
+}

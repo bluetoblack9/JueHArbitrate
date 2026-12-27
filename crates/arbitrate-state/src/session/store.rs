@@ -524,6 +524,44 @@ impl Store {
         });
         Ok(matching)
     }
+
+    /// Non-blocking D08 liveness probe for `<store.dir>/<id>.lock`.
+    /// Never creates `.lock` files and rejects symlinks, directories, FIFOs, and multi-hardlinks.
+    pub fn probe_session_lock(&self, id: &str) -> SessionLockProbe {
+        if let Err(err) = validate_id(id) {
+            return SessionLockProbe::Error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                err.to_string(),
+            ));
+        }
+        let lock_path = self.dir.join(format!("{id}.lock"));
+        let file = match open_private_regular(&lock_path, false) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return SessionLockProbe::Inactive;
+            }
+            Err(err) => return SessionLockProbe::Error(err),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                SessionLockProbe::Inactive
+            }
+            Err(std::fs::TryLockError::WouldBlock) => SessionLockProbe::Alive,
+            Err(std::fs::TryLockError::Error(err)) => SessionLockProbe::Error(err),
+        }
+    }
+}
+
+/// Result of non-blocking D08 parent session lock liveness probing.
+#[derive(Debug)]
+pub enum SessionLockProbe {
+    /// Another open file description / handle holds an exclusive lock on `<id>.lock`.
+    Alive,
+    /// No active owner holds `<id>.lock` (lock file missing or shared lock acquired).
+    Inactive,
+    /// Invalid session ID, unsafe non-regular file (link/dir/FIFO), or OS error.
+    Error(io::Error),
 }
 
 #[derive(Debug)]
@@ -546,6 +584,11 @@ impl SessionWriter {
 
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// Consumes this writer and transfers ownership of its D08 OS session lock.
+    pub fn into_lock(self) -> SessionLock {
+        self._lock_file
     }
 
     pub fn update_metadata<F: FnOnce(SessionMetadataMut<'_>)>(&mut self, f: F) {
@@ -846,7 +889,7 @@ struct ParsedSession {
 }
 
 #[derive(Debug)]
-struct SessionLock(File);
+pub struct SessionLock(File);
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
@@ -1049,6 +1092,20 @@ fn parse_session_bytes(
         tail_has_corrupt_or_truncated,
         first_tail_error,
     })
+}
+
+pub(crate) fn parse_strict_bytes(
+    bytes: &[u8],
+    expected_id: Option<&str>,
+) -> Result<Session, SessionError> {
+    let parsed = parse_session_bytes(bytes, expected_id)?;
+    if let Some(err) = parsed.first_tail_error {
+        return Err(err);
+    }
+    Ok(Session::from_parts(
+        parsed.header,
+        parsed.committed_messages,
+    ))
 }
 
 fn load_strict_path(path: &Path, expected_id: Option<&str>) -> Result<LoadOutcome, SessionError> {

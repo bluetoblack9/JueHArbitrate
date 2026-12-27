@@ -1,4 +1,4 @@
-//! Foreground child-task tool.
+//! Child-task tool supporting foreground, background, and continuation runs.
 
 use std::sync::Arc;
 
@@ -9,26 +9,27 @@ use crate::{
     cancel::ExecContext,
     permission::{PermissionError, Workflow},
     registry::{
-        PlanAnalyzeDecision, Tool, ToolError, ToolFuture, floor_char_boundary, unmarshal_strict,
+        PlanAnalyzeDecision, Tool, ToolError, ToolFuture, floor_char_boundary, missing_field,
+        unmarshal_strict,
     },
     spawner::{
-        AgentSpawner, DESCRIPTION_BYTES, FIELDS, GENERAL_PURPOSE, Isolation, NAME, ResolveError,
-        SpawnRequest, Templates, format_failed, validate_input,
+        AgentSpawner, DESCRIPTION_BYTES, FIELDS, GENERAL_PURPOSE, Isolation, MAX_PROMPT_BYTES,
+        NAME, ResolveError, SpawnRequest, Templates, format_failed,
     },
 };
 
-const DESCRIPTION: &str = "Launch a child agent with its own context to perform a focused task and return a summary. Provide a self-contained prompt. Use for parallel research or implementation, or for a specialized analysis pass. Child usage is included in the session total. Up to three children can run at once.";
+const DESCRIPTION: &str = "Launch a child agent with its own context to perform a focused task and return a summary. Provide a self-contained prompt. Set run_in_background=true to return immediately and receive the summary as a <context> note on a later turn (or on resume). Pass session_id to continue a prior completed subagent with its full conversation history. Child usage is included in the session total. Up to three children can run at once.";
 
 const SCHEMA: &str = r#"{
   "type": "object",
   "properties": {
     "description": {
       "type": "string",
-      "description": "Short (3-5 word) description of the task."
+      "description": "Short (3-5 word) description of the task. Optional when continuing via session_id."
     },
     "prompt": {
       "type": "string",
-      "description": "A self-contained task briefing. The child does not see the parent conversation."
+      "description": "A self-contained task briefing (or follow-up instruction when continuing via session_id). The child does not see the parent conversation."
     },
     "subagent_type": {
       "type": "string",
@@ -38,7 +39,15 @@ const SCHEMA: &str = r#"{
     "isolation": {
       "type": "string",
       "enum": ["none", "worktree"],
-      "description": "none (default) runs in the parent's working directory. worktree creates a temporary Git worktree; a clean checkout is removed automatically and changes are kept for review."
+      "description": "none (default) runs in the parent's working directory. worktree creates a temporary Git worktree (foreground only); a clean checkout is removed automatically and changes are kept for review."
+    },
+    "run_in_background": {
+      "type": "boolean",
+      "description": "When true, return immediately with the sub-sid while the child runs in the background. Not supported with isolation=\"worktree\"."
+    },
+    "session_id": {
+      "type": "string",
+      "description": "Optional full or unique short sub-sid of a prior completed subagent in this project to continue with its prior conversation history."
     },
     "provider": {
       "type": "string",
@@ -61,6 +70,8 @@ struct Arguments {
     prompt: String,
     subagent_type: String,
     isolation: String,
+    run_in_background: bool,
+    session_id: String,
     provider: String,
     model: String,
 }
@@ -132,9 +143,21 @@ impl Tool for AgentTool {
     }
 
     fn plan_analyze_check(&self, raw: &str) -> PlanAnalyzeDecision {
-        let result =
-            parse(raw).and_then(|request| self.templates.validate(Workflow::PlanAnalyze, &request));
-        match result {
+        let request = match parse(raw) {
+            Ok(request) => request,
+            Err(_) => return PlanAnalyzeDecision::DelegateToToolCheck,
+        };
+        if request.isolation == Isolation::Worktree {
+            return PlanAnalyzeDecision::Deny {
+                reason: "plan analysis only permits analysis agents without worktree isolation"
+                    .into(),
+                hint: None,
+            };
+        }
+        if !request.session_id.is_empty() {
+            return PlanAnalyzeDecision::DelegateToToolCheck;
+        }
+        match self.templates.validate(Workflow::PlanAnalyze, &request) {
             Ok(()) => PlanAnalyzeDecision::Allow,
             Err(ResolveError::Tool(ToolError::PermissionDenied(PermissionError::Denied(
                 reason,
@@ -145,16 +168,35 @@ impl Tool for AgentTool {
 
     fn execute<'a>(&'a self, ctx: &'a ExecContext, raw: &'a str) -> ToolFuture<'a> {
         Box::pin(async move {
-            let request = match parse(raw).and_then(|request| {
-                self.templates.validate(ctx.workflow(), &request)?;
-                Ok(request)
-            }) {
+            let request = match parse(raw) {
                 Ok(request) => request,
                 Err(ResolveError::Tool(error)) => return Err(error),
                 Err(ResolveError::Failure { reason, hint }) => {
                     return Ok(format_failed("", reason, &hint));
                 }
             };
+            if ctx.workflow() == Workflow::PlanAnalyze && request.isolation == Isolation::Worktree {
+                return Err(PermissionError::denied(
+                    "plan analysis only permits analysis agents without worktree isolation",
+                )
+                .into());
+            }
+            if request.session_id.is_empty() {
+                match self.templates.validate(ctx.workflow(), &request) {
+                    Ok(()) => {}
+                    Err(ResolveError::Tool(error)) => return Err(error),
+                    Err(ResolveError::Failure { reason, hint }) => {
+                        return Ok(format_failed("", reason, &hint));
+                    }
+                }
+            }
+            if request.background && request.isolation == Isolation::Worktree {
+                return Ok(format_failed(
+                    "",
+                    "spawn_error",
+                    "run_in_background with isolation=\"worktree\" is not supported yet; run foreground for worktree isolation or omit isolation for background execution",
+                ));
+            }
             let spawner = self.spawner.clone();
             let result = self
                 .tasks
@@ -172,7 +214,25 @@ impl Tool for AgentTool {
 
 fn parse(raw: &str) -> Result<SpawnRequest, ResolveError> {
     let args: Arguments = unmarshal_strict(NAME, raw, FIELDS).map_err(ResolveError::Tool)?;
-    validate_input(&args.description, &args.prompt, raw)?;
+    if args.session_id.is_empty() && args.description.is_empty() {
+        return Err(ResolveError::Tool(missing_field(
+            NAME,
+            "description",
+            raw,
+            FIELDS,
+        )));
+    }
+    if args.prompt.is_empty() {
+        return Err(ResolveError::Tool(missing_field(
+            NAME, "prompt", raw, FIELDS,
+        )));
+    }
+    if args.prompt.len() > MAX_PROMPT_BYTES {
+        return Err(ResolveError::Failure {
+            reason: "prompt_too_long",
+            hint: "prompt exceeds 32 KB; split the task into smaller subagent calls".into(),
+        });
+    }
     let isolation = match args.isolation.as_str() {
         "" | "none" => Isolation::None,
         "worktree" => Isolation::Worktree,
@@ -183,11 +243,16 @@ fn parse(raw: &str) -> Result<SpawnRequest, ResolveError> {
             });
         }
     };
-    let description = if args.description.len() > DESCRIPTION_BYTES {
-        let end = floor_char_boundary(&args.description, DESCRIPTION_BYTES);
-        format!("{}…(truncated)", &args.description[..end])
+    let raw_description = if args.description.is_empty() {
+        format!("continue {}", args.session_id)
     } else {
         args.description
+    };
+    let description = if raw_description.len() > DESCRIPTION_BYTES {
+        let end = floor_char_boundary(&raw_description, DESCRIPTION_BYTES);
+        format!("{}…(truncated)", &raw_description[..end])
+    } else {
+        raw_description
     };
     Ok(SpawnRequest {
         description,
@@ -201,5 +266,7 @@ fn parse(raw: &str) -> Result<SpawnRequest, ResolveError> {
         provider: args.provider,
         model: args.model,
         parent_turn: 0,
+        background: args.run_in_background,
+        session_id: args.session_id,
     })
 }

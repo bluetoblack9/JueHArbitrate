@@ -102,6 +102,7 @@ pub struct SessionBuilder<'a> {
     pub routes: crate::subagent::Routes,
     pub max_subagents: usize,
     pub on_subagent_diagnostic: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    pub on_subagent_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 /// Token binding an asynchronous operation (prediction or compaction) to a specific
 /// active session ID and turn version.
@@ -171,6 +172,7 @@ pub struct SessionRuntime {
     pub tools: Arc<SessionTools>,
     pub worktrees: Option<Arc<arbitrate_tools::worktree::Manager>>,
     pub subagents: Option<Arc<crate::subagent::Manager>>,
+    pub agent_templates: arbitrate_tools::spawner::Templates,
     pub bridge: Arc<PlanBridge>,
     pub router: Router,
     memory: Arc<MemoryHook>,
@@ -227,13 +229,14 @@ impl TurnSink for Ledger {
         self.tracker
             .record(turn.usage, &turn.model, current_tier(now));
         if let Some(w) = &mut state.writer {
+            let (usage, cost) = self.tracker.cumulative_with_cost();
             w.update_metadata(|m| {
                 *m.model = turn.model;
                 *m.effort = turn.effort;
                 *m.turns += 1;
                 *m.tool_calls += turn.tool_calls as u64;
-                *m.usage = self.tracker.cumulative();
-                *m.cumulative_cost_usd = self.tracker.cumulative_cost();
+                *m.usage = usage;
+                *m.cumulative_cost_usd = cost;
                 *m.plan = turn.plan;
                 *m.yolo = turn.yolo;
             });
@@ -305,6 +308,7 @@ impl<'a> SessionBuilder<'a> {
             routes: Default::default(),
             max_subagents: 3,
             on_subagent_diagnostic: None,
+            on_subagent_wake: None,
         })
     }
 
@@ -432,13 +436,96 @@ impl<'a> SessionBuilder<'a> {
         }
         let manual_memory_distiller = self.memory.distiller.clone();
         let memory_project = self.memory.project.clone();
-        let child_hooks = cfg.hooks.clone();
+        // Capture caller-provided base hooks BEFORE registering parent MemoryHook,
+        // bgNotifier, ShellRunner, or skill-distill so children never inherit duplicate
+        // parent MemoryHook / ShellRunner or the parent's bgNotifier.
+        let child_hooks = cfg.hooks.clone_for_subagent();
         let child_memory = self.memory.clone();
         let child_shell = loaded.config.clone();
         let child_executor = self.executor.clone();
         let memory = Arc::new(MemoryHook::new(self.memory));
         memory.register(&mut cfg.hooks);
         let warnings = Arc::new(Mutex::new(Vec::new()));
+        let worktrees = match arbitrate_tools::worktree::Manager::new(self.paths, &self.cwd) {
+            Ok(manager) => Some(Arc::new(manager)),
+            Err(error) => {
+                diagnostics.push(format!("worktree: {error}"));
+                None
+            }
+        };
+        let root = Paths::from_root(self.paths.root());
+        let dir = self.cwd.clone();
+        let (definitions, stats) = tokio::task::spawn_blocking(move || {
+            let cfg = arbitrate_core::config::load_from(
+                &root.root().join(arbitrate_core::config::FILENAME),
+            )
+            .ok();
+            arbitrate_core::agenttypes::load_for_project(&dir, Some(&root), cfg.as_ref())
+        })
+        .await
+        .map_err(|e| SessionStartError::Other(e.to_string()))?;
+        diagnostics.extend(stats.errors);
+        let templates = arbitrate_tools::spawner::Templates::new(Arc::new(definitions));
+        let live = Arc::new(RwLock::new(crate::subagent::LiveLane::from(&*cfg)));
+        let subagents = save.then(|| {
+            let on_diagnostic: Arc<dyn Fn(String) + Send + Sync> =
+                self.on_subagent_diagnostic.unwrap_or_else(|| {
+                    let sink = warnings.clone();
+                    Arc::new(move |msg| sink.lock().unwrap().push(msg))
+                });
+            let on_wake: Arc<dyn Fn() + Send + Sync> =
+                self.on_subagent_wake.unwrap_or_else(|| Arc::new(|| {}));
+            let context = crate::subagent::Context {
+                templates: templates.clone(),
+                store: arbitrate_state::subagents::SubagentStore::new(self.paths, &self.cwd),
+                clock: clock.clone(),
+                tracker: tracker.clone(),
+                policy: self.policy.clone(),
+                active_id: active_id.clone(),
+                worktrees: worktrees.clone(),
+                on_diagnostic,
+                on_wake,
+            };
+            let runner = crate::subagent::Production {
+                live: live.clone(),
+                routes: self.routes,
+                max_turns: cfg.max_turns,
+                max_tokens: cfg.max_tokens,
+                date: self.date.clone(),
+                project: self.project_section.clone(),
+                project_id: project_id(&self.cwd),
+                paths: Paths::from_root(self.paths.root()),
+                skills: skills_slot.clone(),
+                skill_stats: self.skill_stats.clone(),
+                skill_install: self.skill_install.clone(),
+                memory: child_memory,
+                hooks: child_hooks,
+                shell: child_shell,
+                executor: child_executor,
+                bash: tools::bash::BashOptions {
+                    checkpoint: None,
+                    ..self.bash.clone()
+                },
+                options: SessionOptions {
+                    whitelist: "",
+                    ..self.options.clone()
+                },
+                search: client.clone(),
+                fim_model: self.fim_model.clone(),
+                worktrees: worktrees.clone(),
+            };
+            Arc::new(crate::subagent::Manager::new(
+                context,
+                runner,
+                self.max_subagents,
+            ))
+        });
+        if let Some(sub) = &subagents {
+            cfg.hooks.register_pre_prompt(
+                "subagent-notifier",
+                Arc::new(crate::subagent::Notifier::new(sub.clone())),
+            );
+        }
         let log = warnings.clone();
         let shell = hooks::ShellRunner::new(
             loaded.config,
@@ -508,77 +595,6 @@ impl<'a> SessionBuilder<'a> {
                 env
             });
             (writer, env_fn)
-        });
-        let worktrees = match arbitrate_tools::worktree::Manager::new(self.paths, &self.cwd) {
-            Ok(manager) => Some(Arc::new(manager)),
-            Err(error) => {
-                diagnostics.push(format!("worktree: {error}"));
-                None
-            }
-        };
-        let root = Paths::from_root(self.paths.root());
-        let dir = self.cwd.clone();
-        let (definitions, stats) = tokio::task::spawn_blocking(move || {
-            let cfg = arbitrate_core::config::load_from(
-                &root.root().join(arbitrate_core::config::FILENAME),
-            )
-            .ok();
-            arbitrate_core::agenttypes::load_for_project(&dir, Some(&root), cfg.as_ref())
-        })
-        .await
-        .map_err(|e| SessionStartError::Other(e.to_string()))?;
-        diagnostics.extend(stats.errors);
-        let templates = arbitrate_tools::spawner::Templates::new(Arc::new(definitions));
-        let live = Arc::new(RwLock::new(crate::subagent::LiveLane::from(&*cfg)));
-        let subagents = save.then(|| {
-            let on_diagnostic: Arc<dyn Fn(String) + Send + Sync> =
-                self.on_subagent_diagnostic.unwrap_or_else(|| {
-                    let sink = warnings.clone();
-                    Arc::new(move |msg| sink.lock().unwrap().push(msg))
-                });
-            let context = crate::subagent::Context {
-                templates: templates.clone(),
-                store: arbitrate_state::subagents::SubagentStore::new(self.paths, &self.cwd),
-                clock: clock.clone(),
-                tracker: tracker.clone(),
-                policy: self.policy.clone(),
-                active_id: active_id.clone(),
-                worktrees: worktrees.clone(),
-                on_diagnostic,
-            };
-            let runner = crate::subagent::Production {
-                live: live.clone(),
-                routes: self.routes,
-                max_turns: cfg.max_turns,
-                max_tokens: cfg.max_tokens,
-                date: self.date.clone(),
-                project: self.project_section.clone(),
-                project_id: project_id(&self.cwd),
-                paths: Paths::from_root(self.paths.root()),
-                skills: skills_slot.clone(),
-                skill_stats: self.skill_stats,
-                skill_install: self.skill_install.clone(),
-                memory: child_memory,
-                hooks: child_hooks,
-                shell: child_shell,
-                executor: child_executor,
-                bash: tools::bash::BashOptions {
-                    checkpoint: None,
-                    ..self.bash.clone()
-                },
-                options: SessionOptions {
-                    whitelist: "",
-                    ..self.options.clone()
-                },
-                search: client.clone(),
-                fim_model: self.fim_model.clone(),
-                worktrees: worktrees.clone(),
-            };
-            Arc::new(crate::subagent::Manager::new(
-                context,
-                runner,
-                self.max_subagents,
-            ))
         });
         let deps = tools::BuiltinDependencies {
             worktrees: worktrees.clone(),
@@ -735,6 +751,7 @@ impl<'a> SessionBuilder<'a> {
             tools,
             worktrees,
             subagents,
+            agent_templates: templates,
             bridge,
             router,
             memory,
@@ -778,6 +795,10 @@ impl<'a> SessionBuilder<'a> {
 impl SessionRuntime {
     pub fn policy(&self) -> &Arc<Policy> {
         &self.policy
+    }
+
+    pub fn store(&self) -> Option<&Store> {
+        self.store.as_ref()
     }
 
     /// Includes the resumed prefix without charging those turns to end hooks again.
@@ -1021,9 +1042,9 @@ impl SessionRuntime {
         let next_cp = make_checkpoint(&child_id);
         self.validate_checkpoint_target(&child_id, next_cp.as_ref())?;
 
-        let mut total_usage = self.tracker.cumulative();
+        let (mut total_usage, base_cost) = self.tracker.cumulative_with_cost();
         total_usage += usage;
-        let total_cost = self.tracker.cumulative_cost() + summary_cost;
+        let total_cost = base_cost + summary_cost;
         let child = Session {
             schema_version: SCHEMA_VERSION,
             id: child_id.clone(),
@@ -1065,7 +1086,13 @@ impl SessionRuntime {
         let old_writer = self.swap_active_session(child_id.clone(), Some(child_writer));
         let old_cp = self.swap_checkpoint(next_cp);
         let diagnostics = Self::cleanup_old_checkpoint(old_cp).await;
-        drop(old_writer);
+        if let Some(writer) = old_writer {
+            if let Some(sub) = &self.subagents {
+                sub.retain_parent_lock(parent_id.clone(), writer.into_lock());
+            } else {
+                drop(writer);
+            }
+        }
 
         Ok(CompactOutcome {
             snapshot_id: Some(parent_id),
@@ -1120,8 +1147,9 @@ impl SessionRuntime {
         child.system_prompt = self.agent.cfg.system_prompt.clone();
         child.plan = self.policy.workflow() != Workflow::None;
         child.yolo = self.policy.pref() == Preference::Yolo;
-        child.usage = self.tracker.cumulative();
-        child.cumulative_cost_usd = self.tracker.cumulative_cost();
+        let (usage, cost) = self.tracker.cumulative_with_cost();
+        child.usage = usage;
+        child.cumulative_cost_usd = cost;
         child.turns = 0;
         child.tool_calls = 0;
 
@@ -1141,7 +1169,13 @@ impl SessionRuntime {
         let old_writer = self.swap_active_session(child_id.clone(), Some(child_writer));
         let old_cp = self.swap_checkpoint(next_cp);
         let diagnostics = Self::cleanup_old_checkpoint(old_cp).await;
-        drop(old_writer);
+        if let Some(writer) = old_writer {
+            if let Some(sub) = &self.subagents {
+                sub.retain_parent_lock(parent_id.clone(), writer.into_lock());
+            } else {
+                drop(writer);
+            }
+        }
 
         Ok(ForkOutcome {
             parent_id,
@@ -1273,6 +1307,32 @@ impl SessionRuntime {
             None
         };
 
+        // The blocking create may have finished after a cancellation. Discard only
+        // the freshly created, still exclusively locked header before touching P1.
+        if cancel.is_cancelled() {
+            if let Some(writer) = new_writer {
+                tokio::task::spawn_blocking(move || {
+                    std::fs::remove_file(writer.path()).map_err(|error| {
+                        format!(
+                            "new session cancelled; cleanup {}: {error}",
+                            writer.path().display()
+                        )
+                    })
+                })
+                .await
+                .map_err(|error| format!("new session cancellation cleanup: {error}"))??;
+            }
+            return Err("new session cancelled".into());
+        }
+
+        // Point of no return: cancel & drain old-session background subagents, flush
+        // committed `notified` writes, bump generation, and discard undelivered old notices
+        // before snapshotting SessionEnd stats, firing SessionEnd hooks, or resetting tracker.
+        let admission_guard = match &self.subagents {
+            Some(sub) => Some(sub.reset_for_new_session().await),
+            None => None,
+        };
+
         // Point of no return: fire old SessionEnd ONCE with old identity & stats.
         let previous_id = self.id.clone();
         let end_event = {
@@ -1303,6 +1363,7 @@ impl SessionRuntime {
         self.agent.set_system_prompt(new_prompt)?;
         self.agent.reset(Vec::new())?;
         let old_cp = self.swap_checkpoint(next_cp);
+        drop(admission_guard);
 
         diagnostics.extend(Self::cleanup_old_checkpoint(old_cp).await);
         drop(old_writer);
@@ -1468,6 +1529,9 @@ impl SessionRuntime {
             hook.shutdown().await;
         }
         self.agent.wait_idle().await;
+        if let Some(sub) = &self.subagents {
+            sub.shutdown().await;
+        }
         let mut warnings = self.tools.shutdown().await;
         let event = {
             let state = self.ledger.state.lock().unwrap();

@@ -12,10 +12,12 @@ use arbitrate_core::{
 use arbitrate_tools::{
     cancel::ExecContext,
     permission::{Policy, Preference, Workflow},
-    registry::{Registry, Tool, ToolError},
+    registry::{PlanAnalyzeDecision, Registry, Tool, ToolError},
     spawner::{
         AgentSpawner, Isolation, ResolveError, RouteProvider, SpawnFuture, SpawnRequest,
-        SpawnResult, SpawnStatus, Templates, format_completed, format_failed,
+        SpawnResult, SpawnStatus, Templates, format_background_done, format_background_failed,
+        format_background_lost, format_background_resumed, format_background_started,
+        format_completed, format_continued, format_failed,
     },
     tools::agent::AgentTool,
 };
@@ -61,6 +63,8 @@ fn request(agent_type: &str) -> SpawnRequest {
         model: String::new(),
         isolation: Isolation::None,
         parent_turn: 0,
+        background: false,
+        session_id: String::new(),
     }
 }
 
@@ -97,7 +101,9 @@ fn instances_freeze_distinct_schema_bytes_and_truncate_description_by_scalar() {
     );
     assert_eq!(spec["required"], json!(["description", "prompt"]));
     assert_eq!(spec["additionalProperties"], false);
-    assert_eq!(spec["properties"].as_object().unwrap().len(), 6);
+    assert_eq!(spec["properties"].as_object().unwrap().len(), 8);
+    assert_eq!(spec["properties"]["run_in_background"]["type"], "boolean");
+    assert_eq!(spec["properties"]["session_id"]["type"], "string");
     assert!(one.is_read_only());
     assert!(!one.supports_streaming());
 }
@@ -107,7 +113,7 @@ async fn agent_validates_before_spawning_and_only_returns_the_wire_result() {
     let spawns = Arc::new(Spawns::default());
     let tool = AgentTool::new(templates([]), spawns.clone());
     let ctx = ctx(Workflow::None);
-    for unsupported in ["session_id", "run_in_background"] {
+    for unsupported in ["unknown_flag", "max_turns"] {
         let mut args = json!({"description": "work", "prompt": "inspect", "isolation": "worktree"});
         args[unsupported] = json!("unexpected");
         assert!(tool.execute(&ctx, &args.to_string()).await.is_err());
@@ -349,12 +355,8 @@ async fn agent_rejects_invalid_isolation_and_strict_argument_cases_before_spawni
         json!({"prompt": "inspect"}),
         json!({"description": "", "prompt": "inspect"}),
         json!({"description": "work", "prompt": ""}),
-        json!({
-            "description": "work",
-            "prompt": "inspect",
-            "isolation": "worktree",
-            "run_in_background": true
-        }),
+        json!({"session_id": "20261224-000000-0123456789abcdef", "prompt": ""}),
+        json!({"description": "work", "prompt": "inspect", "unexpected_extra": true}),
     ] {
         let err = tool.execute(&ctx, &bad_args.to_string()).await.unwrap_err();
         assert!(
@@ -362,6 +364,19 @@ async fn agent_rejects_invalid_isolation_and_strict_argument_cases_before_spawni
             "expected InvalidArgs for {bad_args}: {err}"
         );
     }
+
+    let bg_wt = json!({
+        "description": "work",
+        "prompt": "inspect",
+        "isolation": "worktree",
+        "run_in_background": true
+    });
+    let bg_wt_out = tool.execute(&ctx, &bg_wt.to_string()).await.unwrap();
+    assert!(
+        bg_wt_out.starts_with("[agent: failed reason=spawn_error]"),
+        "{bg_wt_out}"
+    );
+    assert!(bg_wt_out.contains("run_in_background"), "{bg_wt_out}");
 
     assert!(spawns.0.lock().unwrap().is_empty());
 }
@@ -794,4 +809,560 @@ fn routing_matrix_covers_unknowns_all_three_lanes_and_cross_lane_conflicts() {
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn continuation_defaults_description_truncates_utf8_and_requires_prompt() {
+    let spawns = Arc::new(Spawns::default());
+    let tool = AgentTool::new(templates([]), spawns.clone());
+    let ctx = ctx(Workflow::None);
+
+    // 1. Omitting description defaults to "continue <session_id>"
+    let sid = "20261224-000000-0123456789abcdef";
+    let raw = json!({
+        "session_id": sid,
+        "prompt": "follow up with tests"
+    })
+    .to_string();
+    assert_eq!(
+        tool.execute(&ctx, &raw).await.unwrap(),
+        "[agent: completed] done"
+    );
+
+    // 2. Omitting description with long multi-byte session_id truncates at 120 UTF-8 bytes
+    let long_sid = "中".repeat(40); // 120 bytes; "continue " + 120 = 129 bytes
+    let raw_long = json!({
+        "session_id": long_sid,
+        "prompt": "follow up"
+    })
+    .to_string();
+    assert_eq!(
+        tool.execute(&ctx, &raw_long).await.unwrap(),
+        "[agent: completed] done"
+    );
+
+    // 3. Missing prompt on continuation returns InvalidArgs and does not spawn
+    for bad in [
+        json!({"session_id": sid}),
+        json!({"session_id": sid, "description": "explicit", "prompt": ""}),
+    ] {
+        let err = tool.execute(&ctx, &bad.to_string()).await.unwrap_err();
+        assert!(
+            matches!(err, ToolError::InvalidArgs(_)),
+            "expected InvalidArgs for {bad}: {err}"
+        );
+    }
+
+    let calls = spawns.0.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].session_id, sid);
+    assert_eq!(calls[0].description, format!("continue {sid}"));
+    assert_eq!(calls[1].session_id, long_sid);
+    // "continue " is 9 bytes; 120 - 9 = 111 bytes = 37 * 3 bytes ("中".repeat(37))
+    assert_eq!(
+        calls[1].description,
+        format!("continue {}…(truncated)", "中".repeat(37))
+    );
+}
+
+#[tokio::test]
+async fn background_with_worktree_rejected_before_spawn_in_none_and_denied_in_plan_analyze() {
+    let spawner = Arc::new(Spawns::default());
+    let tool = Arc::new(AgentTool::new(templates([]), spawner.clone()));
+    let mut registry = Registry::new();
+    registry.register(tool.clone()).unwrap();
+
+    let fresh_bg_wt = json!({
+        "description": "bg worktree",
+        "prompt": "inspect",
+        "subagent_type": "plan",
+        "run_in_background": true,
+        "isolation": "worktree"
+    })
+    .to_string();
+    let cont_bg_wt = json!({
+        "session_id": "20261224-000000-0123456789abcdef",
+        "prompt": "continue in worktree",
+        "run_in_background": true,
+        "isolation": "worktree"
+    })
+    .to_string();
+
+    // Workflow::None -> [agent: failed reason=spawn_error] for both fresh and continuation
+    let ctx_none = ctx(Workflow::None);
+    for raw in [&fresh_bg_wt, &cont_bg_wt] {
+        let direct = tool.execute(&ctx_none, raw).await.unwrap();
+        assert!(
+            direct.starts_with("[agent: failed reason=spawn_error]"),
+            "{direct}"
+        );
+        let dispatched = registry.dispatch(&ctx_none, "agent", raw).await.unwrap();
+        assert_eq!(dispatched, direct);
+    }
+
+    // Workflow::PlanAnalyze -> PermissionDenied on both Registry::dispatch and direct execute
+    let ctx_plan = ctx(Workflow::PlanAnalyze);
+    for raw in [&fresh_bg_wt, &cont_bg_wt] {
+        assert!(matches!(
+            tool.plan_analyze_check(raw),
+            PlanAnalyzeDecision::Deny { .. }
+        ));
+        assert!(tool.execute(&ctx_plan, raw).await.unwrap_err().is_denied());
+        assert!(
+            registry
+                .dispatch(&ctx_plan, "agent", raw)
+                .await
+                .unwrap_err()
+                .is_denied()
+        );
+    }
+
+    assert!(spawner.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn plan_analyze_continuation_delegates_and_skips_default_template_validation() {
+    let spawner = Arc::new(Spawns::default());
+    // Override general-purpose with a conflicting route (provider=glm + model=deepseek-flash)
+    // and add a non-plan-analyze custom agent type.
+    let definitions = templates([
+        Definition {
+            name: "general-purpose".into(),
+            description: "Conflicting route override".into(),
+            provider: "glm".into(),
+            model: MODEL_V41_FLASH.into(),
+            origin: Origin::Config,
+            ..Default::default()
+        },
+        Definition {
+            name: "write-agent".into(),
+            description: "Write-capable agent".into(),
+            body: "Edit files".into(),
+            origin: Origin::Project,
+            ..Default::default()
+        },
+    ]);
+    let tool = Arc::new(AgentTool::new(definitions, spawner.clone()));
+    let mut registry = Registry::new();
+    registry.register(tool.clone()).unwrap();
+    let ctx_plan = ctx(Workflow::PlanAnalyze);
+
+    let sid = "20261224-000000-0123456789abcdef";
+    let cases = [
+        // Omitted subagent_type defaults to general-purpose (which has conflicting route & no plan-analyze)
+        json!({
+            "session_id": sid,
+            "prompt": "continue analysis"
+        }),
+        // Caller-passed non-plan-analyze subagent_type is ignored on continuation at tool layer
+        json!({
+            "session_id": sid,
+            "prompt": "continue analysis",
+            "subagent_type": "write-agent"
+        }),
+        // Unknown subagent_type is also ignored on continuation at tool layer
+        json!({
+            "session_id": sid,
+            "prompt": "continue in background",
+            "subagent_type": "nonexistent-type",
+            "run_in_background": true
+        }),
+    ];
+
+    for case in &cases {
+        let raw = case.to_string();
+        assert_eq!(
+            tool.plan_analyze_check(&raw),
+            PlanAnalyzeDecision::DelegateToToolCheck,
+            "must delegate continuation in PlanAnalyze: {raw}"
+        );
+        assert_eq!(
+            tool.execute(&ctx_plan, &raw).await.unwrap(),
+            "[agent: completed] done"
+        );
+        assert_eq!(
+            registry.dispatch(&ctx_plan, "agent", &raw).await.unwrap(),
+            "[agent: completed] done"
+        );
+    }
+
+    // Contrast: fresh spawn (no session_id) under PlanAnalyze still rejects general-purpose & write-agent
+    for ty in ["general-purpose", "write-agent"] {
+        let raw = json!({
+            "description": "fresh",
+            "prompt": "run",
+            "subagent_type": ty
+        })
+        .to_string();
+        assert!(tool.execute(&ctx_plan, &raw).await.unwrap_err().is_denied());
+        assert!(
+            registry
+                .dispatch(&ctx_plan, "agent", &raw)
+                .await
+                .unwrap_err()
+                .is_denied()
+        );
+    }
+
+    let calls = spawner.0.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    assert!(calls.iter().all(|c| c.session_id == sid));
+    assert!(!calls[0].background);
+    assert!(calls[4].background);
+}
+
+#[test]
+fn wireformat_background_and_continuation_helpers_and_truncation_boundaries() {
+    let full_new = "20261224-000000-newnewnew";
+    let full_old = "20261224-000000-oldoldold";
+
+    // format_continued
+    let continued = format_continued(full_new, full_old, "  Headline  \nLine 2", 3, 150);
+    assert_eq!(
+        continued,
+        "[agent: completed] Headline\n\n  Headline  \nLine 2\n\n— sub-sid: newnewnew · resumed-from: oldoldold · turns: 3 · tokens: 150"
+    );
+
+    // format_background_started
+    assert_eq!(
+        format_background_started(full_new, "scan repository"),
+        format!(
+            "[agent: background started sub-sid={full_new}] scan repository\n\n— runner active; final summary will arrive as a <context> note on a later turn (or on resume). Track via /agents."
+        )
+    );
+
+    // format_background_done: None, Some(""), and Some(old)
+    assert_eq!(
+        format_background_done(full_new, None, "Summary", 2, 99),
+        format!(
+            "[agent: background done sub-sid={full_new}] Summary\n\nSummary\n\n— sub-sid: newnewnew · turns: 2 · tokens: 99"
+        )
+    );
+    assert_eq!(
+        format_background_done(full_new, Some(""), "Summary", 2, 99),
+        format_background_done(full_new, None, "Summary", 2, 99)
+    );
+    assert_eq!(
+        format_background_done(full_new, Some(full_old), "Summary", 2, 99),
+        format!(
+            "[agent: background done sub-sid={full_new}] Summary\n\nSummary\n\n— sub-sid: newnewnew · resumed-from: oldoldold · turns: 2 · tokens: 99"
+        )
+    );
+
+    // format_background_failed: with and without hint
+    assert_eq!(
+        format_background_failed(full_new, "spawn_error", "bad route"),
+        "[agent: background failed reason=spawn_error] bad route\n\n— sub-sid: newnewnew"
+    );
+    assert_eq!(
+        format_background_failed(full_new, "cancelled", ""),
+        "[agent: background failed reason=cancelled]\n\n— sub-sid: newnewnew"
+    );
+
+    // format_background_resumed: no "turns:", has "— delivered on session resume", filters Some("")
+    let resumed_none = format_background_resumed(full_new, None, "Resumed summary", 420);
+    assert_eq!(
+        resumed_none,
+        format!(
+            "[agent: background done sub-sid={full_new}] Resumed summary\n\nResumed summary\n\n— sub-sid: newnewnew · tokens: 420 — delivered on session resume"
+        )
+    );
+    assert!(!resumed_none.contains("turns:"));
+    assert_eq!(
+        format_background_resumed(full_new, Some(""), "Resumed summary", 420),
+        resumed_none
+    );
+    assert_eq!(
+        format_background_resumed(full_new, Some(full_old), "Resumed summary", 420),
+        format!(
+            "[agent: background done sub-sid={full_new}] Resumed summary\n\nResumed summary\n\n— sub-sid: newnewnew · resumed-from: oldoldold · tokens: 420 — delivered on session resume"
+        )
+    );
+
+    // format_background_lost: orphaned vs completed, with/without description
+    assert_eq!(
+        format_background_lost(full_new, "orphaned", "watch logs"),
+        format!(
+            "[agent: background lost sub-sid={full_new}] status=orphaned — watch logs\n\n— no summary available (owning process died before this run finished); check /agents or re-spawn the task if still needed."
+        )
+    );
+    assert_eq!(
+        format_background_lost(full_new, "completed", ""),
+        format!(
+            "[agent: background lost sub-sid={full_new}] status=completed\n\n— no summary available (transcript missing); check /agents or re-spawn the task if still needed."
+        )
+    );
+    assert_eq!(
+        format_background_lost(full_new, "completed", "build"),
+        format!(
+            "[agent: background lost sub-sid={full_new}] status=completed — build\n\n— no summary available (transcript missing); check /agents or re-spawn the task if still needed."
+        )
+    );
+
+    // 4096-byte UTF-8 boundary truncation across continued / background_done / background_resumed
+    let exact_4096 = "a".repeat(4096);
+    let exact_headline = "a".repeat(120);
+    assert_eq!(
+        format_background_done(full_new, None, &exact_4096, 1, 10),
+        format!(
+            "[agent: background done sub-sid={full_new}] {exact_headline}\n\n{exact_4096}\n\n— sub-sid: newnewnew · turns: 1 · tokens: 10"
+        )
+    );
+
+    let crossing = format!("aa{}", "中".repeat(1365)); // 2 + 4095 = 4097 bytes
+    assert_eq!(crossing.len(), 4097);
+    let expected_head = format!("aa{}", "中".repeat(39)); // 2 + 117 = 119 bytes <= 120
+    let expected_body = format!("aa{}", "中".repeat(1364)); // 2 + 4092 = 4094 bytes <= 4096
+    assert_eq!(
+        format_continued(full_new, full_old, &crossing, 1, 5),
+        format!(
+            "[agent: completed] {expected_head}\n\n{expected_body}\n…(truncated)\n\n— sub-sid: newnewnew · resumed-from: oldoldold · turns: 1 · tokens: 5"
+        )
+    );
+    assert_eq!(
+        format_background_done(full_new, Some(full_old), &crossing, 1, 5),
+        format!(
+            "[agent: background done sub-sid={full_new}] {expected_head}\n\n{expected_body}\n…(truncated)\n\n— sub-sid: newnewnew · resumed-from: oldoldold · turns: 1 · tokens: 5"
+        )
+    );
+    assert_eq!(
+        format_background_resumed(full_new, Some(full_old), &crossing, 5),
+        format!(
+            "[agent: background done sub-sid={full_new}] {expected_head}\n\n{expected_body}\n…(truncated)\n\n— sub-sid: newnewnew · resumed-from: oldoldold · tokens: 5 — delivered on session resume"
+        )
+    );
+}
+
+#[tokio::test]
+async fn plan_analyze_fresh_background_allows_readonly_and_denies_write_types() {
+    let spawner = Arc::new(Spawns::default());
+    let definitions = templates([Definition {
+        name: "write-agent".into(),
+        description: "Write-capable agent".into(),
+        body: "Edit files".into(),
+        origin: Origin::Project,
+        ..Default::default()
+    }]);
+    let tool = Arc::new(AgentTool::new(definitions, spawner.clone()));
+    let mut registry = Registry::new();
+    registry.register(tool.clone()).unwrap();
+    let ctx_plan = ctx(Workflow::PlanAnalyze);
+
+    for ro in ["explore", "plan"] {
+        let raw = json!({
+            "description": format!("bg {ro}"),
+            "prompt": "inspect codebase",
+            "subagent_type": ro,
+            "run_in_background": true
+        })
+        .to_string();
+        assert_eq!(tool.plan_analyze_check(&raw), PlanAnalyzeDecision::Allow);
+        assert_eq!(
+            tool.execute(&ctx_plan, &raw).await.unwrap(),
+            "[agent: completed] done"
+        );
+        assert_eq!(
+            registry.dispatch(&ctx_plan, "agent", &raw).await.unwrap(),
+            "[agent: completed] done"
+        );
+    }
+
+    for rw in ["general-purpose", "write-agent"] {
+        let raw = json!({
+            "description": format!("bg {rw}"),
+            "prompt": "edit codebase",
+            "subagent_type": rw,
+            "run_in_background": true
+        })
+        .to_string();
+        assert!(matches!(
+            tool.plan_analyze_check(&raw),
+            PlanAnalyzeDecision::Deny { .. }
+        ));
+        assert!(tool.execute(&ctx_plan, &raw).await.unwrap_err().is_denied());
+        assert!(
+            registry
+                .dispatch(&ctx_plan, "agent", &raw)
+                .await
+                .unwrap_err()
+                .is_denied()
+        );
+    }
+
+    let calls = spawner.0.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert!(
+        calls
+            .iter()
+            .all(|req| req.background && req.session_id.is_empty())
+    );
+    assert_eq!(calls[0].agent_type, "explore");
+    assert_eq!(calls[2].agent_type, "plan");
+}
+
+#[tokio::test]
+async fn session_tasks_background_handshake_exits_immediately_and_drop_drains_on_shutdown() {
+    use arbitrate_state::skill::SkillSet;
+    use arbitrate_tools::{
+        askuser, bgjob,
+        cancel::CancelSource,
+        lspclient,
+        tools::{
+            BuiltinDependencies, DynamicSessionSlots, MemoryDependencies, SessionOptions,
+            assemble_session_with_slots, bash, plan, propose, skillinstall,
+        },
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct NoSink;
+    impl propose::Sink for NoSink {
+        fn approved(&self, _: &[String], _: bool) {}
+        fn adjust_requested(&self, _: &str) {}
+        fn cancelled(&self) {}
+    }
+
+    struct HandshakeSpawner {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        finished: Arc<AtomicBool>,
+        block_handshake: AtomicBool,
+    }
+
+    impl AgentSpawner for HandshakeSpawner {
+        fn spawn(&self, _ctx: ExecContext, request: SpawnRequest) -> SpawnFuture<'_> {
+            let block = self.block_handshake.load(Ordering::SeqCst);
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            let finished = self.finished.clone();
+            Box::pin(async move {
+                assert!(request.background);
+                if block {
+                    entered.notify_one();
+                    release.notified().await;
+                    finished.store(true, Ordering::SeqCst);
+                }
+                Ok(SpawnResult {
+                    subagent_id: "20261225-000000-abcdef0123456789".into(),
+                    status: SpawnStatus::BackgroundStarted,
+                    output:
+                        "[agent: background started sub-sid=20261225-000000-abcdef0123456789] ok"
+                            .into(),
+                    diagnostics: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let make_session = |spawner: Arc<dyn AgentSpawner>| async move {
+        let (_src, cancel) = CancelSource::new();
+        let deps = BuiltinDependencies {
+            worktrees: None,
+            ask_user: Arc::new(askuser::Policy::new(askuser::Mode::Disabled)),
+            proposal_sink: Arc::new(NoSink),
+            proposal: Default::default(),
+            plan: Arc::new(plan::Plan::new(None)),
+            jobs: Arc::new(bgjob::Manager::new()),
+            lsp: Arc::new(lspclient::Manager::new(".")),
+            bash: bash::BashOptions::default(),
+            skills: Arc::new(SkillSet::new()),
+            skill_stats: None,
+            skill_install: skillinstall::SkillInstallOptions {
+                cwd: PathBuf::from("."),
+                user_skills_dir: PathBuf::from("."),
+                tarball_fetcher: None,
+                git_fetcher: None,
+            },
+            memory: MemoryDependencies {
+                project: None,
+                clock: Arc::new(|| 1_700_000_000),
+                enqueue: None,
+            },
+            deepseek: None,
+        };
+        let slots = DynamicSessionSlots {
+            agent: Some((templates([]), spawner)),
+            ..Default::default()
+        };
+        assemble_session_with_slots(
+            Registry::new(),
+            deps,
+            slots,
+            SessionOptions::default(),
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap()
+    };
+
+    // 1. Immediate background handshake completes and leaves SessionTasks idle so shutdown returns immediately.
+    let fast_spawner = Arc::new(HandshakeSpawner {
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        finished: Arc::new(AtomicBool::new(false)),
+        block_handshake: AtomicBool::new(false),
+    });
+    let session = make_session(fast_spawner).await;
+    let reply = session
+        .registry()
+        .dispatch(
+            &ctx(Workflow::None),
+            "agent",
+            r#"{"description":"bg fast","prompt":"work","run_in_background":true}"#,
+        )
+        .await
+        .unwrap();
+    assert!(reply.starts_with("[agent: background started"), "{reply}");
+    tokio::time::timeout(Duration::from_secs(2), session.shutdown())
+        .await
+        .expect("shutdown must not block after background handshake returned");
+
+    // 2. Dropping caller during in-flight handshake still keeps SessionTasks tracking until handshake drains.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let finished = Arc::new(AtomicBool::new(false));
+    let slow_spawner = Arc::new(HandshakeSpawner {
+        entered: entered.clone(),
+        release: release.clone(),
+        finished: finished.clone(),
+        block_handshake: AtomicBool::new(true),
+    });
+    let session2 = Arc::new(make_session(slow_spawner).await);
+    let call_task = {
+        let session2 = session2.clone();
+        tokio::spawn(async move {
+            session2
+                .registry()
+                .dispatch(
+                    &ctx(Workflow::None),
+                    "agent",
+                    r#"{"description":"bg slow","prompt":"work","run_in_background":true}"#,
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    call_task.abort();
+    let _ = call_task.await;
+
+    let shutdown_task = tokio::spawn(async move { session2.shutdown().await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        !shutdown_task.is_finished(),
+        "Session::shutdown must wait for dropped in-flight handshake task"
+    );
+    release.notify_one();
+    let errs = tokio::time::timeout(Duration::from_secs(2), shutdown_task)
+        .await
+        .expect("shutdown must drain once handshake completes")
+        .unwrap();
+    assert_eq!(
+        errs,
+        vec!["agent: subagent 20261225-000000-abcdef0123456789 BackgroundStarted"]
+    );
+    assert!(finished.load(Ordering::SeqCst));
 }

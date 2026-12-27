@@ -96,6 +96,10 @@ fn snapshot(s: &SessionRuntime, mut start: Startup) -> Startup {
         Workflow::None if s.policy().pref() == Preference::Yolo => Mode::Yolo,
         Workflow::None => Mode::Ask,
     };
+    if let Some(sub) = &s.subagents {
+        start.status.agents = sub.active_count();
+        start.status.bg_done = sub.pending_done_count();
+    }
     start.plan = Some(s.bridge.plan.snapshot());
     start
 }
