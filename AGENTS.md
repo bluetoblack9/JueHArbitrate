@@ -27,7 +27,10 @@
 
 ## 验证
 
-在 `arbitrate-rs/` 根目录运行。开发时先跑受影响的测试，准备合并时按 [CI 工作流](.github/workflows/ci.yml) 核对项目门禁。
+从 M4 Plan 4 起采用以下流程。M4 Plan 3 按冻结计划及原工作流收口。在仓库根目录运行命令，按 [CI 工作流](.github/workflows/ci.yml) 核对门禁。
+
+- 开发时先测当前任务。修复后重跑失败用例和相关回归，跨模块改动覆盖调用方与受影响的 crate。子代理可并行静态评审，由主代理协调共享同一 `target/` 的 Cargo 任务，避免并发争锁。
+- 最终实现基线须完整通过以下三项及计划规定的专项检查。同一基线已通过且可复核的结果可在开发、评审和提交前复用。输入变化或证据不足时重跑受影响的检查。
 
 ```sh
 cargo fmt --check --all
@@ -35,9 +38,16 @@ cargo clippy --workspace --locked -- -D warnings
 cargo test --workspace --locked -- -q
 ```
 
-- 日常开发先跑受影响 crate 的定向测试加 `-- -q`；全量门禁可用 `-- -q` 压缩成功输出，仅在用例失败时针对单个失败用例去掉 `-q` 查看完整详情。查询失败 CI 日志优先用 `gh run view --job <id> --log-failed` 过滤关键报错行。
+- 定向测试和全量测试可加 `-- -q` 压缩成功输出，失败时针对单个用例去掉 `-q` 查看详情。查询失败 CI 日志优先用 `gh run view --job <id> --log-failed` 过滤关键报错行。
 - 测试使用合成数据、临时目录和替身。HTTP fixture 使用本机回环端口。Windows PATH 测试经替身验证，避免改动真实注册表或 PATH。常规测试保持 fixture 原样，规格变更时才显式重新生成。
 - 在验收记录中注明实际运行的平台和结果。将 Windows 交叉检查与原生构建及测试结果分别登记，三平台原生 CI 以 runner 的实际结果为准。
+
+### CI 触发与 Rust 缓存
+
+- push 按本次推送、PR 按相对目标分支的完整变更分别判断。仅根目录 `AGENTS.md`、`README.md`、`CHANGELOG.md` 和 `docs/**/*.md` 免 CI，测试直接读取的 `docs/cli-source-audit.md` 除外。新增构建或测试输入时同步调整过滤规则。混合改动照常验证，归档推送跳过 CI 不豁免含代码的 PR。
+- 每个平台与架构独立缓存第三方依赖，只在 `main` 成功的任务中写入。将 Rust 缓存 Action 固定到完整提交 SHA，不缓存凭据、工作区自身 crate、安装工具或测试结果。缓存命中不跳过任何检查。本地保留 Cargo 默认增量编译。
+- 工具链大版本升级、阶段收口或怀疑缓存异常时，在 Actions → ci → Run workflow 选定目标分支，勾选 `no_cache`（默认）执行三平台验证，核对实际 SHA。确认污染或系统依赖不兼容时递增 `prefix-key` 重建。改动缓存策略后，在同一 `main` SHA 比较首次未命中、再次命中及禁用缓存三次结果，记录各平台命中情况、任务耗时和测试结果，排队时间单列。
+- 变更超过 300 个文件时核对完整差异及实际触发情况。含非豁免文件却没有 CI 时，补跑目标版本的三平台验证，缺少实现或 PR 所需检查时不得合并。若启用必需状态检查，先确认路径过滤不会让纯文档 PR 永久等待。
 
 ## Git 提交规范
 
@@ -63,8 +73,8 @@ chore(deps): 更新 workspace 的依赖锁定版本
 ## GitHub 集成流程
 
 - 集成目标为 GitHub `main`。开始工作前切换到本地 `main`，只用 `git pull --ff-only origin main` 同步，然后从已同步的 `main` 创建功能分支。
-- 在功能分支完成本地验证后提交并推送分支。等待对应实现提交 SHA 的 Linux、macOS、Windows 原生 CI 全部完成。
-- 三个原生 CI job 通过后、发 PR 前，在功能分支更新 `docs/MIGRATION.md` §3 对应子计划行状态为「CI 已通过（待合并，实现 SHA ...）」并编写 `docs/archive/<batch>/README.md`（写明实现 SHA 与 CI 结果，直接相对链接 `docs/superpowers/plans/...` 计划原件与该计划的行为覆盖记录，避免重复复制整份计划快照）；若本次改动涉及全局契约或跨层契约变更，在**变更发生的同一 PR** 同步回写对应的权威文档（如 `docs/seek-rust-rewrite-plan.md` Global Constraints、`docs/DECISIONS.md`、`docs/m2-state-schema.md` 或 `docs/plans/m*.md` §3），再提交并推送。阶段进度汇总与延后清单留到大里程碑收口时更新。
-- 仅文档改动（无代码、`Cargo.toml`/`Cargo.lock` 或 CI 配置变更）同样在独立分支评审无误后提交 PR；凡涉及代码变更必须先完成本地与三平台原生 CI 验证再合入。
-- 在 GitHub 创建目标为 `main` 的 PR。PR CI 和评审通过后，在 GitHub 合并。需要在 `main` 历史中保留归档引用的实现 SHA 时，使用 merge commit。
+- 纯文档改动仍须独立分支、核对内容和链接、评审并提交 PR。符合上述豁免范围时 CI 记为「不适用」，无需运行 Cargo 门禁。其余改动（含依赖、构建和 CI 配置）完成本地验证后提交并推送，等待对应实现 SHA 的 Linux、macOS、Windows 原生 CI 全部通过。
+- 子计划的三个原生 CI job 通过后、发 PR 前，在功能分支更新 `docs/MIGRATION.md` §3 对应子计划行状态为「CI 已通过（待合并，实现 SHA ...）」并编写 `docs/archive/<batch>/README.md`（写明实现 SHA 与 CI 结果，直接相对链接 `docs/superpowers/plans/...` 计划原件与该计划的行为覆盖记录，避免重复复制整份计划快照）。涉及全局或跨层契约变更时，在同一 PR 同步回写相应权威文档。阶段进度汇总与延后清单留到大里程碑收口时更新。
+- 归档后若又改动非豁免文件，重新核对本地门禁并等待新实现 SHA 的三平台 CI，更新归档证据。
+- 在 GitHub 创建目标为 `main` 的 PR。评审及适用的 PR CI 通过后，在 GitHub 合并。需要在 `main` 历史中保留归档引用的实现 SHA 时，使用 merge commit。
 - 合并后同步本地 `main`，确认功能分支已纳入 `main` 历史，再用 `git branch -d` 删除本地功能分支；并在后续同步或里程碑收口时将 `docs/MIGRATION.md` 对应状态补记为「已签收（PR #N，合并 SHA ...）」。
