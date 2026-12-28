@@ -198,6 +198,36 @@ struct Job {
     cancel: CancelSignal,
     tracker: Arc<Tracker>,
     initial_history: Vec<Message>,
+    autopilot: bool,
+}
+
+pub(crate) struct ForegroundResult {
+    pub spawn: SpawnResult,
+    pub summary: String,
+    pub tokens: Tokens,
+    pub tree: Option<IsolationWorktree>,
+    pub stopped: bool,
+}
+
+impl ForegroundResult {
+    fn failed(id: &str, reason: &str, hint: &str) -> Self {
+        Self {
+            summary: hint.to_owned(),
+            ..failed(id, reason, hint).into()
+        }
+    }
+}
+
+impl From<SpawnResult> for ForegroundResult {
+    fn from(spawn: SpawnResult) -> Self {
+        Self {
+            spawn,
+            summary: String::new(),
+            tokens: Tokens::default(),
+            tree: None,
+            stopped: true,
+        }
+    }
 }
 
 struct RunResult {
@@ -228,6 +258,10 @@ impl Outcome {
 }
 
 trait Runner: Send + Sync {
+    fn autopilot_enabled(&self) -> bool {
+        false
+    }
+
     fn run(self: Arc<Self>, job: Job) -> Pin<Box<dyn Future<Output = Outcome> + Send>>;
 }
 
@@ -685,6 +719,50 @@ impl Manager {
         ctx: ExecContext,
         req: SpawnRequest,
     ) -> Result<SpawnResult, ToolError> {
+        if self.inner.runner.autopilot_enabled() {
+            return Err(ToolError::Execution(
+                "ordinary delegation is unavailable in the unattended subagent manager".into(),
+            ));
+        }
+        Ok(self.delegate_inner(ctx, req, false).await?.spawn)
+    }
+
+    pub(crate) async fn run_autopilot(
+        &self,
+        title: &str,
+        prompt: &str,
+        cancel: CancelSignal,
+    ) -> Result<ForegroundResult, ToolError> {
+        if !self.inner.runner.autopilot_enabled() {
+            return Err(ToolError::Execution(
+                "autopilot requires an unattended subagent manager".into(),
+            ));
+        }
+        let ctx = ExecContext::with_cancel(self.inner.context.policy.clone(), cancel);
+        let request = SpawnRequest {
+            description: title.to_owned(),
+            prompt: prompt.to_owned(),
+            agent_type: "general-purpose".into(),
+            isolation: Isolation::Worktree,
+            ..Default::default()
+        };
+        self.delegate_inner(ctx, request, true).await
+    }
+
+    pub(crate) fn diagnostic(&self, message: String) {
+        (self.inner.context.on_diagnostic)(message);
+    }
+
+    pub(crate) fn now(&self) -> i64 {
+        (self.inner.context.clock)()
+    }
+
+    async fn delegate_inner(
+        &self,
+        ctx: ExecContext,
+        req: SpawnRequest,
+        autopilot: bool,
+    ) -> Result<ForegroundResult, ToolError> {
         let c = &self.inner.context;
         if !Arc::ptr_eq(ctx.policy(), &c.policy) {
             return Err(ToolError::Execution("agent: invalid parent policy".into()));
@@ -696,7 +774,7 @@ impl Manager {
             .into());
         }
         if req.background && req.isolation == Isolation::Worktree {
-            return Ok(failed(
+            return Ok(ForegroundResult::failed(
                 "",
                 "spawn_error",
                 "run_in_background with isolation=\"worktree\" is not supported yet; run foreground for worktree isolation or omit isolation for background execution",
@@ -705,20 +783,30 @@ impl Manager {
         let requested_generation = if req.background {
             let lc = self.inner.lifecycle.lock().unwrap();
             if lc.closed || lc.draining {
-                return Ok(failed(
+                return Ok(ForegroundResult::failed(
                     "",
                     "spawn_error",
                     "subagent manager is shutting down",
                 ));
             }
             if lc.session_cancel.is_none() {
-                return Ok(failed(
+                return Ok(ForegroundResult::failed(
                     "",
                     "spawn_error",
                     "background spawn/continuation unavailable: session cancel not wired by host",
                 ));
             }
             Some(lc.generation)
+        } else if autopilot {
+            let lc = self.inner.lifecycle.lock().unwrap();
+            if lc.closed || lc.draining {
+                return Ok(ForegroundResult::failed(
+                    "",
+                    "spawn_error",
+                    "subagent manager is shutting down",
+                ));
+            }
+            None
         } else {
             None
         };
@@ -735,7 +823,7 @@ impl Manager {
                 Ok(t) => t,
                 Err(ResolveError::Tool(e)) => return Err(e),
                 Err(ResolveError::Failure { reason, hint }) => {
-                    return Ok(failed("", reason, &hint));
+                    return Ok(ForegroundResult::failed("", reason, &hint));
                 }
             };
             (req, template, None, Vec::new())
@@ -745,19 +833,27 @@ impl Manager {
                 .await?
             {
                 Ok(prepared) => prepared,
-                Err(fail) => return Ok(fail),
+                Err(fail) => return Ok(fail.into()),
             }
         };
 
         let parent_id = c.active_id.read().unwrap().clone();
         if validate_id(&parent_id).is_err() {
-            return Ok(failed("", "spawn_error", "no active parent session"));
+            return Ok(ForegroundResult::failed(
+                "",
+                "spawn_error",
+                "no active parent session",
+            ));
         }
         if !req.background && ctx.is_cancelled() {
-            return Ok(failed("", "canceled", "parent turn cancelled"));
+            return Ok(ForegroundResult::failed(
+                "",
+                "canceled",
+                "parent turn cancelled",
+            ));
         }
         let Ok(permit) = self.inner.capacity.clone().try_acquire_owned() else {
-            return Ok(failed(
+            return Ok(ForegroundResult::failed(
                 "",
                 "too_many_subagents",
                 "retry after one completes",
@@ -775,27 +871,44 @@ impl Manager {
                     initial_history,
                     permit,
                 )
-                .await);
+                .await
+                .into());
         }
 
         let tree = match req.isolation {
             Isolation::None => None,
             Isolation::Worktree => {
                 let Some(mgr) = &c.worktrees else {
-                    return Ok(failed("", "spawn_error", "worktree manager unavailable"));
+                    return Ok(ForegroundResult::failed(
+                        "",
+                        "spawn_error",
+                        "worktree manager unavailable",
+                    ));
                 };
                 match IsolationWorktree::create(mgr.clone(), &ctx).await {
                     Ok(t) => Some(t),
-                    Err(ToolError::Execution(e)) => return Ok(failed("", "spawn_error", &e)),
+                    Err(ToolError::Execution(e)) => {
+                        return Ok(ForegroundResult::failed("", "spawn_error", &e));
+                    }
+                    Err(ToolError::Cancelled(error)) if autopilot => {
+                        self.diagnostic(format!(
+                            "autopilot: worktree creation interrupted: {error}"
+                        ));
+                        return Ok(ForegroundResult::failed("", "canceled", &error));
+                    }
                     Err(ToolError::Cancelled(_)) => {
-                        return Ok(failed("", "canceled", "parent turn cancelled"));
+                        return Ok(ForegroundResult::failed(
+                            "",
+                            "canceled",
+                            "parent turn cancelled",
+                        ));
                     }
                     Err(e) => return Err(e),
                 }
             }
         };
         let path = tree.as_ref().map(|t| t.path().to_owned());
-        let (mut result, safe) = self
+        let mut result = self
             .start_sync(
                 &ctx,
                 req,
@@ -805,42 +918,50 @@ impl Manager {
                 path,
                 resumed_from,
                 initial_history,
+                autopilot,
             )
             .await;
         if let Some(tree) = tree {
             let path = tree.path().display().to_string();
             let branch = tree.branch().to_owned();
-            let cleanup = if safe {
-                tree.settle().await
+            if autopilot {
+                if !result.stopped {
+                    result.spawn.diagnostics.push(format!("subagent {}: could not confirm child shutdown (path={path} branch={branch})", result.spawn.subagent_id));
+                }
+                result.tree = Some(tree);
             } else {
-                Err("could not confirm child shutdown".into())
-            };
-            match cleanup {
-                Ok(Cleanup::Cleaned) => {}
-                Ok(Cleanup::Kept { changes, .. }) => result.output.push_str(&format!(
-                    "\n— worktree: {path} (branch {branch}, {changes} changes)"
-                )),
-                Ok(Cleanup::Discarded { .. }) => unreachable!("keep never discards"),
-                Err(e) => {
-                    result.output.push_str(&format!(
-                        "\n— worktree cleanup error: {e} (path={path} branch={branch})"
-                    ));
-                    let label = if result.subagent_id.is_empty() {
-                        format!(
-                            "subagent: worktree cleanup error: {e} (path={path} branch={branch})"
-                        )
-                    } else {
-                        format!(
-                            "subagent {}: worktree cleanup error: {e} (path={path} branch={branch})",
-                            result.subagent_id
-                        )
-                    };
-                    result.diagnostics.push(label);
+                let cleanup = if result.stopped {
+                    tree.settle().await
+                } else {
+                    Err("could not confirm child shutdown".into())
+                };
+                match cleanup {
+                    Ok(Cleanup::Cleaned) => {}
+                    Ok(Cleanup::Kept { changes, .. }) => result.spawn.output.push_str(&format!(
+                        "\n— worktree: {path} (branch {branch}, {changes} changes)"
+                    )),
+                    Ok(Cleanup::Discarded { .. }) => unreachable!("keep never discards"),
+                    Err(e) => {
+                        result.spawn.output.push_str(&format!(
+                            "\n— worktree cleanup error: {e} (path={path} branch={branch})"
+                        ));
+                        let label = if result.spawn.subagent_id.is_empty() {
+                            format!(
+                                "subagent: worktree cleanup error: {e} (path={path} branch={branch})"
+                            )
+                        } else {
+                            format!(
+                                "subagent {}: worktree cleanup error: {e} (path={path} branch={branch})",
+                                result.spawn.subagent_id
+                            )
+                        };
+                        result.spawn.diagnostics.push(label);
+                    }
                 }
             }
         }
         drop(permit);
-        for diagnostic in &result.diagnostics {
+        for diagnostic in &result.spawn.diagnostics {
             (c.on_diagnostic)(diagnostic.clone());
         }
         Ok(result)
@@ -1187,6 +1308,7 @@ impl Manager {
                 cancel,
                 tracker,
                 initial_history,
+                autopilot: false,
             };
             let runner = inner.runner.clone();
             let mut task = tokio::spawn(async move { runner.run(job).await });
@@ -1241,15 +1363,30 @@ impl Manager {
         path: Option<PathBuf>,
         resumed_from: Option<String>,
         initial_history: Vec<Message>,
-    ) -> (SpawnResult, bool) {
+        autopilot: bool,
+    ) -> ForegroundResult {
         let c = &self.inner.context;
         if ctx.is_cancelled() {
-            return (failed("", "canceled", "parent turn cancelled"), true);
+            return ForegroundResult::failed("", "canceled", "parent turn cancelled");
         }
-        let cwd = path.clone().unwrap_or_else(|| c.policy.cwd());
-        let policy = match c.policy.spawn(cwd, template.restriction) {
+        let Some(cwd) = path
+            .clone()
+            .or_else(|| (!autopilot).then(|| c.policy.cwd()))
+        else {
+            return ForegroundResult::failed(
+                "",
+                "spawn_error",
+                "autopilot requires an owned worktree",
+            );
+        };
+        let policy = if autopilot {
+            c.policy.spawn_confined(cwd, template.restriction)
+        } else {
+            c.policy.spawn(cwd, template.restriction)
+        };
+        let policy = match policy {
             Ok(policy) => Arc::new(policy),
-            Err(e) => return (failed("", "spawn_error", &e.to_string()), true),
+            Err(e) => return ForegroundResult::failed("", "spawn_error", &e.to_string()),
         };
         let started = (c.clock)();
         let store = c.store.clone();
@@ -1259,23 +1396,22 @@ impl Manager {
         let p = parent.clone();
         let resumed = resumed_from.clone();
         let opened = tokio::task::spawn_blocking(move || {
-            let id = match store.allocate(&p, started) {
-                Ok(id) => id,
-                Err(e) => return Err(failed("", "spawn_error", &e.to_string())),
-            };
+            let id = store
+                .allocate(&p, started)
+                .map_err(|e| (String::new(), e.to_string()))?;
             let event =
                 Event::started(id.clone(), started, p, parent_turn, name, description, path)
                     .with_resumed_from(resumed);
             store
                 .append_event(&event)
-                .map_err(|e| failed(&id, "spawn_error", &format!("write index: {e}")))?;
+                .map_err(|e| (id.clone(), format!("write index: {e}")))?;
             Ok(id)
         })
         .await;
         let id = match opened {
             Ok(Ok(id)) => id,
-            Ok(Err(e)) => return (e, true),
-            Err(e) => return (failed("", "spawn_error", &e.to_string()), true),
+            Ok(Err((id, error))) => return ForegroundResult::failed(&id, "spawn_error", &error),
+            Err(e) => return ForegroundResult::failed("", "spawn_error", &e.to_string()),
         };
         let tracker = Arc::new(Tracker::new());
         c.tracker.adopt_child(&tracker);
@@ -1309,6 +1445,7 @@ impl Manager {
             cancel,
             tracker,
             initial_history,
+            autopilot,
         };
         let runner = self.inner.runner.clone();
         let mut task = tokio::spawn(async move { runner.run(job).await });
@@ -1322,12 +1459,8 @@ impl Manager {
             safe_to_clean: false,
             ..Outcome::error("child runner aborted".into())
         });
-        let safe = outcome.safe_to_clean;
-        (
-            self.finish_sync(id, parent, resumed_from.as_deref(), killed, outcome)
-                .await,
-            safe,
-        )
+        self.finish_sync(id, parent, resumed_from.as_deref(), killed, outcome)
+            .await
     }
 
     async fn finish_sync(
@@ -1337,8 +1470,9 @@ impl Manager {
         resumed_from: Option<&str>,
         killed: bool,
         outcome: Outcome,
-    ) -> SpawnResult {
+    ) -> ForegroundResult {
         let now = (self.inner.context.clock)();
+        let stopped = outcome.safe_to_clean;
         let mut diagnostics = outcome.warnings;
         let (mut result, event, transcript) = match outcome.result {
             Ok(run) if !run.summary.is_empty() => {
@@ -1365,18 +1499,24 @@ impl Manager {
                     ),
                 };
                 (
-                    SpawnResult {
-                        subagent_id: id.clone(),
-                        status: SpawnStatus::Completed,
-                        output,
-                        diagnostics: vec![],
+                    ForegroundResult {
+                        spawn: SpawnResult {
+                            subagent_id: id.clone(),
+                            status: SpawnStatus::Completed,
+                            output,
+                            diagnostics: vec![],
+                        },
+                        summary: run.summary,
+                        tokens,
+                        tree: None,
+                        stopped,
                     },
                     Event::completed(id.clone(), now, tokens),
                     Some(run.session),
                 )
             }
             _ if killed => (
-                failed(&id, "killed", "terminated by user"),
+                ForegroundResult::failed(&id, "killed", "terminated by user"),
                 Event::killed(id.clone(), now),
                 None,
             ),
@@ -1388,7 +1528,7 @@ impl Manager {
                     Ok(_) => ("spawn_error", "empty child summary".to_string()),
                 };
                 (
-                    failed(&id, reason, &hint),
+                    ForegroundResult::failed(&id, reason, &hint),
                     Event::failed(id.clone(), now, reason.into()),
                     None,
                 )
@@ -1410,7 +1550,8 @@ impl Manager {
         .await
         .unwrap_or_else(|e| vec![e.to_string()]);
         diagnostics.extend(report);
-        result.diagnostics = diagnostics
+        result.stopped = stopped;
+        result.spawn.diagnostics = diagnostics
             .into_iter()
             .map(|d| format!("subagent {id}: {d}"))
             .collect();

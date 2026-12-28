@@ -21,7 +21,7 @@ use arbitrate_tools::{
 };
 use arbitrate_tui::{
     model::{Mode, Startup},
-    ports::{AgentHandle, PredictionToken},
+    ports::{AgentHandle, GoalPanelProvider, PredictionToken},
 };
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -140,6 +140,89 @@ impl Fixture {
 
 async fn drain(mut events: mpsc::Receiver<arbitrate_agent::Event>) {
     while events.recv().await.is_some() {}
+}
+
+#[tokio::test]
+async fn review_branch_cancel_during_checkpoint_keeps_parent_writable_for_clear() {
+    let fixture = Fixture::new("branch-goal-cancel", None);
+    let (_source, signal) = CancelSource::new();
+    let runtime = fixture.runtime(fixture.new_storage(), &signal).await;
+    let (stop, switching) = CancelSource::new();
+    let host = SessionHost::new(
+        runtime,
+        fixture.template(),
+        Some(Arc::new(move |_| {
+            stop.cancel();
+            None
+        })),
+    );
+    let parent = host.startup().session_id;
+    host.set_goal(parent.clone(), "verify".into())
+        .await
+        .unwrap();
+    drain(host.prompt("verify", signal).unwrap()).await;
+    host.wait_idle().await;
+    assert!(matches!(host.switch("/branch", switching).await, Err(e) if e.contains("cancel")));
+    assert_eq!(host.startup().session_id, parent);
+    host.set_goal(parent.clone(), String::new()).await.unwrap();
+    assert!(host.shutdown().await.is_empty());
+    assert!(
+        fixture
+            .store()
+            .load(&parent)
+            .unwrap()
+            .session
+            .goal
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn compact_copies_a_persisted_goal_and_branch_starts_without_one() {
+    let fixture = Fixture::new("session-goal-compact", None);
+    let (_source, signal) = CancelSource::new();
+    let Storage::Create { store, mut session } = fixture.new_storage() else {
+        unreachable!();
+    };
+    let condition = "preserve the original goal condition";
+    session.goal = condition.into();
+    let parent = session.id.clone();
+    let writer = store.create(session).unwrap();
+    let runtime = fixture.runtime(Storage::Save(writer), &signal).await;
+    let host = SessionHost::new(runtime, fixture.template(), None);
+    assert_eq!(host.startup().resume_goal, condition);
+    drain(
+        host.prompt("fixture for compaction", signal.clone())
+            .unwrap(),
+    )
+    .await;
+    host.wait_idle().await;
+
+    let (compact, _) = host.switch("/compact", signal.clone()).await.unwrap();
+    assert_ne!(compact.session_id, parent);
+    assert_eq!(compact.resume_goal, condition);
+    assert_eq!(store.load(&parent).unwrap().session.goal, condition);
+    assert_eq!(
+        store.load(&compact.session_id).unwrap().session.goal,
+        condition
+    );
+
+    let (branch, _) = host.switch("/branch", signal).await.unwrap();
+    assert_ne!(branch.session_id, compact.session_id);
+    assert!(branch.resume_goal.is_empty());
+    assert!(
+        store
+            .load(&branch.session_id)
+            .unwrap()
+            .session
+            .goal
+            .is_empty()
+    );
+    assert_eq!(
+        store.load(&compact.session_id).unwrap().session.goal,
+        condition
+    );
+    assert!(host.shutdown().await.is_empty());
 }
 
 #[tokio::test]

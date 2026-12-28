@@ -63,9 +63,7 @@ fn pre_parse_stub_verbs_own_help() {
 
 #[test]
 fn positional_and_flag_stubs_exit_before_provider_lookup() {
-    for verb in ["acp", "goal", "autopilot"] {
-        assert_stub(&[verb, "-version"], verb);
-    }
+    assert_stub(&["acp", "-version"], "acp");
     for (arg, label) in [
         ("-rpc", "-rpc"),
         ("-benchmark=sample", "-benchmark"),

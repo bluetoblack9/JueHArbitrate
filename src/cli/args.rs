@@ -205,6 +205,7 @@ macro_rules! top_flags {
     ($($name:literal => $field:ident: $kind:ident = $default:expr, $help:literal;)*) => {
         #[derive(Clone, Debug)]
         pub struct Flags {
+            pub positional: Vec<String>,
             $(pub $field: top_flags!(@type $kind),)*
             explicit: BTreeSet<String>,
         }
@@ -214,6 +215,7 @@ macro_rules! top_flags {
                 let parser = FlagParser::parse(args, &[$(($name, FlagKind::$kind)),*])?;
                 Ok(Self {
                     $($field: top_flags!(@value parser, $name, $kind, $default),)*
+                    positional: parser.positional,
                     explicit: parser.values.into_keys().collect(),
                 })
             }

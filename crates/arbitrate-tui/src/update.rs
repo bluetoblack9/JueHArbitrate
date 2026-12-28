@@ -19,7 +19,10 @@ impl Model {
         vec![]
     }
     fn can_suggest(&self) -> bool {
-        !self.busy()
+        !self.goal.active()
+            && !self.goal.writing()
+            && !self.goal.switch_pending()
+            && !self.busy()
             && self.deferred.is_none()
             && self.editor.text().is_empty()
             && self.target() == Target::Chat
@@ -40,6 +43,7 @@ impl Model {
             Deferred::Command(text) => fx.push(Effect::Intent(Intent::Command(text))),
             Deferred::Quit => {
                 self.ui.clear_secret();
+                fx.extend(self.manual_goal_turn());
                 // A switch may commit just before it sees cancellation. Use the
                 // acknowledged session for the exit summary and resume command.
                 if let Some(id) = self.ui.switch_id() {
@@ -58,6 +62,7 @@ impl Model {
                 if self.busy() {
                     fx.push(Effect::Cancel)
                 }
+                fx.extend(self.stop_goal());
                 let mut new = Self::new(*s);
                 if self.start.interactive {
                     fx.extend(self.ui.transfer_globals(&mut new.ui))
@@ -71,13 +76,13 @@ impl Model {
             }
             Deferred::ProductSwitch {
                 mut start,
-                clear,
+                command,
                 warnings,
             } => {
                 if matches!(self.phase, Phase::Streaming) {
                     self.deferred = Some(Deferred::ProductSwitch {
                         start,
-                        clear,
+                        command,
                         warnings,
                     });
                     fx.push(Effect::Cancel);
@@ -103,7 +108,8 @@ impl Model {
                 new.width = self.width;
                 new.height = self.height;
                 new.show_reasoning = reasoning;
-                if clear {
+                fx.extend(self.transfer_goal(&mut new, command == "/compact"));
+                if command == "/clear" {
                     fx.push(Effect::Clear);
                 } else {
                     recall.set(String::new());
@@ -152,10 +158,17 @@ impl Model {
                 fx.push(Effect::Commit(Block::Error(err)));
             }
         }
+        if sync_failed || self.stream.failed {
+            fx.extend(self.stop_goal());
+        }
         if let Some(action) = self.deferred.take() {
             fx.extend(self.defer(action));
+            if !fx.iter().any(|effect| matches!(effect, Effect::Quit)) {
+                fx.extend(self.goal_idle(false));
+            }
             return fx;
         }
+        let mut judge = false;
         if sync_failed {
             if let Some(pending) = self.steer.take().or_else(|| self.queue.take()) {
                 self.queue = None;
@@ -175,6 +188,8 @@ impl Model {
             }
         } else if self.queue.is_some() || self.steer.is_some() {
             fx.extend(self.resume_queue());
+        } else if self.goal.active() {
+            judge = self.finished && !self.stream.failed;
         } else if self.finished
             && self.suggestible
             && !self.stream.failed
@@ -195,21 +210,29 @@ impl Model {
         }
 
         self.interrupted = false;
+        fx.extend(self.goal_idle(judge));
         fx
     }
     fn failure(&mut self, s: Submission, why: String) -> Vec<Effect> {
         self.phase = Phase::Idle;
         let mut fx = vec![Effect::Commit(Block::Error(why))];
+        fx.extend(self.stop_goal());
         fx.extend(self.ui.after_prepare.drain(..).map(Effect::Set));
         if self.editor.text().is_empty() && self.target() == Target::Chat {
             fx.extend(self.stop_capture());
             self.restore(s);
         }
+        fx.extend(self.goal_idle(false));
         fx.extend(self.resume_queue());
         fx
     }
-    fn resume_queue(&mut self) -> Vec<Effect> {
-        if self.busy() || self.target() != Target::Chat || self.deferred.is_some() {
+    pub(crate) fn resume_queue(&mut self) -> Vec<Effect> {
+        if self.busy()
+            || self.target() != Target::Chat
+            || self.deferred.is_some()
+            || self.goal.writing()
+            || self.ui.switch_id().is_some()
+        {
             return vec![];
         }
         let steering = self.steer.is_some();
@@ -288,7 +311,11 @@ impl Model {
             Msg::CommandDone(id, result) => return self.completed(id, result),
             Msg::Observed(result) => return vec![Effect::Commit(crate::observe::notice(result))],
             Msg::SettingChanged(setting, result) => return self.setting_changed(setting, result),
-            Msg::Start => return self.scan(),
+            Msg::Start => {
+                let mut effects = self.scan();
+                effects.extend(self.resume_goal());
+                return effects;
+            }
             Msg::Time(now, utc) => {
                 self.now = now;
                 self.start.status.unix_seconds = utc;
@@ -394,6 +421,9 @@ impl Model {
                     self.suggestion = p.value;
                 }
             }
+            Msg::GoalWritten(token, result) => return self.goal_written(token, result),
+            Msg::GoalJudged(token, verdict) => return self.goal_judged(token, verdict),
+            Msg::GoalSubmit(token, directive) => return self.submit_goal(token, directive),
             Msg::Idle(version) => return self.idle(version, None),
             Msg::IdleSynced(version, sync) => return self.idle(version, Some(sync)),
             Msg::Core(core) => match core {
@@ -464,6 +494,7 @@ impl AppModel for Model {
                 fx.extend(self.resume_queue());
             }
         }
+        self.update_goal_badge();
         fx
     }
     fn desired_height(&self, width: u16, max_height: u16) -> u16 {

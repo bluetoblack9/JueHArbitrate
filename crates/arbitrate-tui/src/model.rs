@@ -32,6 +32,10 @@ pub struct Startup {
     pub history: Vec<Message>,
     pub counts: Option<(usize, usize)>,
     pub resumed: bool,
+    /// Persisted condition for the initial resume handshake.
+    pub resume_goal: String,
+    /// The session's provider can judge completed goal work.
+    pub goal_available: bool,
     pub status: Status,
     pub usage: UsageSnapshot,
     pub cwd: PathBuf,
@@ -58,7 +62,7 @@ pub(crate) enum Deferred {
     Switch(Box<Startup>),
     ProductSwitch {
         start: Box<Startup>,
-        clear: bool,
+        command: &'static str,
         warnings: Vec<String>,
     },
     Quit,
@@ -71,6 +75,7 @@ pub(crate) struct PredictionState {
 }
 pub struct Model {
     pub(crate) ui: crate::interaction::Interaction,
+    pub(crate) goal: crate::goal::GoalState,
     pub start: Startup,
     pub editor: Editor,
     pub stream: Stream,
@@ -127,6 +132,7 @@ impl Model {
             .unwrap_or_else(|| Arc::new(KeyMap::new_default()));
         Self {
             ui: Default::default(),
+            goal: crate::goal::GoalState::new(start.resume_goal.clone()),
             start,
             editor: Editor::default(),
             stream,

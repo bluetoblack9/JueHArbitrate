@@ -32,6 +32,7 @@ pub mod statusbar;
 pub mod styles;
 pub mod summary;
 
+mod goal;
 mod interaction;
 mod key_handler;
 mod layout;

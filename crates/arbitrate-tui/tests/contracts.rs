@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use arbitrate_agent::Event;
 use arbitrate_agent::agent::SummaryError;
+use arbitrate_agent::goal::{TurnResult, Verdict};
 use arbitrate_core::types::{FilePart, ImagePart, Message, Usage};
 use arbitrate_tools::cancel::{CancelSignal, CancelSource};
 use arbitrate_tui::elm::{AppModel, CoreEffect, CoreMsg};
@@ -209,11 +210,17 @@ impl SubcommandRunner for MemorySubcommandRunner {
 
 struct StubGoal;
 impl GoalPanelProvider for StubGoal {
-    fn status_badge(&self) -> Option<String> {
-        Some("GOAL".into())
+    fn set_active(&self, _: bool) {}
+    fn set_goal(&self, _: String, _: String) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
     }
-    fn render_summary(&self) -> String {
-        "active goal".into()
+    fn judge(
+        &self,
+        _: String,
+        _: TurnResult,
+        _: CancelSignal,
+    ) -> BoxFuture<'_, Result<Verdict, String>> {
+        Box::pin(async { Ok(Verdict::default()) })
     }
 }
 
@@ -429,16 +436,12 @@ async fn ports_m4_slots_default_none_and_traits_are_object_safe() {
     assert_eq!(cap.stdout, "skill:list --json");
     assert!(cap.error.is_none());
 
-    // M4 placeholder traits via dyn.
-    assert_eq!(
-        opts.m4_slots
-            .goal
-            .as_ref()
-            .unwrap()
-            .status_badge()
-            .as_deref(),
-        Some("GOAL")
-    );
+    // M4 ports via dyn.
+    let goal = opts.m4_slots.goal.as_ref().unwrap();
+    goal.set_active(true);
+    goal.set_goal("session".into(), "fixture goal".into())
+        .await
+        .unwrap();
     let subagents = opts.m4_slots.subagents.as_ref().unwrap();
     assert_eq!(subagents.badge_counts(), (2, 1));
     assert_eq!(

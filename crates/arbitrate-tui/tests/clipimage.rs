@@ -26,6 +26,16 @@ fn command(root: &Path, mode: &str) -> Vec<OsString> {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        // macOS can spend minutes launching a freshly linked binary. Finish fixture
+        // setup before the timed clipboard operation, including cancellation probes.
+        #[cfg(target_os = "macos")]
+        assert!(
+            Command::new(&child)
+                .arg("empty-text")
+                .status()
+                .unwrap()
+                .success()
+        );
     }
     vec![child.into(), mode.into()]
 }

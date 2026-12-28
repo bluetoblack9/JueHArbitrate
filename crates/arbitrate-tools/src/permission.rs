@@ -572,6 +572,7 @@ struct PolicyState {
     pref: Preference,
     workflow: Workflow,
     cwd: PathBuf,
+    confine_writes: bool,
     approval_cb: Option<Arc<dyn ApprovalCallback>>,
     on_destructive: Option<DestructiveHook>,
     pre_approved: bool,
@@ -659,6 +660,7 @@ impl Policy {
                 pref,
                 workflow: Workflow::None,
                 cwd: abs,
+                confine_writes: false,
                 approval_cb: None,
                 on_destructive: None,
                 pre_approved: false,
@@ -673,6 +675,11 @@ impl Policy {
     pub fn reanchor(&self, cwd: impl AsRef<Path>) -> Result<(), PermissionError> {
         let abs = absolutize_cwd(cwd.as_ref())?;
         let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if guard.confine_writes && abs != guard.cwd {
+            return Err(PermissionError::denied(
+                "cannot change an unattended worktree boundary",
+            ));
+        }
         guard.cwd = abs;
         guard.generation = guard.generation.wrapping_add(1);
         guard.cwd_generation = guard.cwd_generation.wrapping_add(1);
@@ -831,9 +838,13 @@ impl Policy {
         cwd: impl AsRef<Path>,
         restriction: Restriction,
     ) -> Result<Self, PermissionError> {
-        let (parent_pref, parent_wf) = {
+        let (parent_pref, parent_wf, write_boundary) = {
             let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-            (guard.pref, guard.workflow)
+            (
+                guard.pref,
+                guard.workflow,
+                guard.confine_writes.then(|| guard.cwd.clone()),
+            )
         };
 
         let child_pref = restriction.pref.unwrap_or(parent_pref);
@@ -864,11 +875,20 @@ impl Policy {
         }
 
         let abs = absolutize_cwd(cwd.as_ref())?;
+        if write_boundary
+            .as_ref()
+            .is_some_and(|boundary| *boundary != abs)
+        {
+            return Err(PermissionError::denied(
+                "cannot change an unattended worktree boundary",
+            ));
+        }
         Ok(Self {
             state: RwLock::new(PolicyState {
                 pref: child_pref,
                 workflow: child_wf,
                 cwd: abs,
+                confine_writes: write_boundary.is_some(),
                 approval_cb: None,
                 on_destructive: None,
                 pre_approved: false,
@@ -877,6 +897,21 @@ impl Policy {
                 cwd_generation: 0,
             }),
         })
+    }
+
+    /// Gives an unattended child a fixed checkout and restricts file changes to it.
+    pub fn spawn_confined(
+        &self,
+        cwd: impl AsRef<Path>,
+        restriction: Restriction,
+    ) -> Result<Self, PermissionError> {
+        let mut child = self.spawn(cwd, restriction)?;
+        child
+            .state
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .confine_writes = true;
+        Ok(child)
     }
 
     /// Convenience wrapper for `self.spawn(self.cwd(), restriction)`.
@@ -1002,7 +1037,7 @@ impl Policy {
     /// Runs a short non-reentrant automatic effect while its workflow permits it.
     pub(crate) fn allow_automatic_effect<T>(&self, effect: impl FnOnce() -> T) -> Option<T> {
         let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
-        (guard.workflow != Workflow::PlanAnalyze).then(effect)
+        (guard.workflow != Workflow::PlanAnalyze && !guard.confine_writes).then(effect)
     }
 
     async fn issue_permit(
@@ -1380,6 +1415,11 @@ fn verify_file_change_scope(
     if state.workflow == Workflow::PlanAnalyze {
         return Err(PermissionError::denied(
             "plan mode: file changes are not allowed",
+        ));
+    }
+    if !target.within_cwd && state.confine_writes {
+        return Err(PermissionError::denied(
+            "file changes outside the unattended worktree are not allowed",
         ));
     }
     if !target.within_cwd && state.pref != Preference::Yolo {

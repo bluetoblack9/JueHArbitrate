@@ -64,6 +64,7 @@ pub struct Stream {
     pub started: Option<Duration>,
     pub failed: bool,
     pub last_message: Option<Message>,
+    pub(crate) goal_work: arbitrate_agent::goal::TurnResult,
     assistant: Segment,
     tools: Vec<Tool>,
     footer_committed: bool,
@@ -80,6 +81,7 @@ impl Default for Stream {
             started: None,
             failed: false,
             last_message: None,
+            goal_work: Default::default(),
             assistant: Segment::default(),
             tools: Vec::new(),
             footer_committed: false,
@@ -94,6 +96,7 @@ impl Stream {
         self.bytes = 0;
         self.failed = false;
         self.last_message = None;
+        self.goal_work = Default::default();
         self.assistant = Segment::default();
         self.tools.clear();
         self.footer_committed = false;
@@ -148,6 +151,9 @@ impl Stream {
             Event::MessageEnd { message } if message.role == "assistant" => {
                 self.stats.end_llm(now);
                 let blocks = self.finish_assistant(Some(&message), view.show_reasoning);
+                if !message.content.is_empty() {
+                    self.goal_work.text.clone_from(&message.content);
+                }
                 self.last_message = Some(message);
                 return blocks;
             }
@@ -243,6 +249,8 @@ impl Stream {
             Event::TurnEnd {
                 tool_calls, usage, ..
             } => {
+                self.goal_work.tool_calls = self.goal_work.tool_calls.saturating_add(tool_calls);
+                self.goal_work.tokens = self.goal_work.tokens.saturating_add(usage.total_tokens);
                 self.stats
                     .end_turn(now, tool_calls, usage.completion_tokens);
             }

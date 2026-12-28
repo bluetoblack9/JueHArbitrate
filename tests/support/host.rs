@@ -10,7 +10,7 @@ use arbitrate_llm::{
     transport::TransportClient,
 };
 use arbitrate_tools::cancel::CancelSource;
-use std::{env, process::Command, time::Duration};
+use std::{env, fs, io::Write, path::PathBuf, process::Command, time::Duration};
 
 pub fn command(root: &TempRoot, server: &MockHttp, args: &[&str]) -> Command {
     let mut cmd = crate::support::isolated_command(env::current_exe().unwrap());
@@ -53,6 +53,22 @@ fn dispatch() {
             .unwrap()
         });
         let host = Host {
+            notifier: env::var_os("TEST_NOTIFICATION").map(|path| {
+                let fail = env::var_os("TEST_NOTIFICATION_FAIL").is_some();
+                std::sync::Arc::new(move |notice: arbitrate_agent::Notification| {
+                    let mut log = fs::File::create_new(&path)
+                        .expect("notification callback must run exactly once per invocation");
+                    write!(log, "{}\n{}\n{}", notice.event, notice.title, notice.body).unwrap();
+                    Box::pin(async move {
+                        if fail {
+                            Err("fixture delivery failure".to_owned())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                        as std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+                }) as arbitrate::cli::headless::Notifier
+            }),
             terminal_script: env::var_os("TEST_TTY").map(|_| {
                 env::var("TEST_INPUT")
                     .unwrap_or_else(|_| "/exit".into())
@@ -70,7 +86,28 @@ fn dispatch() {
                 .map(|_| std::sync::Arc::new(HookChild) as std::sync::Arc<dyn ProcessExecutor>),
         };
         let (source, _) = CancelSource::new();
-        let code = run_with(flags, host, &source).await;
+        let run = run_with(flags, host, &source);
+        let code = if let Some(marker) = env::var_os("TEST_CANCEL_FILE") {
+            let marker = PathBuf::from(marker);
+            let wait_for_marker = async {
+                while !marker.try_exists().unwrap() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::pin!(run);
+            tokio::select! {
+                code = &mut run => code,
+                result = tokio::time::timeout(Duration::from_secs(30), wait_for_marker) => {
+                    result.expect("cancellation marker was never created");
+                    source.cancel();
+                    tokio::time::timeout(Duration::from_secs(10), &mut run)
+                        .await
+                        .expect("dispatcher did not finish after cancellation")
+                }
+            }
+        } else {
+            run.await
+        };
         if let Ok(model) = env::var("TEST_EXPECT_CACHED") {
             assert!(
                 Catalogue::new()

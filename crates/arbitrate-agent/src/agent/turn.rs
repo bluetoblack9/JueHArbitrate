@@ -110,6 +110,11 @@ impl Run {
     fn prepare_messages(&self, history: &[Message], frontier: Option<&Frontier>) -> Vec<Message> {
         let mut messages = history.to_vec();
         if self.cfg.suggest
+            && !self
+                .cfg
+                .sink
+                .as_ref()
+                .is_some_and(|sink| sink.goal_active())
             && let Some(f) = frontier
         {
             let mut view = history[..f.start].to_vec();
