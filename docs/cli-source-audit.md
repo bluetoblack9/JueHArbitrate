@@ -206,6 +206,10 @@ Shared: `resolveSession` 94-125 (`--session` > Latest; no-session error 109).
   condition/goal BEFORE the nil client (3557-3562, 3000-3008), but `buildProvider`
   (1114-1119) aborts earlier when no key exists at all; the client-nil messages fire only
   when a non-DeepSeek provider was configured (nil dsClient, nil error).
+  In [Rust](../src/cli/unattended.rs), `arbitrate goal run` and `arbitrate autopilot run`
+  use the first positional after global flags. Both validate the selected provider
+  before refreshing the catalogue. Autopilot additionally requires a saved session
+  and checks for a Git worktree before decomposition.
 - **J15 — keys check has no help path**: `-h` is ignored and a real check runs on the
   default file. Help exists only at group level.
 - **J16 — cron config `-h` vs `help`**: `-h` keeps sub="check" → cmdConfigCheck ErrHelp →

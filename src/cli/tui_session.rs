@@ -2,8 +2,9 @@
 use arbitrate_agent::{
     Event,
     agent::{AgentControl, SummaryError},
+    goal::{DeepSeekJudge, Judge, TurnResult, Verdict},
     plan_bridge::PlanBridge,
-    session::SessionRuntime,
+    session::{GoalHandle, SessionRuntime},
     sysprompt,
 };
 use arbitrate_core::types::{FilePart, ImagePart, Message, Usage};
@@ -14,7 +15,7 @@ use arbitrate_tools::{
 };
 use arbitrate_tui::{
     model::{Mode, Startup},
-    ports::{AgentHandle, BoxFuture, IdleSync, Prediction, PredictionToken},
+    ports::{AgentHandle, BoxFuture, GoalPanelProvider, IdleSync, Prediction, PredictionToken},
     statusbar::UsageSnapshot,
 };
 use std::sync::{Arc, Mutex, RwLock};
@@ -80,10 +81,13 @@ pub struct SessionHost {
     changes: Mutex<Changes>,
     last_sync_error: Mutex<Option<String>>,
     checkpoints: Option<CheckpointFactory>,
+    goal: GoalHandle,
+    judge: Option<DeepSeekJudge>,
 }
 fn snapshot(s: &SessionRuntime, mut start: Startup) -> Startup {
     start.session_id = s.id.clone();
     start.turn_version = s.turn_version();
+    start.resume_goal = s.goal();
     start.history = s.agent.messages();
     start.skills = s.skills();
     start.counts = Some(s.counts());
@@ -106,11 +110,14 @@ fn snapshot(s: &SessionRuntime, mut start: Startup) -> Startup {
 impl SessionHost {
     pub fn new(
         s: SessionRuntime,
-        template: Startup,
+        mut template: Startup,
         checkpoints: Option<CheckpointFactory>,
     ) -> Self {
         let control = s.agent.control();
         let bridge = s.bridge.clone();
+        let goal = s.goal_handle();
+        let judge = s.goal_judge();
+        template.goal_available = judge.is_some();
         let start = snapshot(&s, template);
         Self {
             state: Slot::new(Some(s)),
@@ -120,6 +127,8 @@ impl SessionHost {
             changes: Mutex::default(),
             last_sync_error: Mutex::default(),
             checkpoints,
+            goal,
+            judge,
         }
     }
     fn access<T>(
@@ -224,7 +233,11 @@ impl SessionHost {
                     .await?
                     .diagnostics
             }
-            "/branch" => s.fork_session(factory).await?.diagnostics,
+            "/branch" => {
+                s.fork_session_cancellable(&cancel, factory)
+                    .await?
+                    .diagnostics
+            }
             "/compact" => {
                 if s.agent.messages().len() <= 2 {
                     return Err("not enough conversation to compact".into());
@@ -265,6 +278,41 @@ impl SessionHost {
         warnings
     }
 }
+
+impl GoalPanelProvider for SessionHost {
+    fn set_active(&self, active: bool) {
+        self.goal.set_active(active);
+    }
+
+    fn set_goal(&self, session_id: String, condition: String) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            let slot = self.state.lock().await;
+            if slot.is_none() {
+                return Err("session closed".into());
+            }
+            self.goal.set(&session_id, condition).await?;
+            let persisted = slot
+                .as_ref()
+                .expect("goal update still owns the session slot")
+                .goal();
+            self.published.write().unwrap().resume_goal = persisted;
+            Ok(())
+        })
+    }
+
+    fn judge(
+        &self,
+        condition: String,
+        work: TurnResult,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<Verdict, String>> {
+        Box::pin(async move {
+            let judge = self.judge.as_ref().ok_or("judge unavailable")?;
+            judge.judge(&condition, &work, &cancel).await
+        })
+    }
+}
+
 impl AgentHandle for SessionHost {
     fn prompt(&self, text: &str, cancel: CancelSignal) -> Result<mpsc::Receiver<Event>, String> {
         self.prompt_files(text, vec![], vec![], cancel)

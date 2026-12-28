@@ -34,7 +34,7 @@ pub(crate) struct Interaction {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
-    Session(bool),
+    Session(&'static str),
     Memory,
     Skills,
     Preview,
@@ -447,7 +447,7 @@ impl Model {
 
     fn request(&mut self, request: Request) -> Vec<Effect> {
         let pending = match &request {
-            Request::Session(verb) => Pending::Session(*verb == "/clear"),
+            Request::Session(verb) => Pending::Session(verb),
             Request::DistillMemory => Pending::Memory,
             Request::DistillSkills { preview: false } => Pending::Skills,
             Request::DistillSkills { preview: true } => Pending::Preview,
@@ -509,6 +509,11 @@ impl Model {
             }
             (Pending::Skills, Err(e)) => blocks(self.ui.review.skill_done(Err(e))),
             (Pending::Save, Err(e)) => blocks(self.ui.review.saved(Err(e))),
+            (Pending::Session(_), Err(e)) => {
+                let mut effects = error(e);
+                effects.extend(self.goal_switch_failed());
+                effects
+            }
             (_, Err(e)) => error(e),
             (_, Ok(Response::Blocks(out))) => blocks(out),
             (_, Ok(Response::Review(crate::review::Outcome::Choices(choices)))) => {
@@ -528,10 +533,10 @@ impl Model {
             }
             (_, Ok(Response::Saved(path))) => blocks(self.ui.review.saved(Ok(path))),
             (_, Ok(Response::Submit(text))) => self.steer_text(text),
-            (Pending::Session(clear), Ok(Response::Switch(start, warnings))) => {
+            (Pending::Session(command), Ok(Response::Switch(start, warnings))) => {
                 self.defer(Deferred::ProductSwitch {
                     start,
-                    clear,
+                    command,
                     warnings,
                 })
             }
@@ -649,7 +654,13 @@ impl Model {
                 mode,
                 theme: self.theme(),
             }),
-            "/clear" | "/branch" | "/compact" => self.request(Request::Session(spec.name)),
+            "/clear" | "/branch" | "/compact" => {
+                if self.defer_goal_switch(spec.name) {
+                    vec![]
+                } else {
+                    self.request(Request::Session(spec.name))
+                }
+            }
             "/steer" if !args.is_empty() => self.steer_text(args.into()),
             "/steer" if self.steer.is_some() => notice("already steering"),
             "/steer" => match self.queue.take() {
@@ -700,7 +711,7 @@ impl Model {
                 }
                 Err(e) => error(e),
             },
-            "/goal" if args.is_empty() || args == "clear" => notice("no active goal"),
+            "/goal" => self.goal_command(args),
             "/worktrees" => self.request(Request::Worktrees),
             "/agents" => {
                 let mut show_all = false;
@@ -726,7 +737,6 @@ impl Model {
                 });
                 self.request(Request::Agents(query))
             }
-            "/goal" => notice(format!("{name} unavailable until M4")),
             "/upgrade" => {
                 if self.ui.jobs.values().any(|p| *p == Pending::Upgrade) {
                     return notice("upgrade already in progress");

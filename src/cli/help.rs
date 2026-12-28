@@ -34,8 +34,8 @@ Commands:
   keys         manage key bindings (planned)
   serve        run the remote control plane (planned)
   acp          run the Agent Client Protocol over stdio (planned)
-  goal         run an unattended agent loop (planned)
-  autopilot    orchestrate unattended agents (planned)
+  goal         run an unattended agent loop
+  autopilot    orchestrate unattended agents
 
 Flags:
 "

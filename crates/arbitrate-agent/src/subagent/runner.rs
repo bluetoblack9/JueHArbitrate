@@ -16,6 +16,7 @@ use arbitrate_tools::{
     callbacks::CostSink,
     lspclient,
     permission::{Preference, Workflow},
+    sandbox,
     spawner::RouteProvider,
     tools::{self, SessionOptions, SkillSetSlot, bash, propose, skill, skillinstall},
 };
@@ -59,6 +60,7 @@ pub(crate) struct Production {
     pub search: Option<Arc<arbitrate_deepseek::Client>>,
     pub fim_model: String,
     pub worktrees: Option<Arc<worktree::Manager>>,
+    pub autopilot: bool,
 }
 
 struct ChildSink {
@@ -86,8 +88,17 @@ impl propose::Sink for NoApproval {
 }
 
 impl Runner for Production {
+    fn autopilot_enabled(&self) -> bool {
+        self.autopilot
+    }
+
     fn run(self: Arc<Self>, job: Job) -> Pin<Box<dyn Future<Output = Outcome> + Send>> {
         Box::pin(async move {
+            if self.autopilot != job.autopilot {
+                return Outcome::error(
+                    "child job does not match the configured subagent lane".into(),
+                );
+            }
             if job.cancel.is_cancelled() {
                 return Outcome {
                     result: Err(Failure::Canceled),
@@ -101,6 +112,42 @@ impl Runner for Production {
             }
         })
     }
+}
+
+const AUTOPILOT_EXCLUDED: &[&str] = &[
+    "enter_worktree",
+    "exit_worktree",
+    "skill_fetch",
+    "skill_commit",
+    "memory_remember",
+    "memory_amend",
+    "memory_archive",
+    "memory_observe",
+];
+
+fn child_bash_options(
+    mut options: bash::BashOptions,
+    cwd: &std::path::Path,
+    autopilot: bool,
+) -> Result<bash::BashOptions, String> {
+    options.checkpoint = None;
+    if autopilot {
+        let path = cwd
+            .to_str()
+            .ok_or("unrepresentable worktree for the shell sandbox")?;
+        options.sandbox = Some(sandbox::Options {
+            writable_dirs: vec![path.to_owned()],
+            allow_network: !cfg!(target_os = "macos"),
+        });
+        let guard = crate::autopilot::guard::command_guard();
+        options.command_guard = Some(match options.command_guard.take() {
+            Some(previous) => {
+                Arc::new(move |command: &str| guard(command).or_else(|| previous(command)))
+            }
+            None => guard,
+        });
+    }
+    Ok(options)
 }
 
 impl Production {
@@ -132,6 +179,11 @@ impl Production {
     async fn execute(&self, job: Job) -> Result<Outcome, String> {
         let mut cfg = self.config(&job)?;
         let cwd = job.policy.cwd();
+        let bash = child_bash_options(self.bash.clone(), &cwd, job.autopilot)?;
+        let mut tool_names = job.template.tool_names.clone();
+        if job.autopilot {
+            tool_names.retain(|name| !AUTOPILOT_EXCLUDED.contains(&name.as_str()));
+        }
         let skills = self.skills.read().unwrap().clone();
         let header = Header {
             cwd: cwd.display().to_string(),
@@ -148,11 +200,7 @@ impl Production {
             },
         );
         let mut memory_options = self.memory.clone();
-        memory_options.auto_distill &= job
-            .template
-            .tool_names
-            .iter()
-            .any(|s| s == "memory_observe");
+        memory_options.auto_distill &= tool_names.iter().any(|s| s == "memory_observe");
         memory_options.observe_results = None;
         let memory = Arc::new(MemoryHook::new(memory_options));
         memory.register(&mut cfg.hooks);
@@ -209,10 +257,7 @@ impl Production {
             plan: bridge.plan.clone(),
             jobs: Arc::new(bgjob::Manager::new()),
             lsp: Arc::new(lspclient::Manager::new(&cwd)),
-            bash: bash::BashOptions {
-                checkpoint: None,
-                ..self.bash.clone()
-            },
+            bash,
             skills,
             skill_stats,
             skill_install: skillinstall::SkillInstallOptions {
@@ -228,14 +273,8 @@ impl Production {
         };
         let search = self.search.clone().map(|client| (client, cost));
         let tools = Arc::new(
-            tools::assemble_child(
-                &job.tools,
-                &job.template.tool_names,
-                deps,
-                self.options.clone(),
-                search,
-            )
-            .map_err(|e| e.to_string())?,
+            tools::assemble_child(&job.tools, &tool_names, deps, self.options.clone(), search)
+                .map_err(|e| e.to_string())?,
         );
         memory.set_recall_registered(tools.registry().contains("memory_recall"));
         if tools.registry().contains("memory_observe") {
@@ -259,6 +298,39 @@ impl Production {
             warnings,
             safe_to_clean,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn unattended_shell_uses_each_checkout_and_preserves_existing_guard() {
+        let options = bash::BashOptions {
+            env_passthrough: vec!["KEEP_THIS".into()],
+            command_guard: Some(Arc::new(|command| {
+                (command == "deny-me").then(|| "existing guard".into())
+            })),
+            ..Default::default()
+        };
+        for checkout in ["first", "second"] {
+            let child = child_bash_options(options.clone(), Path::new(checkout), true).unwrap();
+            assert_eq!(child.env_passthrough, ["KEEP_THIS"]);
+            let confinement = child.sandbox.unwrap();
+            assert_eq!(confinement.writable_dirs, [checkout]);
+            #[cfg(target_os = "macos")]
+            assert!(!confinement.allow_network);
+            #[cfg(target_os = "linux")]
+            assert!(confinement.allow_network);
+            let guard = child.command_guard.unwrap();
+            assert_eq!(guard("deny-me").as_deref(), Some("existing guard"));
+            assert!(guard("git push").is_some());
+        }
+        let ordinary = child_bash_options(options, Path::new("ordinary"), false).unwrap();
+        assert!(ordinary.sandbox.is_none());
+        assert!(ordinary.command_guard.unwrap()("git push").is_none());
     }
 }
 

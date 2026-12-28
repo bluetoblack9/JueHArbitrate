@@ -18,6 +18,10 @@ const OWNED: &str = "refs/arbitrate/worktrees/";
 const RESCUES: &str = "refs/arbitrate/discarded/";
 
 enum Scenario {
+    CancelBeforeAutopilotCommit(Arc<CancelSource>),
+    CancelAfterAutopilotCommit(Arc<CancelSource>),
+    FailAutopilotCommit,
+    FailAutopilotStat,
     FailPinCreate,
     CancelOnPinCreate(Arc<CancelSource>),
     RaceCheckoutBeforeAdd,
@@ -118,7 +122,26 @@ impl GitRunner for Scenario {
             if fail {
                 return Err("injected Git reference failure".into());
             }
+            let command = args.first().and_then(|arg| arg.to_str());
+            if matches!(self, Self::FailAutopilotCommit) && command == Some("commit") {
+                return Err("injected commit failure".into());
+            }
+            if matches!(self, Self::FailAutopilotStat)
+                && command == Some("show")
+                && args.iter().any(|argument| argument == "--numstat")
+            {
+                return Err("injected stat failure".into());
+            }
             let output = Git.run(cwd, args, index, stdin, cancel).await?;
+            match (self, command) {
+                (Self::CancelBeforeAutopilotCommit(source), Some("diff")) => source.cancel(),
+                (Self::CancelAfterAutopilotCommit(source), Some("commit")) => {
+                    assert!(output.status.success());
+                    source.cancel();
+                    return Err("injected interruption after ref update".into());
+                }
+                _ => {}
+            }
             if matches!(self, Self::AddFileAfterReset)
                 && output.status.success()
                 && (args.first().is_some_and(|argument| argument == "reset")
@@ -154,6 +177,294 @@ impl GitRunner for Scenario {
             Ok(transaction)
         })
     }
+}
+
+#[tokio::test]
+async fn autopilot_git_cancellation_before_and_after_ref_update() {
+    for after_commit in [false, true] {
+        let repo = fixture();
+        let state = repo.path.join("arbitrate-state");
+        let (source, cancel) = CancelSource::new();
+        let source = Arc::new(source);
+        let scenario = if after_commit {
+            Scenario::CancelAfterAutopilotCommit(source.clone())
+        } else {
+            Scenario::CancelBeforeAutopilotCommit(source.clone())
+        };
+        let creator = Arc::new(manager(&repo, &state, Some(scenario), false));
+        let ctx = ExecContext::new(Arc::new(Policy::new(&repo.path, Preference::Yolo).unwrap()));
+        let owner = IsolationWorktree::create(creator.clone(), &ctx)
+            .await
+            .unwrap();
+        let path = owner.path().to_owned();
+        let branch_ref = format!("refs/heads/{}", owner.branch());
+        let base = ref_value(&repo, &branch_ref);
+        std::fs::write(path.join("result"), "review me\n").unwrap();
+        let evidence = owner.commit("result", &cancel).await.unwrap();
+        assert!(cancel.is_cancelled());
+        let head = ref_value(&repo, &branch_ref);
+        if after_commit {
+            assert_ne!(head, base);
+            assert!(head.starts_with(&evidence.sha));
+            assert!(!evidence.sha.is_empty());
+            assert_eq!(
+                evidence.diagnostic.as_deref(),
+                Some("injected interruption after ref update")
+            );
+            assert_eq!(
+                (evidence.files, evidence.insertions, evidence.deletions),
+                (1, 1, 0)
+            );
+        } else {
+            assert_eq!(head, base);
+            assert!(evidence.sha.is_empty());
+        }
+        owner.release().unwrap();
+        assert!(creator.list().is_empty());
+        assert!(path.join("result").exists());
+        assert_eq!(
+            creator
+                .list_from_disk(&CancelSource::new().1)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn autopilot_parallel_creation_in_a_fresh_repository() {
+    let repo = fixture();
+    let creator = Arc::new(manager(
+        &repo,
+        &repo.path.join("arbitrate-state"),
+        None,
+        false,
+    ));
+    let mut jobs = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let creator = creator.clone();
+        jobs.spawn(async move {
+            let ctx = ExecContext::new(Arc::new(
+                Policy::new(&creator.project, Preference::Yolo).unwrap(),
+            ));
+            IsolationWorktree::create(creator, &ctx).await
+        });
+    }
+    let mut trees = Vec::new();
+    let mut errors = Vec::new();
+    while let Some(job) = jobs.join_next().await {
+        match job.unwrap() {
+            Ok(tree) => trees.push(tree),
+            Err(error) => errors.push(error),
+        }
+    }
+    assert_eq!(trees.len(), 8, "{errors:?}");
+    for tree in trees {
+        tree.release().unwrap();
+    }
+    assert_eq!(
+        creator
+            .list_from_disk(&CancelSource::new().1)
+            .await
+            .unwrap()
+            .len(),
+        8
+    );
+}
+
+#[tokio::test]
+async fn autopilot_commit_preserves_merge_state() {
+    for state in ["conflicted", "resolved", "quit"] {
+        let repo = fixture();
+        let creator = Arc::new(manager(
+            &repo,
+            &repo.path.join("arbitrate-state"),
+            None,
+            false,
+        ));
+        let ctx = ExecContext::new(Arc::new(Policy::new(&repo.path, Preference::Yolo).unwrap()));
+        let owner = IsolationWorktree::create(creator.clone(), &ctx)
+            .await
+            .unwrap();
+        let path = owner.path();
+        let (_, cancel) = CancelSource::new();
+
+        std::fs::write(repo.path.join("tracked"), b"other branch\n").unwrap();
+        repo.git(&["commit", "-qam", "other"]);
+        let other = repo.git(&["rev-parse", "HEAD"]);
+        std::fs::write(path.join("tracked"), b"isolated branch\n").unwrap();
+        creator
+            .run(path, &["commit", "-qam", "isolated"], &cancel)
+            .await
+            .unwrap();
+        let head = creator
+            .run(path, &["rev-parse", "HEAD"], &cancel)
+            .await
+            .unwrap();
+        let merge = creator
+            .git
+            .run(
+                path,
+                &["merge", "--no-edit", &other].map(OsString::from),
+                None,
+                b"",
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(merge.status.code(), Some(1), "{merge:?}");
+        assert!(
+            !creator
+                .run(path, &["ls-files", "--unmerged"], &cancel)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        if state == "resolved" {
+            std::fs::write(path.join("tracked"), b"resolved\n").unwrap();
+            creator
+                .run(path, &["add", "tracked"], &cancel)
+                .await
+                .unwrap();
+        } else if state == "quit" {
+            creator
+                .run(path, &["merge", "--quit"], &cancel)
+                .await
+                .unwrap();
+        }
+        let tracked = std::fs::read(path.join("tracked")).unwrap();
+        std::fs::write(path.join("pending"), b"keep unstaged\n").unwrap();
+        let index = creator
+            .run(path, &["ls-files", "--stage"], &cancel)
+            .await
+            .unwrap();
+
+        let result = owner.commit("pending conflict", &cancel).await;
+        assert_eq!(
+            creator
+                .run(path, &["rev-parse", "HEAD"], &cancel)
+                .await
+                .unwrap(),
+            head,
+            "{state}: {result:?}"
+        );
+        assert_eq!(
+            creator
+                .run(path, &["ls-files", "--stage"], &cancel)
+                .await
+                .unwrap(),
+            index,
+            "{state}"
+        );
+        assert_eq!(std::fs::read(path.join("tracked")).unwrap(), tracked);
+        assert_eq!(
+            std::fs::read(path.join("pending")).unwrap(),
+            b"keep unstaged\n"
+        );
+        if state != "quit" {
+            let merge_head = creator
+                .run(path, &["rev-parse", "--verify", "MERGE_HEAD"], &cancel)
+                .await
+                .unwrap();
+            assert_eq!(String::from_utf8(merge_head).unwrap().trim(), other);
+        }
+        let diagnostic = result.unwrap_err();
+        assert!(
+            diagnostic.to_ascii_lowercase().contains("merge"),
+            "{diagnostic}"
+        );
+        owner.release().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn autopilot_commit_failure_leaves_reviewable_checkout() {
+    let repo = fixture();
+    let state = repo.path.join("arbitrate-state");
+    let creator = Arc::new(manager(
+        &repo,
+        &state,
+        Some(Scenario::FailAutopilotCommit),
+        false,
+    ));
+    let ctx = ExecContext::new(Arc::new(Policy::new(&repo.path, Preference::Yolo).unwrap()));
+    let owner = IsolationWorktree::create(creator.clone(), &ctx)
+        .await
+        .unwrap();
+    let path = owner.path().to_owned();
+    std::fs::write(path.join("result"), "keep staged changes").unwrap();
+    let (_, cancel) = CancelSource::new();
+    let error = owner.commit("result", &cancel).await.unwrap_err();
+    assert!(error.contains("injected commit failure"), "{error}");
+    owner.release().unwrap();
+    assert!(creator.list().is_empty());
+    assert_eq!(creator.status(&path, &cancel).await.unwrap(), 1);
+    assert_eq!(
+        std::fs::read_to_string(path.join("result")).unwrap(),
+        "keep staged changes"
+    );
+}
+
+#[tokio::test]
+async fn autopilot_commit_skips_existing_commit_and_keeps_sha_when_stat_fails() {
+    let repo = fixture();
+    let state = repo.path.join("arbitrate-state");
+    let creator = Arc::new(manager(
+        &repo,
+        &state,
+        Some(Scenario::FailAutopilotStat),
+        false,
+    ));
+    let ctx = ExecContext::new(Arc::new(Policy::new(&repo.path, Preference::Yolo).unwrap()));
+    let owner = IsolationWorktree::create(creator.clone(), &ctx)
+        .await
+        .unwrap();
+    let path = owner.path();
+    let (_, cancel) = CancelSource::new();
+
+    std::fs::write(path.join("result"), "new file\n").unwrap();
+    let evidence = owner.commit("result", &cancel).await.unwrap();
+    assert!(!evidence.sha.is_empty());
+    assert_eq!(
+        evidence.diagnostic.as_deref(),
+        Some("injected stat failure")
+    );
+    assert_eq!(
+        (evidence.files, evidence.insertions, evidence.deletions),
+        (0, 0, 0)
+    );
+
+    std::fs::write(path.join("manual"), "separate local commit\n").unwrap();
+    creator
+        .run(path, &["add", "manual"], &cancel)
+        .await
+        .unwrap();
+    creator
+        .run(path, &["commit", "-qm", "made by child"], &cancel)
+        .await
+        .unwrap();
+    let head = creator
+        .run(path, &["rev-parse", "HEAD"], &cancel)
+        .await
+        .unwrap();
+    assert!(
+        owner
+            .commit("already committed", &cancel)
+            .await
+            .unwrap()
+            .sha
+            .is_empty()
+    );
+    assert_eq!(
+        creator
+            .run(path, &["rev-parse", "HEAD"], &cancel)
+            .await
+            .unwrap(),
+        head
+    );
+    owner.release().unwrap();
 }
 
 fn initial_time() -> SystemTime {

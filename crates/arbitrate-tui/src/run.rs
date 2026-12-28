@@ -135,7 +135,7 @@ fn collapse_one_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
-fn truncate_one_line(text: &str, max_scalars: usize) -> String {
+pub(crate) fn truncate_one_line(text: &str, max_scalars: usize) -> String {
     let flat = collapse_one_line(text);
     if flat.chars().count() <= max_scalars {
         return flat;
@@ -437,6 +437,7 @@ struct Jobs {
     prepare: Option<CancelSource>,
     capture: Option<CancelSource>,
     prediction: Option<CancelSource>,
+    goal_judge: Option<CancelSource>,
     scan: Option<Arc<AtomicBool>>,
     pending: VecDeque<Block>,
 }
@@ -456,7 +457,8 @@ impl Jobs {
         self.stop_scan();
         cancel(&mut self.capture);
         cancel(&mut self.prepare);
-        cancel(&mut self.prediction)
+        cancel(&mut self.prediction);
+        cancel(&mut self.goal_judge);
     }
     fn cancel_commands(&mut self) {
         for (_, source) in std::mem::take(&mut self.commands) {
@@ -675,6 +677,40 @@ impl Jobs {
                     )
                 });
             }
+            Effect::GoalActive(active) => {
+                if let Some(provider) = &rt.options.m4_slots.goal {
+                    provider.set_active(active);
+                }
+            }
+            Effect::GoalWrite(token, condition) => {
+                let provider = rt.options.m4_slots.goal.clone();
+                self.tasks.spawn(async move {
+                    let result = match provider {
+                        Some(provider) => {
+                            provider.set_goal(token.session_id.clone(), condition).await
+                        }
+                        None => Err("session goal storage unavailable".into()),
+                    };
+                    Msg::GoalWritten(token, result)
+                });
+            }
+            Effect::GoalJudge(token, condition, work) => {
+                cancel(&mut self.goal_judge);
+                let (source, signal) = cancel_signal.child();
+                self.goal_judge = Some(source);
+                let provider = rt.options.m4_slots.goal.clone();
+                self.tasks.spawn(async move {
+                    let verdict = match provider {
+                        Some(provider) => provider.judge(condition, work, signal).await,
+                        None => Err("judge unavailable".into()),
+                    };
+                    Msg::GoalJudged(token, verdict)
+                });
+            }
+            Effect::CancelGoalJudge => cancel(&mut self.goal_judge),
+            Effect::GoalSubmit(token, directive) => {
+                return Ok(Some(Msg::GoalSubmit(token, directive)));
+            }
         }
         Ok(None)
     }
@@ -780,6 +816,9 @@ pub async fn drive<B: Backend>(
             if let Msg::Failed(e) = msg {
                 return Err(io::Error::other(e));
             }
+            if matches!(msg, Msg::GoalJudged(..)) && channels.external_cancel.is_cancelled() {
+                continue;
+            }
             if let Msg::CommandDone(id, _) = &msg {
                 jobs.commands.remove(id);
             }
@@ -850,6 +889,8 @@ pub async fn drive<B: Backend>(
             if awaiting_ack
                 && jobs.commands.is_empty()
                 && model.deferred.is_none()
+                && !model.goal.writing()
+                && !model.goal.judging()
                 && (!model.busy() || model.ui.modals.target().is_some())
                 && let Some(tx) = &rt.input_ack
             {
@@ -885,7 +926,23 @@ pub async fn drive<B: Backend>(
         },
     )
     .await;
-    while jobs.tasks.join_next().await.is_some() {}
+    while let Some(done) = jobs.tasks.join_next().await {
+        if let Ok(Msg::GoalWritten(token, Err(err))) = done {
+            jobs.pending
+                .push_back(model.goal.shutdown_write_error(&token, &err));
+        }
+    }
+    if let Some(provider) = &rt.options.m4_slots.goal {
+        if let Some(condition) = model.goal.shutdown_condition()
+            && let Err(err) = provider
+                .set_goal(model.start.session_id.clone(), condition.into())
+                .await
+        {
+            jobs.pending
+                .push_back(crate::goal::goal_write_error(condition.is_empty(), &err));
+        }
+        provider.set_active(false);
+    }
     if let Some(usage) = rt.host.usage() {
         model.update(Msg::Usage(usage));
     }

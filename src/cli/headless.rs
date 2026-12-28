@@ -1,3 +1,4 @@
+use super::unattended::{self, Command};
 use super::{
     args::Flags,
     catalog::Refresh,
@@ -68,9 +69,18 @@ impl CheckpointSink for Warnings {
     }
 }
 
+pub type Notifier = Arc<
+    dyn Fn(
+            arbitrate_agent::Notification,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Overrides for embedded hosts. Production uses the selected provider's endpoint.
 #[derive(Default)]
 pub struct Host {
+    pub notifier: Option<Notifier>,
     /// Embedded terminal input. The executable always uses the native terminal.
     pub terminal_script: Option<Vec<String>>,
     pub endpoint: Option<reqwest::Url>,
@@ -210,13 +220,17 @@ pub async fn run_with(flags: Flags, host: Host, source: &CancelSource) -> i32 {
         Ok(b) => b,
         Err(e) => return super::fail(e),
     };
+    let request = match unattended::Request::validate(&flags, &built.lane, cancel).await {
+        Ok(request) => request,
+        Err(error) => return super::fail(error),
+    };
     let refresh = Refresh::start(
         &paths,
         built.catalog_key.clone(),
         !flags.no_save,
         host.catalog.clone(),
     );
-    let result = execute(flags, tty, &paths, cfg, built, source, host).await;
+    let result = execute(flags, tty, &paths, cfg, (built, request), source, host).await;
     if let Some(task) = refresh {
         task.finish().await;
     }
@@ -387,24 +401,26 @@ async fn execute(
     tty: bool,
     paths: &Paths,
     cfg: Config,
-    built: BuiltProvider,
+    (built, request): (BuiltProvider, Option<unattended::Request>),
     source: &CancelSource,
     host: Host,
 ) -> Result<i32, String> {
     let cancel = &source.signal();
     let interactive = !super::uses_headless(&flags, tty);
-    if flags.prompt.is_empty() && !tty {
+    if request.is_none() && flags.prompt.is_empty() && !tty {
         flags.prompt = trust::input(cancel, false).map_err(describe)?
     }
-    if !interactive && flags.prompt.is_empty() {
+    if request.is_none() && !interactive && flags.prompt.is_empty() {
         return Err("empty prompt (pass -p or pipe text on stdin)".into());
     }
     let cwd =
         canonical_project_root(&std::env::current_dir().map_err(describe)?).map_err(describe)?;
     let explicit_plan = flags.plan;
     let (storage, effort) = storage(&mut flags, built.model, &cwd)?;
-    let suggest =
-        !flags.no_suggest && cfg.suggest_reply_enabled() && matches!(built.lane, Lane::DeepSeek(_));
+    let suggest = request.is_none()
+        && !flags.no_suggest
+        && cfg.suggest_reply_enabled()
+        && matches!(built.lane, Lane::DeepSeek(_));
     let mut config = AgentConfig::new(built.lane, &flags.model);
     config.effort = effort;
     config.suggest = suggest;
@@ -412,7 +428,7 @@ async fn execute(
     config.max_tokens = flags.max_tokens;
     config.auto_continue = flags.auto_continue;
     config.safety_level = cfg.safety_check_level().into();
-    let pref = if flags.yolo {
+    let pref = if request.is_some() || flags.yolo {
         Preference::Yolo
     } else if interactive {
         Preference::Ask
@@ -428,6 +444,21 @@ async fn execute(
         pref,
         &format_rfc3339_utc(unix_now_secs())[..10],
     )?;
+    if let Some(request) = &request {
+        builder.persisted_yolo = Some(flags.yolo);
+        match request.command {
+            Command::Goal => {
+                builder.parent_command_guard =
+                    Some(arbitrate_agent::autopilot::guard::command_guard())
+            }
+            Command::Autopilot => {
+                builder.autopilot = true;
+                builder.max_subagents = builder
+                    .max_subagents
+                    .max(arbitrate_agent::autopilot::DEFAULT_MAX_CONCURRENT);
+            }
+        }
+    }
     if flags.plan {
         builder.policy.set_workflow(Workflow::PlanAnalyze)
     }
@@ -445,7 +476,7 @@ async fn execute(
         );
     }
     builder.options.whitelist = &flags.tools;
-    if tty && !flags.json && !flags.no_save {
+    if request.is_none() && tty && !flags.json && !flags.no_save {
         builder.approve = Some(&mut approve)
     }
     attach_context(&mut builder, &cwd, &flags, &cfg);
@@ -515,14 +546,20 @@ async fn execute(
             Err(err) => eprintln!("subagent: notice recover: {err}"),
         }
     }
-    if cancel.is_cancelled() {
+    if cancel.is_cancelled() || request.is_some() {
+        let result = match request {
+            Some(request) if !cancel.is_cancelled() => {
+                request.run(&runtime, cancel, host.notifier).await
+            }
+            _ => Err("session start cancelled".into()),
+        };
         for warning in runtime.shutdown().await {
             eprintln!("{warning}");
         }
         for warning in warnings.0.lock().unwrap().drain(..) {
             eprintln!("{warning}");
         }
-        return Err("session start cancelled".into());
+        return result.map(|()| 0);
     }
     if let Some(channels) = channels {
         let options = super::tui_host::Options {

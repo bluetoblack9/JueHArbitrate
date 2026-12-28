@@ -43,7 +43,10 @@ use std::{
     collections::BTreeSet,
     fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// A new managed session, an existing locked writer, or in-memory history.
@@ -101,6 +104,11 @@ pub struct SessionBuilder<'a> {
     pub explicit_plan: bool,
     pub routes: crate::subagent::Routes,
     pub max_subagents: usize,
+    /// Restrict descendants to their assigned worktree.
+    pub autopilot: bool,
+    /// Keep transient unattended permissions out of saved sessions.
+    pub persisted_yolo: Option<bool>,
+    pub parent_command_guard: Option<bash::CommandGuard>,
     pub on_subagent_diagnostic: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_subagent_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -192,7 +200,71 @@ pub struct SessionRuntime {
     warnings: Arc<Mutex<Vec<String>>>,
     ledger: Arc<Ledger>,
 }
+/// A detached handle lets the UI serialize header writes without blocking rendering.
+#[derive(Clone)]
+pub struct GoalHandle(Arc<Ledger>);
+
+impl GoalHandle {
+    /// A condition can remain on disk even when no judge is available.
+    pub fn set_active(&self, active: bool) {
+        self.0.goal_active.store(active, Ordering::Release);
+    }
+
+    pub async fn set(&self, session_id: &str, condition: String) -> Result<(), String> {
+        let ledger = self.0.clone();
+        let id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut state = ledger.state.lock().unwrap();
+            if state.session_id.as_ref() != Some(&id) {
+                return Err("goal: session changed or closed".into());
+            }
+            if state.failed {
+                return Err("session must be reopened after a failed commit".into());
+            }
+            if let Some(writer) = &mut state.writer {
+                let session = writer.session();
+                if session.committed_message_count != session.messages.len() {
+                    return Err("goal: session has uncommitted messages".into());
+                }
+                let previous = session.goal.clone();
+                writer.update_metadata(|m| m.goal.clone_from(&condition));
+                if let Err(error) = writer.save_atomic_at((ledger.clock)()) {
+                    writer.update_metadata(|m| *m.goal = previous);
+                    return Err(error.to_string());
+                }
+            }
+            *ledger.goal.write().unwrap() = condition;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("goal save task failed: {e}"))?
+    }
+}
+
+impl SessionRuntime {
+    pub fn goal(&self) -> String {
+        self.ledger.goal.read().unwrap().clone()
+    }
+
+    pub fn goal_handle(&self) -> GoalHandle {
+        GoalHandle(self.ledger.clone())
+    }
+
+    pub fn goal_judge(&self) -> Option<crate::goal::DeepSeekJudge> {
+        match &self.agent.cfg.lane {
+            Lane::DeepSeek(client) => Some(crate::goal::DeepSeekJudge::new(
+                client.clone(),
+                self.agent.model().to_owned(),
+            )),
+            Lane::Provider(_) => None,
+        }
+    }
+}
+
 struct Ledger {
+    goal: RwLock<String>,
+    goal_active: AtomicBool,
+    persisted_yolo: Option<bool>,
     state: Mutex<CommitState>,
     tracker: Arc<Tracker>,
     clock: tools::memorytool::ClockFn,
@@ -207,12 +279,17 @@ impl Ledger {
     }
 }
 struct CommitState {
+    session_id: Option<String>,
     writer: Option<SessionWriter>,
     turns: usize,
     calls: usize,
     failed: bool,
 }
 impl TurnSink for Ledger {
+    fn goal_active(&self) -> bool {
+        self.goal_active.load(Ordering::Acquire)
+    }
+
     fn commit(&self, turn: Turn) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         if state.failed {
@@ -238,7 +315,7 @@ impl TurnSink for Ledger {
                 *m.usage = usage;
                 *m.cumulative_cost_usd = cost;
                 *m.plan = turn.plan;
-                *m.yolo = turn.yolo;
+                *m.yolo = self.persisted_yolo.unwrap_or(turn.yolo);
             });
             w.save_atomic_at(now).map_err(|e| e.to_string())?;
         }
@@ -307,6 +384,9 @@ impl<'a> SessionBuilder<'a> {
             explicit_plan: false,
             routes: Default::default(),
             max_subagents: 3,
+            autopilot: false,
+            persisted_yolo: None,
+            parent_command_guard: None,
             on_subagent_diagnostic: None,
             on_subagent_wake: None,
         })
@@ -344,6 +424,10 @@ impl<'a> SessionBuilder<'a> {
             .as_ref()
             .map(SessionWriter::session)
             .or(history.as_ref());
+        let initial_goal = prior
+            .or_else(|| create.as_ref().map(|(_, s)| s))
+            .map(|s| s.goal.clone())
+            .unwrap_or_default();
         let id = match (&writer, &create) {
             (Some(writer), _) => writer.id().to_owned(),
             (_, Some((_, session))) => session.id.clone(),
@@ -487,6 +571,7 @@ impl<'a> SessionBuilder<'a> {
                 on_wake,
             };
             let runner = crate::subagent::Production {
+                autopilot: self.autopilot,
                 live: live.clone(),
                 routes: self.routes,
                 max_turns: cfg.max_turns,
@@ -581,6 +666,9 @@ impl<'a> SessionBuilder<'a> {
             _ => (None, None),
         };
         let settings = cfg.think_settings.clone();
+        if let Some(guard) = self.parent_command_guard {
+            self.bash.command_guard = Some(guard);
+        }
         let path_dirs = self.bash.path_dirs.clone();
         let wrapped_skill_stats = self.skill_stats.clone().map(|(writer, inner_env)| {
             let sid = active_id.clone();
@@ -705,7 +793,11 @@ impl<'a> SessionBuilder<'a> {
             });
         }
         let ledger = Arc::new(Ledger {
+            goal: RwLock::new(initial_goal),
+            goal_active: AtomicBool::new(false),
+            persisted_yolo: self.persisted_yolo,
             state: Mutex::new(CommitState {
+                session_id: Some(id.clone()),
                 writer,
                 turns: 0,
                 calls: 0,
@@ -873,7 +965,7 @@ impl SessionRuntime {
 
     /// Captures a lock-free snapshot and detached [`Predictor`] for background next-turn suggestions.
     pub fn history_snapshot(&self) -> Result<Option<PredictionSnapshot>, String> {
-        if self.ledger.is_failed() {
+        if self.ledger.goal_active() || self.ledger.is_failed() {
             return Ok(None);
         }
         let Some(prep) = self.agent.prepare_prediction()? else {
@@ -898,7 +990,7 @@ impl SessionRuntime {
         prediction: &str,
         cancel: &CancelSignal,
     ) -> Result<bool, String> {
-        if cancel.is_cancelled() || prediction.trim().is_empty() {
+        if self.ledger.goal_active() || cancel.is_cancelled() || prediction.trim().is_empty() {
             return Ok(false);
         }
         if self.agent.is_active() {
@@ -1053,7 +1145,7 @@ impl SessionRuntime {
             model: model.clone(),
             yolo: self.policy.pref() == Preference::Yolo,
             plan: self.policy.workflow() != Workflow::None,
-            goal: String::new(),
+            goal: self.goal(),
             cwd: self.cwd.display().to_string(),
             system_prompt: self.agent.cfg.system_prompt.clone(),
             turns: 0,
@@ -1107,6 +1199,21 @@ impl SessionRuntime {
         &mut self,
         make_checkpoint: impl FnOnce(&str) -> Option<Arc<CheckpointManager>>,
     ) -> Result<ForkOutcome, String> {
+        let (_source, cancel) = arbitrate_tools::cancel::CancelSource::new();
+        self.fork_session_cancellable(&cancel, make_checkpoint)
+            .await
+    }
+
+    /// Accept cancellation up to the admission of the child publication, just
+    /// like compaction. After publication the caller must consume the new ID.
+    pub async fn fork_session_cancellable(
+        &mut self,
+        cancel: &CancelSignal,
+        make_checkpoint: impl FnOnce(&str) -> Option<Arc<CheckpointManager>>,
+    ) -> Result<ForkOutcome, String> {
+        if cancel.is_cancelled() {
+            return Err("branch cancelled".into());
+        }
         self.ensure_switch_ready()?;
         if !self.is_saving() {
             return Err("/branch is unavailable when --no-save is active".into());
@@ -1114,6 +1221,9 @@ impl SessionRuntime {
         // Wait for any managed tool tasks (e.g., abandoned subagents) before reading
         // tracker totals or swapping active session/checkpoint state.
         self.tools.wait_tasks_idle().await;
+        if cancel.is_cancelled() {
+            return Err("branch cancelled".into());
+        }
         let store = self
             .store
             .clone()
@@ -1157,11 +1267,17 @@ impl SessionRuntime {
         let next_cp = make_checkpoint(&child_id);
         self.validate_checkpoint_target(&child_id, next_cp.as_ref())?;
 
-        let child_writer =
-            tokio::task::spawn_blocking(move || store.create_committed_at(child, now))
-                .await
-                .map_err(|e| format!("fork child publish task failed: {e}"))?
-                .map_err(|e| e.to_string())?;
+        let cancel = cancel.clone();
+        let child_writer = tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err("branch cancelled".into());
+            }
+            store
+                .create_committed_at(child, now)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("fork child publish task failed: {e}"))??;
 
         // Point of no return: retain full conversation history & shared tracker totals,
         // bump turn version so parent-session predictions cannot commit onto child.
@@ -1436,7 +1552,10 @@ impl SessionRuntime {
         let model = self.agent.model().to_owned();
         let effort = self.agent.effort().to_owned();
         let plan_flag = self.policy.workflow() != Workflow::None;
-        let yolo_flag = self.policy.pref() == Preference::Yolo;
+        let yolo_flag = self
+            .ledger
+            .persisted_yolo
+            .unwrap_or(self.policy.pref() == Preference::Yolo);
         let system_prompt = self.agent.cfg.system_prompt.clone();
         tokio::task::spawn_blocking(move || {
             let mut state = ledger.state.lock().unwrap();
@@ -1496,6 +1615,11 @@ impl SessionRuntime {
     ) -> Option<SessionWriter> {
         let mut state = self.ledger.state.lock().unwrap();
         let old_writer = state.writer.take();
+        state.session_id = Some(new_id.clone());
+        *self.ledger.goal.write().unwrap() = new_writer
+            .as_ref()
+            .map(|writer| writer.session().goal.clone())
+            .unwrap_or_default();
         state.writer = new_writer;
         state.turns = 0;
         state.calls = 0;
@@ -1570,7 +1694,9 @@ impl SessionRuntime {
         }
         // Deterministically release the session writer lock before returning even if
         // another thread is still dropping an Arc<Ledger> clone from Run::drop.
-        drop(self.ledger.state.lock().unwrap().writer.take());
+        let mut state = self.ledger.state.lock().unwrap();
+        state.session_id = None;
+        drop(state.writer.take());
         warnings
     }
 }

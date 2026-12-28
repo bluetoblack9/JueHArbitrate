@@ -42,6 +42,9 @@ pub struct Turn {
     pub tool_calls: usize,
 }
 pub trait TurnSink: Send + Sync {
+    fn goal_active(&self) -> bool {
+        false
+    }
     /// Preserve transport deadlines separately from the user-facing error string.
     fn timed_out(&self) {}
     fn commit(&self, turn: Turn) -> Result<(), String>;

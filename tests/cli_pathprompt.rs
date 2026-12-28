@@ -459,6 +459,16 @@ async fn no_save_probes_and_captures_without_changing_protected_trees() {
         String::from_utf8_lossy(&output.stderr)
     );
 
+    // Keep macOS first launch of the fresh fixture outside the clipboard deadline.
+    #[cfg(target_os = "macos")]
+    assert!(
+        std::process::Command::new(&executable)
+            .arg("empty-text")
+            .status()
+            .unwrap()
+            .success()
+    );
+
     let expired = br#"{"schema_version":1,"channel_owner":"demo","channel_repo":"app","checked_at":1,"latest_tag":"v1.1.0"}"#;
     let obsolete = br#"{"schema_version":1,"channel_owner":"demo","channel_repo":"app","checked_at":"2099-01-01T00:00:00Z","latest_tag":"v9.9.9"}"#;
     for cache_fixture in [None, Some(expired.as_slice()), Some(obsolete.as_slice())] {

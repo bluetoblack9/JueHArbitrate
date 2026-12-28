@@ -3,6 +3,16 @@
 pub const TOOL_ERROR_PREFIX: &str = "tool error: ";
 
 pub mod agent;
+pub mod autopilot;
+pub mod goal;
+
+/// A completed run, ready for best-effort delivery by the host.
+#[derive(Debug, Clone)]
+pub struct Notification {
+    pub event: String,
+    pub title: String,
+    pub body: String,
+}
 pub mod events;
 pub mod plan_bridge;
 pub mod session;

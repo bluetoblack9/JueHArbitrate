@@ -1440,3 +1440,17 @@ fn create_committed_at_publishes_full_child_allows_immediate_append_and_guards_l
     ));
     assert_eq!(std::fs::read(&jsonl_path).unwrap(), committed_bytes);
 }
+
+#[test]
+fn goal_header_roundtrip() {
+    let root = TempRoot::new("goal-header");
+    let path = root.path.join("session.jsonl");
+    let mut session = Session::new("model", "", "", false, false).unwrap();
+    for condition in ["", "目标\nsecond line", ""] {
+        session.goal = condition.to_owned();
+        save_to(&path, &mut session).unwrap();
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(bytes.contains("\"goal\""), !condition.is_empty());
+        assert_eq!(load_from(&path).unwrap().session.goal, condition);
+    }
+}
