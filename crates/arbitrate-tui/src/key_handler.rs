@@ -161,7 +161,8 @@ impl Model {
             if action == Action::Interrupt {
                 fx.extend(self.defer(Deferred::Quit));
             } else if action == Action::Cancel {
-                fx.push(Effect::CancelCommand(id))
+                fx.push(Effect::CancelCommand(id));
+                fx.extend(self.cancel_goal());
             }
             return fx;
         }
@@ -321,6 +322,14 @@ impl Model {
 
     pub(crate) fn send_or_queue(&mut self, submission: Submission, steer: bool) -> Vec<Effect> {
         let mut fx = vec![];
+        if !self.busy() && self.goal.writing() {
+            if steer {
+                self.steer = Some(submission);
+            } else {
+                self.queue = Some(submission);
+            }
+            return fx;
+        }
         if self.busy() {
             if steer {
                 self.steer = Some(submission);
@@ -336,6 +345,7 @@ impl Model {
                 self.queue = Some(submission)
             }
         } else {
+            fx.extend(self.manual_goal_turn());
             fx.extend(self.defer(Deferred::Send(submission)))
         }
         fx
@@ -366,6 +376,15 @@ impl Model {
             }
         }
         if !self.busy() {
+            if self.goal.writing() {
+                self.steer = None;
+                if let Some(s) = self.queue.take()
+                    && self.editor.text().is_empty()
+                {
+                    self.restore(s);
+                }
+            }
+            fx.extend(self.cancel_goal());
             return fx;
         }
         fx.extend([Effect::Revoke, Effect::Cancel]);
@@ -383,6 +402,7 @@ impl Model {
             Phase::Streaming => self.interrupted = true,
             _ => {}
         }
+        fx.extend(self.cancel_goal());
         fx
     }
 }

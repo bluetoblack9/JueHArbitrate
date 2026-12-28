@@ -14,6 +14,7 @@ mod tui_distill;
 mod tui_host;
 mod tui_review;
 pub mod tui_session;
+mod unattended;
 pub mod upgrade;
 
 use arbitrate_state::{atomic::format_rfc3339_utc, session::Store};
@@ -118,9 +119,7 @@ fn flag_route(flags: &Flags) -> FlagRoute {
 }
 
 fn positional_entry(args: &[String]) -> Option<&str> {
-    args.first()
-        .map(String::as_str)
-        .filter(|arg| matches!(*arg, "acp" | "goal" | "autopilot"))
+    args.first().map(String::as_str).filter(|arg| *arg == "acp")
 }
 
 /// Reports whether the invocation will enter the interactive TUI.
@@ -190,6 +189,8 @@ fn dispatch(args: &[String]) -> Dispatch<'_> {
         route @ (FlagRoute::Stub(_) | FlagRoute::Run) => {
             if let Some(verb) = positional_entry(args) {
                 stub(verb)
+            } else if unattended::Command::from_flags(&flags).is_some() {
+                return Dispatch::Headless(flags);
             } else if let FlagRoute::Stub(verb) = route {
                 stub(verb)
             } else {
@@ -201,7 +202,10 @@ fn dispatch(args: &[String]) -> Dispatch<'_> {
 }
 
 pub(super) fn uses_headless(flags: &Flags, stdin_is_terminal: bool) -> bool {
-    flags.json || !flags.prompt.is_empty() || !stdin_is_terminal
+    unattended::Command::from_flags(flags).is_some()
+        || flags.json
+        || !flags.prompt.is_empty()
+        || !stdin_is_terminal
 }
 
 fn fail(error: impl std::fmt::Display) -> i32 {

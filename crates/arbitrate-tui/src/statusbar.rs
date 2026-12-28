@@ -63,6 +63,10 @@ const LOW: u8 = 3;
 type Segment = (Span<'static>, u8);
 
 impl Status {
+    pub(crate) fn set_goal_turns(&mut self, turns: Option<(usize, usize)>) {
+        self.goal = turns.map(|(completed, maximum)| format!("🎯 goal {completed}/{maximum}"));
+    }
+
     pub fn render(
         &self,
         width: u16,

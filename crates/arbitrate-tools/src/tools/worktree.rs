@@ -15,7 +15,7 @@ use crate::{
     cancel::{CancelSource, ExecContext},
     permission::{Action, Display, Kind, PermissionError, Workflow},
     registry::{PlanAnalyzeDecision, Tool, ToolError, ToolFuture, missing_field, unmarshal_strict},
-    worktree::{Cleanup, Manager, Worktree},
+    worktree::{Cleanup, CommitEvidence, Manager, Worktree},
 };
 
 pub(crate) const ENTER: &str = "enter_worktree";
@@ -113,6 +113,22 @@ impl IsolationWorktree {
         self.manager
             .settle_isolation(&self.tree.path, &self.owner, &signal)
             .await
+    }
+
+    /// Collects commit evidence using this checkout's current owner lease.
+    pub async fn commit(
+        &self,
+        title: &str,
+        cancel: &crate::cancel::CancelSignal,
+    ) -> Result<CommitEvidence, String> {
+        self.manager
+            .commit_isolation(&self.tree, &self.owner, title, cancel)
+            .await
+    }
+
+    /// Releases the active checkout lease and leaves the checkout registered for review.
+    pub fn release(self) -> Result<(), String> {
+        self.manager.release_isolation(&self.tree, &self.owner)
     }
 }
 

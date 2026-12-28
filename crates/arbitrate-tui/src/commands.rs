@@ -82,7 +82,7 @@ pub(crate) const ALL: &[Command] = &[
     command(
         "/goal",
         "/goal [<condition>|clear]",
-        "Show goal status. Goal execution is planned for M4.",
+        "Start a goal, show its progress, or clear it.",
     ),
     Command {
         picker: Some("review"),

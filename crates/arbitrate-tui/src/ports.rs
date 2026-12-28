@@ -167,10 +167,16 @@ pub trait SubcommandRunner: Send + Sync {
     ) -> BoxFuture<'a, CapturedOutput>;
 }
 
-/// M4 placeholder for `/goal` status and control.
+/// Persistence and detached model requests for the interactive goal loop.
 pub trait GoalPanelProvider: Send + Sync {
-    fn status_badge(&self) -> Option<String>;
-    fn render_summary(&self) -> String;
+    fn set_active(&self, active: bool);
+    fn set_goal(&self, session_id: String, condition: String) -> BoxFuture<'_, Result<(), String>>;
+    fn judge(
+        &self,
+        condition: String,
+        work: arbitrate_agent::goal::TurnResult,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<arbitrate_agent::goal::Verdict, String>>;
 }
 
 /// Requested view for the interactive `/agents` command.

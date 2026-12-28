@@ -1,4 +1,5 @@
 //! Git worktrees owned by the current Arbitrate project.
+mod autopilot;
 mod cleanup;
 mod gc;
 mod git;
@@ -25,6 +26,8 @@ use std::{
     sync::{Arc, Mutex},
     time::SystemTime,
 };
+
+pub use autopilot::{CommitEvidence, is_git_worktree};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
@@ -60,6 +63,9 @@ pub struct Manager {
     root: PathBuf,
     home: PathBuf,
     active: Mutex<BTreeMap<String, Arc<Active>>>,
+    // Git scans sibling registrations during add and list. A concurrent add
+    // may expose its new admin directory before it has written commondir.
+    registrations: tokio::sync::RwLock<()>,
     warnings: Mutex<Vec<String>>,
     git: Box<dyn GitRunner>,
     now: fn() -> SystemTime,
@@ -122,6 +128,7 @@ impl Manager {
             root,
             home,
             active: Mutex::default(),
+            registrations: tokio::sync::RwLock::default(),
             warnings: Mutex::default(),
             git: Box::new(Git),
             now: SystemTime::now,
@@ -194,9 +201,14 @@ impl Manager {
         canonical_project_root(&path).map_err(err)
     }
     async fn entries(&self, c: &CancelSignal) -> Res<Vec<Entry>> {
+        let registration = tokio::select! {
+            () = c.cancelled() => return Err("Git operation cancelled".into()),
+            guard = self.registrations.read() => guard,
+        };
         let out = self
             .run(&self.project, &["worktree", "list", "--porcelain", "-z"], c)
             .await?;
+        drop(registration);
         blocking(move || parse::entries(&out).map_err(io::Error::other)).await
     }
     pub async fn list_from_disk(&self, c: &CancelSignal) -> Res<Vec<Worktree>> {
@@ -342,6 +354,10 @@ impl Manager {
             {
                 continue;
             }
+            let registration = tokio::select! {
+                () = c.cancelled() => return Err("Git operation cancelled".into()),
+                guard = self.registrations.write() => guard,
+            };
             check(c, permit)?;
             if let Err(e) = self
                 .run(
@@ -358,6 +374,7 @@ impl Manager {
                     path.display()
                 ));
             }
+            drop(registration);
             let mut record = Record {
                 schema_version: 1,
                 id: id.clone(),

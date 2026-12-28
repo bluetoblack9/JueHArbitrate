@@ -328,6 +328,7 @@ pub(super) async fn run(
     let protected = GrabOptions::from_env(&paths, &options.cwd, options.no_save).protected_dirs;
     let mut ports = TuiOptions::new(session.clone());
     ports.no_save = options.no_save;
+    ports.m4_slots.goal = Some(session.clone());
     ports.m4_slots.worktrees =
         worktrees.map(|manager| Arc::new(Worktrees(manager)) as Arc<dyn WorktreePanelProvider>);
     ports.m4_slots.subagents = Some(Arc::new(Subagents {

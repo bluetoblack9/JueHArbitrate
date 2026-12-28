@@ -2672,6 +2672,9 @@ async fn session_switch_error_recovery_and_active_guards() {
 
     std::fs::remove_dir_all(&child_jsonl).unwrap();
     std::fs::rename(&child_bak, &child_jsonl).unwrap();
+    // Even after the path is restored, a header update cannot commit a failed turn.
+    assert!(rt.goal_handle().set(&rt.id, "unsafe".into()).await.is_err());
+    assert_eq!(rt.goal(), "");
     let shutdown_warnings = rt.shutdown().await;
     assert!(
         shutdown_warnings
@@ -4779,4 +4782,82 @@ async fn fork_and_compact_retain_parent_lock_while_bg_active_and_release_on_drai
     ));
 
     assert!(rt.shutdown().await.is_empty());
+}
+
+#[tokio::test]
+async fn goal_switch_and_write_failure() {
+    for saving in [true, false] {
+        let dir = Dir::new();
+        let paths = Paths::from_root(dir.0.join("home"));
+        let mut session = Session::new("model", "", "", false, false).unwrap();
+        session.goal = "from history".to_owned();
+        let storage = if saving {
+            Storage::Create {
+                store: Store::at(paths.sessions()).unwrap(),
+                session,
+            }
+        } else {
+            Storage::Memory(Some(session))
+        };
+        let (_source, cancel) = CancelSource::new();
+        let mut runtime = SessionBuilder::new(
+            &paths,
+            &dir.0,
+            Script::new(vec![]).config(),
+            Preference::Ask,
+            "date",
+        )
+        .unwrap()
+        .start(storage, &cancel)
+        .await
+        .unwrap();
+        let handle = runtime.goal_handle();
+        assert_eq!(runtime.goal(), "from history");
+        assert!(handle.set("wrong-session", "stale".into()).await.is_err());
+        handle.set(&runtime.id, "keep me".into()).await.unwrap();
+        assert_eq!(runtime.goal(), "keep me");
+        let id = runtime.id.clone();
+        if saving {
+            // Fail atomic publication without opening another writer for the session.
+            let path = paths.sessions().join(format!("{id}.jsonl"));
+            let backup = path.with_extension("backup");
+            std::fs::rename(&path, &backup).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            assert!(handle.set(&id, String::new()).await.is_err());
+            assert_eq!(runtime.goal(), "keep me");
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&backup, &path).unwrap();
+            assert!(
+                runtime
+                    .reset_for_new(&cancel, None, None, |_| {
+                        _source.cancel();
+                        None
+                    })
+                    .await
+                    .is_err()
+            );
+            assert_eq!(runtime.goal(), "keep me");
+        }
+        let (_next, cancel) = CancelSource::new();
+        runtime
+            .reset_for_new(&cancel, None, None, |_| None)
+            .await
+            .unwrap();
+        assert_eq!(runtime.goal(), "");
+        if saving {
+            assert!(handle.set(&id, String::new()).await.is_err());
+            assert_eq!(
+                Store::at(paths.sessions())
+                    .unwrap()
+                    .load(&id)
+                    .unwrap()
+                    .session
+                    .goal,
+                "keep me"
+            );
+        } else {
+            assert!(!paths.sessions().exists());
+        }
+        runtime.shutdown().await;
+    }
 }

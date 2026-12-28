@@ -11,6 +11,15 @@ use crossterm::event::KeyEvent;
 use ratatui::text::Line;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
+/// Identity of a goal request within a session and completed work round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalToken {
+    pub session_id: String,
+    pub generation: u64,
+    pub turn_version: u64,
+    pub request: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Target {
     Help,
@@ -65,6 +74,9 @@ pub enum Msg {
     Captured(u64, Option<Clipboard>),
     Predicted(u64, Option<(PredictionToken, String)>),
     Recorded(u64, bool),
+    GoalWritten(GoalToken, Result<(), String>),
+    GoalJudged(GoalToken, Result<arbitrate_agent::goal::Verdict, String>),
+    GoalSubmit(GoalToken, String),
     Failed(String),
 }
 impl From<CoreMsg> for Msg {
@@ -101,4 +113,9 @@ pub enum Effect {
     Predict(u64),
     Record(u64, PredictionToken, String),
     CancelPrediction,
+    GoalActive(bool),
+    GoalWrite(GoalToken, String),
+    GoalJudge(GoalToken, String, arbitrate_agent::goal::TurnResult),
+    CancelGoalJudge,
+    GoalSubmit(GoalToken, String),
 }

@@ -70,6 +70,226 @@ fn interactive_bad_config_uses_environment_and_never_rewrites_invalid_bytes() {
 fn reply() -> support::mock_http::Reply {
     support::mock_http::Reply::Sse{chunks:vec!["data: {\"choices\":[{\"delta\":{\"content\":\"reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into()],delay_ms:0}
 }
+
+fn goal_verdict(met: bool, reason: &str) -> Reply {
+    let verdict = json!({ "met": met, "reason": reason, "hint": "" });
+    Reply::Json {
+        status: 200,
+        body: json!({
+            "choices": [{
+                "message": { "role": "assistant", "content": verdict.to_string() },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string(),
+    }
+}
+
+#[test]
+fn interactive_goal_judges_the_work_and_clears_the_persisted_condition() {
+    let root = TempRoot::new("inline-goal");
+    let server = MockHttp::start(vec![reply(), goal_verdict(true, "the fixture is ready")]);
+    let output = host::command(&root, &server, &["-provider", "deepseek"])
+        .env("DEEPSEEK_API_KEY", "fixture")
+        .env("TEST_TTY", "1")
+        .env(
+            "TEST_INPUT",
+            "@scrollback\n/goal get the fixture ready\n/exit",
+        )
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let screen = String::from_utf8(output.stdout).unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2, "{screen}");
+    let work: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(work["stream"], true);
+    assert!(
+        work["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("get the fixture ready")
+    );
+    let judge: serde_json::Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_ne!(judge["stream"], true);
+    assert_eq!(judge["model"], work["model"]);
+    let messages = judge["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(
+        messages[1]["content"],
+        "GOAL CONDITION:\nget the fixture ready\n\nLATEST TURN'S WORK (tools run this turn: 0):\nreply"
+    );
+    assert!(screen.contains("goal met after 1 turn(s)"), "{screen}");
+    assert!(screen.contains("the fixture is ready"), "{screen}");
+    let id = stderr
+        .split("arbitrate --resume ")
+        .nth(1)
+        .unwrap()
+        .split(')')
+        .next()
+        .unwrap();
+    let store = arbitrate_state::session::Store::at(root.path.join("sessions")).unwrap();
+    let saved = store.load(id).unwrap().session;
+    assert!(saved.goal.is_empty());
+    assert_eq!(saved.turns, 1);
+    assert_eq!(
+        saved
+            .messages
+            .iter()
+            .map(|message| message.role.as_str())
+            .collect::<Vec<_>>(),
+        ["user", "assistant"]
+    );
+}
+
+#[test]
+fn interactive_goal_clear_removes_a_saved_condition_without_a_judge() {
+    use arbitrate_state::session::{Session, Store};
+
+    let root = TempRoot::new("inline-goal-no-judge");
+    let server = MockHttp::start(vec![]);
+    let cwd = root.project_canonical("cwd");
+    let store = Store::at(root.path.join("sessions")).unwrap();
+    let mut session = Session::new("fixture", cwd.to_str().unwrap(), "", false, false).unwrap();
+    session.goal = "retain until explicitly cleared".into();
+    let id = session.id.clone();
+    drop(store.create(session).unwrap());
+
+    let output = host::command(&root, &server, &["-provider", "openai", "-resume", &id])
+        .env("OPENAI_API_KEY", "fixture")
+        .env("TEST_TTY", "1")
+        .env("TEST_INPUT", "@scrollback\n/goal clear\n/exit")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let screen = String::from_utf8(output.stdout).unwrap();
+    assert!(screen.contains("goal cleared"), "{screen}");
+    assert!(server.requests.lock().unwrap().is_empty());
+    assert!(store.load(&id).unwrap().session.goal.is_empty());
+}
+
+#[test]
+fn interactive_goal_resumes_from_an_empty_transcript() {
+    use arbitrate_state::session::{Session, Store};
+
+    for no_save in [false, true] {
+        let root = TempRoot::new("inline-goal-resume");
+        let server = MockHttp::start(vec![reply(), goal_verdict(true, "verified")]);
+        let cwd = root.project_canonical("cwd");
+        let store = Store::at(root.path.join("sessions")).unwrap();
+        let condition = "verify the saved fixture";
+        let mut session =
+            Session::new("deepseek-v4-flash", cwd.to_str().unwrap(), "", false, false).unwrap();
+        session.goal = condition.into();
+        let id = session.id.clone();
+        drop(store.create(session).unwrap());
+        let mut args = vec!["-provider", "deepseek", "-resume", &id];
+        if no_save {
+            args.push("-no-save");
+        }
+
+        let output = host::command(&root, &server, &args)
+            .env("DEEPSEEK_API_KEY", "fixture")
+            .env("TEST_TTY", "1")
+            .env("TEST_INPUT", "@scrollback\n/goal\n/exit")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let screen = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            screen.contains("resuming goal: verify the saved fixture"),
+            "{screen}"
+        );
+        assert!(screen.contains("goal met after 1 turn(s)"), "{screen}");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "{screen}");
+        let saved = store.load(&id).unwrap().session;
+        if no_save {
+            assert_eq!(saved.goal, condition);
+            assert!(saved.messages.is_empty());
+        } else {
+            assert!(saved.goal.is_empty());
+            assert_eq!(saved.turns, 1);
+        }
+    }
+}
+
+fn goal_tool_reply(id: &str, content: &[String]) -> Reply {
+    let chunks = content.iter().map(|line| {
+        let delta = json!({"choices": [{"delta": {"content": line}}]});
+        format!("data: {delta}\n\n")
+    });
+    let last = json!({
+        "choices": [{
+            "delta": {"tool_calls": [{
+                "index": 0, "id": id, "type": "function",
+                "function": {"name": "read", "arguments": r#"{"path":"fixture.txt"}"#}
+            }]},
+            "finish_reason": "tool_calls"
+        }]
+    });
+    Reply::Sse {
+        chunks: chunks
+            .chain([format!("data: {last}\n\ndata: [DONE]\n\n")])
+            .collect(),
+        delay_ms: 0,
+    }
+}
+
+#[test]
+fn interactive_goal_uses_last_nonempty_chunked_text_and_resets_between_work_rounds() {
+    let root = TempRoot::new("inline-goal-text");
+    fs::write(root.project("cwd").join("fixture.txt"), "read fixture").unwrap();
+    let content: Vec<_> = (0..36)
+        .map(|i| format!("work evidence line {i}\n"))
+        .collect();
+    let server = MockHttp::start(vec![
+        goal_tool_reply("read-first", &content),
+        goal_tool_reply("read-last", &[]),
+        goal_verdict(false, "read one more time"),
+        goal_tool_reply("read-again", &[]),
+        goal_tool_reply("read-final", &[]),
+        goal_verdict(true, "verified both rounds"),
+    ]);
+    let output = host::command(
+        &root,
+        &server,
+        &["-provider", "deepseek", "-max-turns", "2"],
+    )
+    .env("DEEPSEEK_API_KEY", "fixture")
+    .env("TEST_TTY", "1")
+    .env("TEST_INPUT", "@scrollback\n/goal verify the fixture\n/exit")
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let screen = String::from_utf8(output.stdout).unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 6, "{screen}");
+    let body = |i: usize| serde_json::from_str::<serde_json::Value>(&requests[i].body).unwrap();
+    assert_eq!(
+        body(2)["messages"][1]["content"],
+        format!(
+            "GOAL CONDITION:\nverify the fixture\n\nLATEST TURN'S WORK (tools run this turn: 2):\n{}",
+            content.concat().trim_end()
+        )
+    );
+    assert_eq!(
+        body(5)["messages"][1]["content"],
+        "GOAL CONDITION:\nverify the fixture\n\nLATEST TURN'S WORK (tools run this turn: 2):\n(the latest turn produced no text output)"
+    );
+    let next = body(3);
+    assert!(
+        next["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(
+                "The goal is NOT yet met: verify the fixture\nWhy not: read one more time\nKeep working toward the goal."
+            )
+    );
+    assert!(screen.contains("goal met after 2 turn(s)"), "{screen}");
+}
+
 #[test]
 fn model_refresh_updates_the_next_picker_and_preserves_it_on_failure() {
     use arbitrate_llm::opencatalog;
