@@ -148,3 +148,95 @@ fn gc_malformed_triggers_only_removes_json_suffix() {
     assert!(dir.path().join("note.txt").exists());
     assert!(dir.path().join("keep.jsonl").exists());
 }
+
+#[test]
+fn gc_runs_independent_age_axis_count_axis_limit_zero_and_negative_error() {
+    let now = UNIX_EPOCH + Duration::from_secs(1_780_000_000);
+
+    // 1. Age-only axis (keep_recent = Disabled): deletes old file even when total count is small.
+    let d1 = TempDir::new().unwrap();
+    touch_with_mtime(&d1.path().join("new.jsonl"), now);
+    touch_with_mtime(&d1.path().join("old.jsonl"), now - Duration::from_secs(200));
+    let r1 = gc_runs(
+        d1.path(),
+        GcOptions {
+            keep_recent: RetentionAxis::Disabled,
+            max_age_secs: RetentionAxis::Limit(100),
+            now: Some(now),
+        },
+    )
+    .unwrap();
+    assert_eq!(r1.removed, 1);
+    assert!(d1.path().join("new.jsonl").exists());
+    assert!(!d1.path().join("old.jsonl").exists());
+
+    // 2. Count-only axis (max_age_secs = Disabled): keeps recent even if very old.
+    let d2 = TempDir::new().unwrap();
+    let ancient = now - Duration::from_secs(999 * 86_400);
+    touch_with_mtime(&d2.path().join("a.jsonl"), ancient);
+    touch_with_mtime(&d2.path().join("b.jsonl"), ancient + Duration::from_secs(1));
+    touch_with_mtime(&d2.path().join("c.jsonl"), ancient + Duration::from_secs(2));
+    let r2 = gc_runs(
+        d2.path(),
+        GcOptions {
+            keep_recent: RetentionAxis::Limit(2),
+            max_age_secs: RetentionAxis::Disabled,
+            now: Some(now),
+        },
+    )
+    .unwrap();
+    assert_eq!(r2.removed, 1);
+    assert!(!d2.path().join("a.jsonl").exists());
+    assert!(d2.path().join("b.jsonl").exists());
+    assert!(d2.path().join("c.jsonl").exists());
+
+    // 3. Combined two-axis where age deletes an item WITHIN keep_recent count.
+    let d3 = TempDir::new().unwrap();
+    touch_with_mtime(&d3.path().join("fresh.jsonl"), now);
+    touch_with_mtime(
+        &d3.path().join("stale-within-count.jsonl"),
+        now - Duration::from_secs(500),
+    );
+    let r3 = gc_runs(
+        d3.path(),
+        GcOptions {
+            keep_recent: RetentionAxis::Limit(5),
+            max_age_secs: RetentionAxis::Limit(100),
+            now: Some(now),
+        },
+    )
+    .unwrap();
+    assert_eq!(r3.removed, 1);
+    assert!(d3.path().join("fresh.jsonl").exists());
+    assert!(!d3.path().join("stale-within-count.jsonl").exists());
+
+    // 4. RetentionAxis::Limit(0) for max_age_secs deletes files strictly older than now (no magic-number disable).
+    let d4 = TempDir::new().unwrap();
+    touch_with_mtime(&d4.path().join("at-now.jsonl"), now);
+    touch_with_mtime(&d4.path().join("past.jsonl"), now - Duration::from_secs(1));
+    let r4 = gc_runs(
+        d4.path(),
+        GcOptions {
+            keep_recent: RetentionAxis::Disabled,
+            max_age_secs: RetentionAxis::Limit(0),
+            now: Some(now),
+        },
+    )
+    .unwrap();
+    assert_eq!(r4.removed, 1);
+    assert!(d4.path().join("at-now.jsonl").exists());
+    assert!(!d4.path().join("past.jsonl").exists());
+
+    // 5. Negative max_age_secs returns explicit error instead of silently disabling.
+    assert!(
+        gc_runs(
+            d4.path(),
+            GcOptions {
+                keep_recent: RetentionAxis::Disabled,
+                max_age_secs: RetentionAxis::Limit(-1),
+                now: Some(now),
+            },
+        )
+        .is_err()
+    );
+}

@@ -42,6 +42,18 @@ fn try_lock_acquire_release_and_lazy_mkdir() {
         .unwrap()
         .expect("fresh lock must succeed");
     assert!(lock_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent_mode = std::fs::metadata(lock_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, 0o700, "lazy-created parent dir must be 0700");
+        let file_mode = std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "lock file must be 0600");
+    }
     lock.unlock().unwrap();
     // Lock file stays on disk (D08 permanent inode contract) and can be re-acquired.
     assert!(lock_path.exists());

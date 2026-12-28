@@ -57,7 +57,14 @@ pub fn default_subprocess_spec(
 
     let overlay = load_env_file(env_overlay_path)
         .map_err(|err| format!("routines: load env overlay: {err}"))?;
-    let env = merge_env(base_env, overlay.as_ref());
+    // Filter OS pseudo-entries such as Windows hidden drive-cwd vars (`=C:`, `=::`)
+    // that would fail `valid_launch` while preserving all real environment variables.
+    let sanitized_base: Vec<(String, String)> = base_env
+        .iter()
+        .filter(|(k, v)| !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'))
+        .cloned()
+        .collect();
+    let env = merge_env(&sanitized_base, overlay.as_ref());
 
     Ok(SpawnSpec {
         program: bin.to_path_buf(),

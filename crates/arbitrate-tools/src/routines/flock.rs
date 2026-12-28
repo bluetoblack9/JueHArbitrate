@@ -84,7 +84,8 @@ fn open_lock_file_rw(path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = opts.open(path)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -146,7 +147,7 @@ fn open_existing_readonly_nofollow(path: &Path) -> io::Result<Option<File>> {
     {
         use std::os::unix::fs::OpenOptionsExt;
 
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = match opts.open(path) {
             Ok(f) => f,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),

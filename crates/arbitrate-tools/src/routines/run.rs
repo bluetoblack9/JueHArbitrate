@@ -92,7 +92,16 @@ fn is_false(v: &bool) -> bool {
 }
 
 fn validate_run_id(run_id: &str) -> io::Result<()> {
-    if run_id.is_empty() || run_id.contains('/') || run_id.contains('\\') || run_id.contains("..") {
+    let mut comps = Path::new(run_id).components();
+    let is_single_normal = matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if run_id.is_empty()
+        || !is_single_normal
+        || run_id.contains(['/', '\\', ':', '\0'])
+        || run_id.contains("..")
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("routines: invalid run_id {run_id:?}"),
@@ -142,6 +151,12 @@ impl RunRecorder {
         started_at: i64,
         clock: ClockFn,
     ) -> io::Result<Self> {
+        if runs_dir.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "routines: run recorder requires non-empty runs_dir",
+            ));
+        }
         validate_run_id(run_id)?;
         if job_name.is_empty() {
             return Err(io::Error::new(
@@ -208,21 +223,19 @@ impl RunRecorder {
     }
 
     pub fn write_stdout(&self, data: &str) -> io::Result<()> {
-        let ev = StreamEvent {
+        self.write_event_with_ts(|ts| StreamEvent {
             event: "stdout",
-            ts: (self.clock)(),
+            ts,
             data,
-        };
-        self.write_event(&ev)
+        })
     }
 
     pub fn write_stderr(&self, data: &str) -> io::Result<()> {
-        let ev = StreamEvent {
+        self.write_event_with_ts(|ts| StreamEvent {
             event: "stderr",
-            ts: (self.clock)(),
+            ts,
             data,
-        };
-        self.write_event(&ev)
+        })
     }
 
     pub fn write_completed(
@@ -231,35 +244,32 @@ impl RunRecorder {
         duration_ms: u64,
         summary: &str,
     ) -> io::Result<()> {
-        let ev = CompletedEvent {
+        self.write_event_with_ts(|ts| CompletedEvent {
             event: "completed",
-            ts: (self.clock)(),
+            ts,
             exit_code,
             duration_ms,
             summary,
-        };
-        self.write_event(&ev)
+        })
     }
 
     pub fn write_failed(&self, exit_code: i32, duration_ms: u64, error: &str) -> io::Result<()> {
-        let ev = FailedEvent {
+        self.write_event_with_ts(|ts| FailedEvent {
             event: "failed",
-            ts: (self.clock)(),
+            ts,
             exit_code,
             duration_ms,
             error,
-        };
-        self.write_event(&ev)
+        })
     }
 
     pub fn write_killed(&self, reason: &str, duration_ms: u64) -> io::Result<()> {
-        let ev = KilledEvent {
+        self.write_event_with_ts(|ts| KilledEvent {
             event: "killed",
-            ts: (self.clock)(),
+            ts,
             reason,
             duration_ms,
-        };
-        self.write_event(&ev)
+        })
     }
 
     pub fn close(&self) -> io::Result<()> {
@@ -270,11 +280,7 @@ impl RunRecorder {
         Ok(())
     }
 
-    fn write_event<T: Serialize>(&self, event: &T) -> io::Result<()> {
-        let mut line = serde_json::to_string(event)
-            .map_err(|err| io::Error::other(format!("encode run event: {err}")))?;
-        line.push('\n');
-
+    fn write_event_with_ts<T: Serialize>(&self, build: impl FnOnce(i64) -> T) -> io::Result<()> {
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
         let Some(file) = guard.as_mut() else {
             return Err(io::Error::new(
@@ -282,6 +288,10 @@ impl RunRecorder {
                 "routines: run recorder already closed",
             ));
         };
+        let event = build((self.clock)());
+        let mut line = serde_json::to_string(&event)
+            .map_err(|err| io::Error::other(format!("encode run event: {err}")))?;
+        line.push('\n');
         file.write_all(line.as_bytes())?;
         file.flush()
     }

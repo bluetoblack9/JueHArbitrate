@@ -102,14 +102,22 @@ fn default_subprocess_spec_maps_plain_goal_autopilot_and_env_overlay() {
         vec!["--no-cron-tick", "autopilot", "run", "check repo"]
     );
 
-    // Env overlay overrides API key without childenv scrubbing.
+    // Env overlay overrides API key without childenv scrubbing, while filtering
+    // OS pseudo-entries such as Windows hidden drive-cwd vars (`=C:`, `=::`).
     let overlay_path = dir.path().join("env");
     std::fs::write(&overlay_path, "DEEPSEEK_API_KEY=sk-override\nEXTRA=1\n").unwrap();
-    let spec = default_subprocess_spec(bin, &overlay_path, &base_env, &j).unwrap();
+    let mut base_with_hidden = base_env.clone();
+    base_with_hidden.push(("=C:".into(), "C:\\work".into()));
+    base_with_hidden.push(("=::".into(), "::\\".into()));
+    let spec = default_subprocess_spec(bin, &overlay_path, &base_with_hidden, &j).unwrap();
     let env = spec.env.unwrap();
     assert!(env.contains(&("DEEPSEEK_API_KEY".into(), "sk-override".into())));
     assert!(!env.contains(&("DEEPSEEK_API_KEY".into(), "sk-base".into())));
     assert!(env.contains(&("EXTRA".into(), "1".into())));
+    assert!(
+        env.iter().all(|(k, _)| !k.contains('=')),
+        "Windows hidden =X: pseudo-vars must be filtered before spawn"
+    );
 
     // Malformed env overlay is fatal.
     std::fs::write(&overlay_path, "BAD_LINE_WITHOUT_EQ\n").unwrap();
@@ -155,4 +163,25 @@ async fn notify_policy_and_panic_isolated_dispatch() {
             "speaker:cron.completed:title:body",
         ]
     );
+
+    // Webhook panicking + notify_enabled=false: notifier skipped, speaker still runs.
+    let log2 = Arc::new(Mutex::new(Vec::<String>::new()));
+    let n2 = Arc::clone(&log2);
+    let s2 = Arc::clone(&log2);
+    dispatch_terminal_notifications(
+        Some(Arc::new(move |_, _| {
+            n2.lock().unwrap().push("notify-should-not-run".into());
+            Ok(())
+        })),
+        false,
+        Some(Arc::new(|_, _, _| panic!("webhook boom"))),
+        Some(Arc::new(move |ev, _, _| {
+            s2.lock().unwrap().push(format!("speaker:{ev}"));
+        })),
+        "cron.failed".into(),
+        "title".into(),
+        "body".into(),
+    )
+    .await;
+    assert_eq!(log2.lock().unwrap().as_slice(), ["speaker:cron.failed"]);
 }

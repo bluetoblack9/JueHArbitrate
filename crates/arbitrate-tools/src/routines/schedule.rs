@@ -265,16 +265,16 @@ fn parse_go_duration_nanos(input: &str) -> Result<u128, String> {
             .ok_or_else(|| "duration overflow".to_owned())?;
 
         if !frac_str.is_empty() {
-            // Exact base-10 fractional scaling: sum digit * unit_nanos / 10^k.
+            // Exact base-10 fractional scaling: cap scale at 10^18 (well beyond nanosecond
+            // precision for `h` = 3.6e12 ns) so long trailing decimals never overflow u128.
+            const MAX_FRAC_SCALE: u128 = 1_000_000_000_000_000_000;
             let mut scale: u128 = 1;
             let mut frac_num: u128 = 0;
             for b in frac_str.bytes() {
                 let d = u128::from(b - b'0');
-                if let Some(next_scale) = scale.checked_mul(10)
-                    && let Some(next_num) = frac_num.checked_mul(10).and_then(|v| v.checked_add(d))
-                {
-                    scale = next_scale;
-                    frac_num = next_num;
+                if scale < MAX_FRAC_SCALE {
+                    scale *= 10;
+                    frac_num = frac_num * 10 + d;
                 } else {
                     break;
                 }

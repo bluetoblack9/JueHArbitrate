@@ -91,8 +91,12 @@ fn gc_by_age_and_count(
     let max_age_secs = match opts.max_age_secs {
         RetentionAxis::Default => Some(default_age_secs),
         RetentionAxis::Disabled => None,
-        RetentionAxis::Limit(s) if s > 0 => Some(s),
-        RetentionAxis::Limit(_) => None,
+        RetentionAxis::Limit(s) if s >= 0 => Some(s),
+        RetentionAxis::Limit(s) => {
+            return Err(RoutineError::Other(format!(
+                "routines: gc max_age_secs must be >= 0 (use RetentionAxis::Disabled to disable), got {s}"
+            )));
+        }
     };
 
     if keep_recent.is_none() && max_age_secs.is_none() {

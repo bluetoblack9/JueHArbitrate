@@ -236,10 +236,13 @@ fn cron_next_boundaries_and_dom_and_dow_semantics() {
         dom_and_dow.next(utc(2026, 6, 1, 0, 0, 0)),
         Some(utc(2026, 6, 15, 12, 0, 0))
     );
-    // 2026-06-15 is NOT Sunday (0), so day=15 AND dow=0 skips 2026-06-15
-    let dom_and_sun = Schedule::parse("0 12 15 6 0").unwrap();
-    let hit = dom_and_sun.next(utc(2026, 6, 1, 0, 0, 0));
-    assert_ne!(hit, Some(utc(2026, 6, 15, 12, 0, 0)));
+    // 2026-06-15 is Monday (1), NOT Tuesday (2), so day=15 AND dow=2 skips 2026-06-15
+    // and lands on 2027-06-15 (which is Tuesday).
+    let dom_and_tue = Schedule::parse("0 12 15 6 2").unwrap();
+    assert_eq!(
+        dom_and_tue.next(utc(2026, 6, 1, 0, 0, 0)),
+        Some(utc(2027, 6, 15, 12, 0, 0))
+    );
 }
 
 #[test]
@@ -318,6 +321,23 @@ fn validate_name_notify_and_job_v1_round_trip() {
 
     let parsed = Job::from_v1_json_line(&line).unwrap();
     assert_eq!(parsed, job);
+
+    // Autopilot job round-trip and long fractional @every duration without overflow.
+    let mut auto_job = job.clone();
+    auto_job.autopilot = true;
+    auto_job.goal = false;
+    let auto_line = auto_job.to_v1_json_line().unwrap();
+    let auto_v: serde_json::Value = serde_json::from_str(&auto_line).unwrap();
+    assert_eq!(auto_v["autopilot"], true);
+    assert!(auto_v.get("goal").is_none());
+    assert_eq!(Job::from_v1_json_line(&auto_line).unwrap(), auto_job);
+
+    let mut empty_prompt_job = job.clone();
+    empty_prompt_job.prompt.clear();
+    assert!(empty_prompt_job.to_v1_json_line().is_err());
+
+    let long_frac = Schedule::parse("@every 1.500000000000000000000000000h").unwrap();
+    assert_eq!(long_frac.every_secs(), Some(5_400));
 
     // Missing or unsupported schema_version and bad schedule must fail loudly
     assert!(Job::from_v1_json_line(r#"{"name":"x","schedule":"@hourly","prompt":"p"}"#).is_err());

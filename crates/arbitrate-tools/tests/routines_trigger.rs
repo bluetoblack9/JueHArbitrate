@@ -67,12 +67,60 @@ fn sleep_spec() -> SpawnSpec {
 #[cfg(windows)]
 fn sleep_spec() -> SpawnSpec {
     SpawnSpec {
-        program: PathBuf::from("powershell.exe"),
+        program: PathBuf::from("cmd.exe"),
+        args: vec!["/C".into(), "ping -n 30 127.0.0.1 >nul".into()],
+        cwd: None,
+        env: None,
+    }
+}
+
+#[cfg(unix)]
+fn sleep_with_ready_marker(marker: &Path) -> SpawnSpec {
+    SpawnSpec {
+        program: PathBuf::from("/bin/sh"),
         args: vec![
-            "-NoProfile".into(),
-            "-Command".into(),
-            "Start-Sleep -Seconds 30".into(),
+            "-c".into(),
+            "printf ok > \"$1\"; sleep 30".into(),
+            "sh".into(),
+            marker.to_string_lossy().into_owned(),
         ],
+        cwd: None,
+        env: None,
+    }
+}
+
+#[cfg(windows)]
+fn sleep_with_ready_marker(marker: &Path) -> SpawnSpec {
+    let file_name = marker
+        .file_name()
+        .expect("ready marker must have a file name")
+        .to_string_lossy();
+    SpawnSpec {
+        program: PathBuf::from("cmd.exe"),
+        args: vec![
+            "/C".into(),
+            format!("echo ok>{file_name} & ping -n 30 127.0.0.1 >nul"),
+        ],
+        cwd: marker.parent().map(Path::to_path_buf),
+        env: None,
+    }
+}
+
+#[cfg(unix)]
+fn fail_spec(code: i32) -> SpawnSpec {
+    SpawnSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), format!("exit {code}")],
+        cwd: None,
+        env: None,
+    }
+}
+
+#[cfg(windows)]
+fn fail_spec(code: i32) -> SpawnSpec {
+    SpawnSpec {
+        program: PathBuf::from("cmd.exe"),
+        args: vec!["/C".into(), format!("exit /B {code}")],
         cwd: None,
         env: None,
     }
@@ -161,9 +209,19 @@ async fn trigger_missing_dir_happy_ttl_malformed_fresh_future_and_non_json() {
     assert_eq!(n, 0);
 
     std::fs::create_dir_all(&triggers_dir).unwrap();
-    // Ignored: subdir & non-.json.
+    // Ignored: subdir, symlink, & non-.json.
     std::fs::create_dir_all(triggers_dir.join("sub.json")).unwrap();
     write_trigger_with_mtime(&triggers_dir.join("readme.txt"), "ignore", old_mtime);
+    #[cfg(unix)]
+    {
+        let sym_target = dir.path().join("outside-trigger.json");
+        write_trigger_with_mtime(
+            &sym_target,
+            r#"{"trigger_id":"sym","prompt":"must skip"}"#,
+            old_mtime,
+        );
+        std::os::unix::fs::symlink(&sym_target, triggers_dir.join("00-link.json")).unwrap();
+    }
 
     // 1. Fresh (<1s) & future (mtime > now) -> silently skipped and left on disk.
     write_trigger_with_mtime(
@@ -249,8 +307,10 @@ async fn trigger_missing_dir_happy_ttl_malformed_fresh_future_and_non_json() {
     assert!(!triggers_dir.join("06-expired.json").exists());
     assert!(!triggers_dir.join("07-a.json").exists());
     assert!(!triggers_dir.join("08-b.json").exists());
-    // Non-JSON untouched.
+    // Non-JSON & symlink untouched.
     assert!(triggers_dir.join("readme.txt").exists());
+    #[cfg(unix)]
+    assert!(triggers_dir.join("00-link.json").symlink_metadata().is_ok());
     // Never creates jobs.jsonl.
     assert!(!dir.path().join("jobs.jsonl").exists());
 
@@ -301,7 +361,79 @@ async fn trigger_build_failure_not_counted_and_timeout_records_killed() {
     assert_eq!(dispatched, 0);
     assert!(!triggers_dir.join("failbuild.json").exists());
 
-    // 2. Timeout -> kills child, records killed, dispatches trigger.killed.
+    // 2. Spawn failure (NUL arg) -> file deleted AND dispatched == 0.
+    write_trigger_with_mtime(
+        &triggers_dir.join("failspawn.json"),
+        r#"{"trigger_id":"fs","prompt":"p"}"#,
+        old_mtime,
+    );
+    let dispatched = process_triggers(TriggerProcessContext {
+        triggers_dir: &triggers_dir,
+        runs_dir: &runs_dir,
+        now_secs,
+        now_system: now_sys,
+        run_timeout: Duration::from_secs(5),
+        subprocess: Arc::new(|_, _| {
+            Ok(SpawnSpec {
+                program: PathBuf::from("nonexistent"),
+                args: vec!["bad\0arg".into()],
+                cwd: None,
+                env: None,
+            })
+        }),
+        notifier: None,
+        webhook: None,
+        speaker: None,
+        cancel: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(dispatched, 0);
+    assert!(!triggers_dir.join("failspawn.json").exists());
+
+    // 3. Non-zero exit -> trigger.failed sent to notifier, webhook, and speaker.
+    write_trigger_with_mtime(
+        &triggers_dir.join("nonzero.json"),
+        r#"{"trigger_id":"nz-1","prompt":"fail"}"#,
+        old_mtime,
+    );
+    let fail_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let f_n = Arc::clone(&fail_events);
+    let f_w = Arc::clone(&fail_events);
+    let f_s = Arc::clone(&fail_events);
+    let dispatched = process_triggers(TriggerProcessContext {
+        triggers_dir: &triggers_dir,
+        runs_dir: &runs_dir,
+        now_secs,
+        now_system: now_sys,
+        run_timeout: Duration::from_secs(5),
+        subprocess: Arc::new(|_, _| Ok(fail_spec(3))),
+        notifier: Some(Arc::new(move |t, _| {
+            f_n.lock().unwrap().push(format!("notify:{t}"));
+            Ok(())
+        })),
+        webhook: Some(Arc::new(move |ev, _, _| {
+            f_w.lock().unwrap().push(format!("webhook:{ev}"));
+        })),
+        speaker: Some(Arc::new(move |ev, _, _| {
+            f_s.lock().unwrap().push(format!("speaker:{ev}"));
+        })),
+        cancel: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(dispatched, 1);
+    assert!(!triggers_dir.join("nonzero.json").exists());
+    assert_eq!(
+        fail_events.lock().unwrap().as_slice(),
+        [
+            "notify:arbitrate trigger: nz-1 (failed)",
+            "webhook:trigger.failed",
+            "speaker:trigger.failed",
+        ]
+    );
+
+    // 4. Timeout -> kills child, records killed("timeout"), dispatches trigger.killed to webhook + speaker.
     write_trigger_with_mtime(
         &triggers_dir.join("slow.json"),
         r#"{"trigger_id":"slow-1","prompt":"sleep"}"#,
@@ -309,18 +441,27 @@ async fn trigger_build_failure_not_counted_and_timeout_records_killed() {
     );
     let hook_events = Arc::new(Mutex::new(Vec::<String>::new()));
     let h_clone = Arc::clone(&hook_events);
+    let sp_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s_clone = Arc::clone(&sp_events);
+    let timeout_run_id = Arc::new(Mutex::new(String::new()));
+    let timeout_run_id_c = Arc::clone(&timeout_run_id);
     let dispatched = process_triggers(TriggerProcessContext {
         triggers_dir: &triggers_dir,
         runs_dir: &runs_dir,
         now_secs,
         now_system: now_sys,
         run_timeout: Duration::from_millis(200),
-        subprocess: Arc::new(|_, _| Ok(sleep_spec())),
+        subprocess: Arc::new(move |_, run_id| {
+            *timeout_run_id_c.lock().unwrap() = run_id.to_owned();
+            Ok(sleep_spec())
+        }),
         notifier: None,
         webhook: Some(Arc::new(move |ev, _, _| {
             h_clone.lock().unwrap().push(ev.to_owned());
         })),
-        speaker: None,
+        speaker: Some(Arc::new(move |ev, _, _| {
+            s_clone.lock().unwrap().push(ev.to_owned());
+        })),
         cancel: None,
     })
     .await
@@ -328,4 +469,71 @@ async fn trigger_build_failure_not_counted_and_timeout_records_killed() {
     assert_eq!(dispatched, 1);
     assert!(!triggers_dir.join("slow.json").exists());
     assert_eq!(hook_events.lock().unwrap().as_slice(), ["trigger.killed"]);
+    assert_eq!(sp_events.lock().unwrap().as_slice(), ["trigger.killed"]);
+    let timeout_rec_id = timeout_run_id.lock().unwrap().clone();
+    let timeout_rec =
+        std::fs::read_to_string(runs_dir.join(format!("{timeout_rec_id}.jsonl"))).unwrap();
+    let timeout_last: serde_json::Value =
+        serde_json::from_str(timeout_rec.lines().last().unwrap()).unwrap();
+    assert_eq!(timeout_last["event"], "killed");
+    assert_eq!(timeout_last["reason"], "timeout");
+
+    // 5. Cancellation during trigger run records killed("canceled") and skips remaining triggers.
+    write_trigger_with_mtime(
+        &triggers_dir.join("01-cancel-me.json"),
+        r#"{"trigger_id":"c1","prompt":"sleep"}"#,
+        old_mtime,
+    );
+    write_trigger_with_mtime(
+        &triggers_dir.join("02-skip-after-cancel.json"),
+        r#"{"trigger_id":"c2","prompt":"skip"}"#,
+        old_mtime,
+    );
+    let ready_marker = dir.path().join("trigger-cancel.ready");
+    let marker_for_spawn = ready_marker.clone();
+    let marker_for_wait = ready_marker.clone();
+    let cancel_run_id = Arc::new(Mutex::new(String::new()));
+    let cancel_run_id_c = Arc::clone(&cancel_run_id);
+    let (cancel_src, cancel_sig) = arbitrate_tools::cancel::CancelSource::new();
+    tokio::spawn(async move {
+        let start = std::time::Instant::now();
+        while !marker_for_wait.exists() && start.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel_src.cancel();
+    });
+    let dispatched = process_triggers(TriggerProcessContext {
+        triggers_dir: &triggers_dir,
+        runs_dir: &runs_dir,
+        now_secs,
+        now_system: now_sys,
+        run_timeout: Duration::from_secs(30),
+        subprocess: Arc::new(move |_, run_id| {
+            *cancel_run_id_c.lock().unwrap() = run_id.to_owned();
+            Ok(sleep_with_ready_marker(&marker_for_spawn))
+        }),
+        notifier: None,
+        webhook: None,
+        speaker: None,
+        cancel: Some(cancel_sig),
+    })
+    .await
+    .unwrap();
+    assert!(
+        ready_marker.exists(),
+        "child must signal ready marker before cancellation"
+    );
+    assert_eq!(dispatched, 1);
+    assert!(!triggers_dir.join("01-cancel-me.json").exists());
+    assert!(
+        triggers_dir.join("02-skip-after-cancel.json").exists(),
+        "second trigger must be skipped after cancellation"
+    );
+    let cancel_rec_id = cancel_run_id.lock().unwrap().clone();
+    let cancel_rec =
+        std::fs::read_to_string(runs_dir.join(format!("{cancel_rec_id}.jsonl"))).unwrap();
+    let cancel_last: serde_json::Value =
+        serde_json::from_str(cancel_rec.lines().last().unwrap()).unwrap();
+    assert_eq!(cancel_last["event"], "killed");
+    assert_eq!(cancel_last["reason"], "canceled");
 }

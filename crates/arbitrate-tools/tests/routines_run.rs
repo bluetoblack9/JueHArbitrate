@@ -157,6 +157,44 @@ fn recorder_exclusive_open_and_concurrent_streams_serialized() {
         .unwrap(),
     );
 
+    // Empty runs_dir and file-as-runs_dir fail instead of writing into CWD.
+    assert!(
+        RunRecorder::create(
+            Path::new(""),
+            "ok-empty-dir",
+            "job",
+            "",
+            vec!["bin".into()],
+            false,
+            1
+        )
+        .is_err()
+    );
+    let file_as_dir = dir.path().join("not-a-dir");
+    std::fs::write(&file_as_dir, b"x").unwrap();
+    assert!(
+        RunRecorder::create(
+            &file_as_dir,
+            "ok-file-dir",
+            "job",
+            "",
+            vec!["bin".into()],
+            false,
+            1
+        )
+        .is_err()
+    );
+
+    // Invalid run_id (empty, traversal, drive prefix, NUL) and empty job_name fail.
+    for bad_id in ["", "../escape", "a/b", "D:escape", "bad\0id"] {
+        assert!(
+            RunRecorder::create(&runs_dir, bad_id, "job", "", vec!["bin".into()], false, 1)
+                .is_err(),
+            "expected error for bad run_id {bad_id:?}"
+        );
+    }
+    assert!(RunRecorder::create(&runs_dir, "ok-id", "", "", vec!["bin".into()], false, 1).is_err());
+
     // Duplicate run_id fails via create_new.
     assert!(
         RunRecorder::create(

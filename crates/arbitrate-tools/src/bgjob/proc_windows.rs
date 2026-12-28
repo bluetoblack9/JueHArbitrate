@@ -612,9 +612,15 @@ fn spawn_inner_guarded(
     let cwd_wide = spec.cwd.as_ref().map(|p| to_wide_null(p.as_os_str()));
     let mut env_block = if env_overrides.is_empty() {
         spec.env.as_ref().map(|vars| {
+            let mut sorted: Vec<(&str, &str)> = vars
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            sorted.sort_by_cached_key(|(key, _)| key.to_ascii_uppercase());
             build_env_block(
-                vars.iter()
-                    .map(|(key, value)| (OsStr::new(key), OsStr::new(value))),
+                sorted
+                    .iter()
+                    .map(|(key, value)| (OsStr::new(*key), OsStr::new(*value))),
             )
         })
     } else {

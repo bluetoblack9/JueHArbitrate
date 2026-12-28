@@ -141,7 +141,16 @@ fn resolve_subprocess(opts: &TickOptions, env_path: PathBuf) -> SubprocessFn {
     Arc::new(move |job: &Job, _run_id: &str| {
         let bin = std::env::current_exe()
             .map_err(|err| format!("routines: locate arbitrate binary: {err}"))?;
-        let base_env: Vec<(String, String)> = std::env::vars().collect();
+        let base_env: Vec<(String, String)> = std::env::vars_os()
+            .filter_map(|(k, v)| {
+                let k = k.into_string().ok()?;
+                let v = v.into_string().ok()?;
+                if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
+                    return None;
+                }
+                Some((k, v))
+            })
+            .collect();
         default_subprocess_spec(&bin, &env_path, &base_env, job)
     })
 }
@@ -156,6 +165,12 @@ pub async fn tick(
     opts: TickOptions,
     cancel: Option<CancelSignal>,
 ) -> Result<TickResult, RoutineError> {
+    if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+        return Err(RoutineError::Cancelled {
+            partial: TickResult::default(),
+        });
+    }
+
     let tp = resolve_tick_paths(&opts)?;
 
     // 1. Non-blocking global tick.lock acquisition.
@@ -176,6 +191,16 @@ pub async fn tick(
     let jobs = tokio::task::spawn_blocking(move || store_for_list.list())
         .await
         .map_err(|err| RoutineError::Other(format!("routines: store list join: {err}")))??;
+
+    if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+        let _ = tick_lock.unlock();
+        return Err(RoutineError::Cancelled {
+            partial: TickResult {
+                considered: jobs.len(),
+                ..TickResult::default()
+            },
+        });
+    }
 
     let due: Vec<Job> = jobs
         .iter()
@@ -208,7 +233,7 @@ pub async fn tick(
         let sp_c = speaker.clone();
         let cancel_c = cancel.clone();
         join_set.spawn(async move {
-            let _ = run_job_locked(
+            run_job_locked(
                 store_c,
                 runs_dir_c,
                 job,
@@ -220,10 +245,14 @@ pub async fn tick(
                 sp_c,
                 cancel_c,
             )
-            .await;
+            .await
         });
     }
-    while join_set.join_next().await.is_some() {}
+    while let Some(joined) = join_set.join_next().await {
+        if matches!(joined, Ok(JobRunOutcome::CancelledBeforeLaunch)) {
+            res.fired = res.fired.saturating_sub(1);
+        }
+    }
 
     // 4. Drain triggers/ inbox even when no cron jobs were due, unless already cancelled.
     if !cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
@@ -308,11 +337,22 @@ pub async fn run_one(
     cancel: Option<CancelSignal>,
 ) -> Result<RunOneOutcome, RoutineError> {
     validate_name(name)?;
+    if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+        return Err(RoutineError::Cancelled {
+            partial: TickResult::default(),
+        });
+    }
     let name_owned = name.to_owned();
     let store_get = Arc::clone(&store);
     let job = tokio::task::spawn_blocking(move || store_get.get(&name_owned))
         .await
         .map_err(|err| RoutineError::Other(format!("routines: store get join: {err}")))??;
+
+    if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+        return Err(RoutineError::Cancelled {
+            partial: TickResult::default(),
+        });
+    }
 
     let tp = resolve_tick_paths(&opts)?;
     let (now_secs, _) = resolve_now(&opts);
@@ -320,7 +360,7 @@ pub async fn run_one(
     let run_timeout = resolve_timeout(&opts);
     let notifier = resolve_notifier(&opts);
 
-    Ok(run_job_locked(
+    match run_job_locked(
         store,
         tp.runs_dir,
         job,
@@ -332,7 +372,20 @@ pub async fn run_one(
         opts.speaker,
         cancel,
     )
-    .await)
+    .await
+    {
+        JobRunOutcome::SkippedLockHeld => Ok(RunOneOutcome::SkippedLockHeld),
+        JobRunOutcome::CancelledBeforeLaunch => Err(RoutineError::Cancelled {
+            partial: TickResult::default(),
+        }),
+        JobRunOutcome::Ran { run_id, status } => Ok(RunOneOutcome::Ran { run_id, status }),
+    }
+}
+
+enum JobRunOutcome {
+    SkippedLockHeld,
+    CancelledBeforeLaunch,
+    Ran { run_id: String, status: Status },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -347,20 +400,25 @@ async fn run_job_locked(
     webhook: Option<WebhookDispatcher>,
     speaker: Option<SpeakerDispatcher>,
     cancel: Option<CancelSignal>,
-) -> RunOneOutcome {
+) -> JobRunOutcome {
     let lock_path = runs_dir.join(format!("{}.lock", job.name));
     let job_lock = match tokio::task::spawn_blocking(move || FileLock::try_lock(&lock_path)).await {
         Ok(Ok(Some(lock))) => lock,
-        Ok(Ok(None)) => return RunOneOutcome::SkippedLockHeld,
+        Ok(Ok(None)) => return JobRunOutcome::SkippedLockHeld,
         Ok(Err(err)) => {
             eprintln!("routines: per-job lock {}: {err}", job.name);
-            return RunOneOutcome::SkippedLockHeld;
+            return JobRunOutcome::SkippedLockHeld;
         }
         Err(err) => {
             eprintln!("routines: per-job lock {} join: {err}", job.name);
-            return RunOneOutcome::SkippedLockHeld;
+            return JobRunOutcome::SkippedLockHeld;
         }
     };
+
+    if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+        let _ = job_lock.unlock();
+        return JobRunOutcome::CancelledBeforeLaunch;
+    }
 
     let run_id = new_run_id(ran_at);
 
@@ -379,7 +437,7 @@ async fn run_job_locked(
             )
             .await;
             let _ = job_lock.unlock();
-            return RunOneOutcome::Ran {
+            return JobRunOutcome::Ran {
                 run_id,
                 status: Status::Failed,
             };
@@ -419,7 +477,7 @@ async fn run_job_locked(
             )
             .await;
             let _ = job_lock.unlock();
-            return RunOneOutcome::Ran {
+            return JobRunOutcome::Ran {
                 run_id,
                 status: Status::Failed,
             };
@@ -436,7 +494,7 @@ async fn run_job_locked(
             )
             .await;
             let _ = job_lock.unlock();
-            return RunOneOutcome::Ran {
+            return JobRunOutcome::Ran {
                 run_id,
                 status: Status::Failed,
             };
@@ -465,7 +523,7 @@ async fn run_job_locked(
             )
             .await;
             let _ = job_lock.unlock();
-            return RunOneOutcome::Ran {
+            return JobRunOutcome::Ran {
                 run_id,
                 status: Status::Failed,
             };
@@ -569,7 +627,7 @@ async fn run_job_locked(
     .await;
 
     let _ = job_lock.unlock();
-    RunOneOutcome::Ran { run_id, status }
+    JobRunOutcome::Ran { run_id, status }
 }
 
 async fn mark_run_blocking(
@@ -580,10 +638,16 @@ async fn mark_run_blocking(
     err_msg: String,
     ran_at: i64,
 ) {
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = store.mark_run(&name, &run_id, status, &err_msg, ran_at);
+    let job_name = name.clone();
+    match tokio::task::spawn_blocking(move || {
+        store.mark_run(&name, &run_id, status, &err_msg, ran_at)
     })
-    .await;
+    .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => eprintln!("routines: mark_run {job_name}: {err}"),
+        Err(err) => eprintln!("routines: mark_run {job_name} join: {err}"),
+    }
 }
 
 pub(crate) fn format_command_argv(spec: &SpawnSpec) -> Vec<String> {
@@ -656,16 +720,31 @@ impl Utf8ChunkBuffer {
     }
 }
 
-fn append_summary(buf: &mut String, text: &str) {
-    if buf.len() >= SUMMARY_HEAD_BYTES || text.is_empty() {
-        return;
+struct SummaryBuf {
+    text: String,
+    truncated: bool,
+}
+
+impl SummaryBuf {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            truncated: false,
+        }
     }
-    let remaining = SUMMARY_HEAD_BYTES - buf.len();
-    if text.len() <= remaining {
-        buf.push_str(text);
-    } else {
-        let cut = floor_char_boundary(text, remaining);
-        buf.push_str(&text[..cut]);
+
+    fn push(&mut self, text: &str) {
+        if self.truncated || self.text.len() >= SUMMARY_HEAD_BYTES || text.is_empty() {
+            return;
+        }
+        let remaining = SUMMARY_HEAD_BYTES - self.text.len();
+        if text.len() <= remaining {
+            self.text.push_str(text);
+        } else {
+            let cut = floor_char_boundary(text, remaining);
+            self.text.push_str(&text[..cut]);
+            self.truncated = true;
+        }
     }
 }
 
@@ -745,7 +824,7 @@ pub(crate) async fn execute_process_tree(
         }
     });
 
-    let summary_buf = Arc::new(Mutex::new(String::new()));
+    let summary_buf = Arc::new(Mutex::new(SummaryBuf::new()));
     let stdout_utf8 = Arc::new(Mutex::new(Utf8ChunkBuffer::new()));
     let stderr_utf8 = Arc::new(Mutex::new(Utf8ChunkBuffer::new()));
 
@@ -774,10 +853,10 @@ pub(crate) async fn execute_process_tree(
                         .unwrap_or_else(|e| e.into_inner())
                         .push(bytes);
                     if !text.is_empty() {
-                        append_summary(
-                            &mut sum_out.lock().unwrap_or_else(|e| e.into_inner()),
-                            &text,
-                        );
+                        sum_out
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(&text);
                         let _ = tx_out.send(StreamChunk::Stdout(text));
                     }
                 }),
@@ -843,10 +922,10 @@ pub(crate) async fn execute_process_tree(
         .unwrap_or_else(|e| e.into_inner())
         .finish();
     if !tail_out.is_empty() {
-        append_summary(
-            &mut summary_buf.lock().unwrap_or_else(|e| e.into_inner()),
-            &tail_out,
-        );
+        summary_buf
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(&tail_out);
         let _ = tx.send(StreamChunk::Stdout(tail_out));
     }
     let tail_err = stderr_utf8
@@ -863,6 +942,7 @@ pub(crate) async fn execute_process_tree(
     let summary = summary_buf
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .text
         .trim_end_matches(['\r', '\n'])
         .to_owned();
 

@@ -58,7 +58,7 @@ impl Store {
 
     pub fn list(&self) -> Result<Vec<Job>, RoutineError> {
         let _guard = self.mu.read().unwrap_or_else(|e| e.into_inner());
-        if !self.path.exists() {
+        if !self.path.try_exists()? {
             return Ok(Vec::new());
         }
         let _flock = FileLock::lock_shared_if_exists(&self.lock_path())?;

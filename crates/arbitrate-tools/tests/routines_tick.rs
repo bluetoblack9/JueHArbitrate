@@ -99,24 +99,53 @@ fn cmd_fail(code: i32) -> SpawnSpec {
 }
 
 #[cfg(unix)]
-fn cmd_sleep() -> SpawnSpec {
+fn cmd_sleep_with_ready_marker(marker: &Path) -> SpawnSpec {
     SpawnSpec {
         program: PathBuf::from("/bin/sh"),
-        args: vec!["-c".into(), "sleep 30".into()],
+        args: vec![
+            "-c".into(),
+            "printf ok > \"$1\"; sleep 30".into(),
+            "sh".into(),
+            marker.to_string_lossy().into_owned(),
+        ],
         cwd: None,
         env: None,
     }
 }
 
 #[cfg(windows)]
-fn cmd_sleep() -> SpawnSpec {
+fn cmd_sleep_with_ready_marker(marker: &Path) -> SpawnSpec {
+    let file_name = marker
+        .file_name()
+        .expect("ready marker must have a file name")
+        .to_string_lossy();
     SpawnSpec {
-        program: PathBuf::from("powershell.exe"),
+        program: PathBuf::from("cmd.exe"),
         args: vec![
-            "-NoProfile".into(),
-            "-Command".into(),
-            "Start-Sleep -Seconds 30".into(),
+            "/C".into(),
+            format!("echo ok>{file_name} & ping -n 30 127.0.0.1 >nul"),
         ],
+        cwd: marker.parent().map(Path::to_path_buf),
+        env: None,
+    }
+}
+
+#[cfg(unix)]
+fn cmd_sleep_with_child() -> SpawnSpec {
+    // Spawns a background child holding stdout open to verify process-tree kill & bounded drain.
+    SpawnSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), "(sleep 30) & wait".into()],
+        cwd: None,
+        env: None,
+    }
+}
+
+#[cfg(windows)]
+fn cmd_sleep_with_child() -> SpawnSpec {
+    SpawnSpec {
+        program: PathBuf::from("cmd.exe"),
+        args: vec!["/C".into(), "ping -n 30 127.0.0.1 >nul".into()],
         cwd: None,
         env: None,
     }
@@ -138,12 +167,13 @@ fn cmd_big_utf8() -> SpawnSpec {
 
 #[cfg(windows)]
 fn cmd_big_utf8() -> SpawnSpec {
+    // Write raw UTF-8 bytes directly to stdout stream (avoids SetConsoleOutputCP failure under CREATE_NO_WINDOW).
     SpawnSpec {
         program: PathBuf::from("powershell.exe"),
         args: vec![
             "-NoProfile".into(),
             "-Command".into(),
-            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $line = '你好世界' * 64; 1..250 | ForEach-Object { [Console]::WriteLine($line) }".into(),
+            "$s=[Console]::OpenStandardOutput(); $b=[Text.Encoding]::UTF8.GetBytes(('你好世界'*32)+[char]10); 1..250|ForEach-Object{$s.Write($b,0,$b.Length)}; $s.Flush()".into(),
         ],
         cwd: None,
         env: None,
@@ -432,19 +462,30 @@ async fn tick_failure_timeout_cancel_and_large_utf8_output() {
         store.delete(&format!("par-{i}")).unwrap();
     }
 
-    // 2. Non-zero exit -> Failed.
-    store
-        .create(
-            make_job("failjob", "@every 5m", Some(now_secs)),
-            CreateOptions::default(),
-        )
-        .unwrap();
+    // 2. Non-zero exit -> Failed + webhook/speaker fire cron.failed AFTER store.mark_run commits.
+    let mut fj_def = make_job("failjob", "@every 5m", Some(now_secs));
+    fj_def.notify = NotifyPolicy::Never;
+    store.create(fj_def, CreateOptions::default()).unwrap();
+    let fail_hooks = Arc::new(Mutex::new(Vec::<String>::new()));
+    let fh_w = Arc::clone(&fail_hooks);
+    let fh_s = Arc::clone(&fail_hooks);
+    let store_check = Arc::clone(&store);
     tick(
         Arc::clone(&store),
         TickOptions {
             clock: Some(Arc::new(move || (now_secs, now_sys))),
             subprocess: Some(Arc::new(|_, _| Ok(cmd_fail(7)))),
             cron_dir: Some(cron_dir.clone()),
+            webhook: Some(Arc::new(move |ev, _, _| {
+                // Verify mark_run already committed before notifications fire.
+                let committed = store_check.get("failjob").unwrap();
+                assert_eq!(committed.last_status, Status::Failed);
+                assert_eq!(committed.run_count, 1);
+                fh_w.lock().unwrap().push(format!("webhook:{ev}"));
+            })),
+            speaker: Some(Arc::new(move |ev, _, _| {
+                fh_s.lock().unwrap().push(format!("speaker:{ev}"));
+            })),
             ..TickOptions::default()
         },
         None,
@@ -454,30 +495,52 @@ async fn tick_failure_timeout_cancel_and_large_utf8_output() {
     let fj = store.get("failjob").unwrap();
     assert_eq!(fj.last_status, Status::Failed);
     assert!(!fj.last_error.is_empty());
+    assert_eq!(
+        fail_hooks.lock().unwrap().as_slice(),
+        ["webhook:cron.failed", "speaker:cron.failed"]
+    );
 
-    // 3. Timeout kills process tree -> Status::Killed + error "timeout".
+    // 3. Timeout kills process tree (including child holding pipe) within bounded time -> Status::Killed + "timeout".
     store
         .create(
             make_job("slowjob", "@every 5m", Some(now_secs)),
             CreateOptions::default(),
         )
         .unwrap();
+    let kill_hooks = Arc::new(Mutex::new(Vec::<String>::new()));
+    let kh_w = Arc::clone(&kill_hooks);
+    let kh_s = Arc::clone(&kill_hooks);
+    let timeout_started = std::time::Instant::now();
     tick(
         Arc::clone(&store),
         TickOptions {
             clock: Some(Arc::new(move || (now_secs, now_sys))),
-            subprocess: Some(Arc::new(|_, _| Ok(cmd_sleep()))),
+            subprocess: Some(Arc::new(|_, _| Ok(cmd_sleep_with_child()))),
             run_timeout: Some(Duration::from_millis(200)),
             cron_dir: Some(cron_dir.clone()),
+            webhook: Some(Arc::new(move |ev, _, _| {
+                kh_w.lock().unwrap().push(format!("webhook:{ev}"));
+            })),
+            speaker: Some(Arc::new(move |ev, _, _| {
+                kh_s.lock().unwrap().push(format!("speaker:{ev}"));
+            })),
             ..TickOptions::default()
         },
         None,
     )
     .await
     .unwrap();
+    assert!(
+        timeout_started.elapsed() < Duration::from_secs(10),
+        "timeout + bounded cleanup must not hang waiting for 30s child"
+    );
     let sj = store.get("slowjob").unwrap();
     assert_eq!(sj.last_status, Status::Killed);
     assert_eq!(sj.last_error, "timeout");
+    assert_eq!(
+        kill_hooks.lock().unwrap().as_slice(),
+        ["webhook:cron.killed", "speaker:cron.killed"]
+    );
 
     // 4. Parent cancel kills running job, skips new triggers, and returns Err(Cancelled { partial }).
     let triggers_dir = cron_dir.join("triggers");
@@ -501,16 +564,24 @@ async fn tick_failure_timeout_cancel_and_large_utf8_output() {
             CreateOptions::default(),
         )
         .unwrap();
+    let ready_marker = dir.path().join("canceljob.ready");
+    let marker_for_spawn = ready_marker.clone();
+    let marker_for_wait = ready_marker.clone();
     let (cancel_src, cancel_sig) = CancelSource::new();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let start = std::time::Instant::now();
+        while !marker_for_wait.exists() && start.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         cancel_src.cancel();
     });
     let err = tick(
         Arc::clone(&store),
         TickOptions {
             clock: Some(Arc::new(move || (now_secs, now_sys))),
-            subprocess: Some(Arc::new(|_, _| Ok(cmd_sleep()))),
+            subprocess: Some(Arc::new(move |_, _| {
+                Ok(cmd_sleep_with_ready_marker(&marker_for_spawn))
+            })),
             run_timeout: Some(Duration::from_secs(30)),
             cron_dir: Some(cron_dir.clone()),
             ..TickOptions::default()
@@ -519,6 +590,10 @@ async fn tick_failure_timeout_cancel_and_large_utf8_output() {
     )
     .await
     .unwrap_err();
+    assert!(
+        ready_marker.exists(),
+        "child must signal ready marker before cancellation"
+    );
     assert!(matches!(
         err,
         RoutineError::Cancelled { partial } if partial.triggers_dispatched == 0
@@ -562,4 +637,196 @@ async fn tick_failure_timeout_cancel_and_large_utf8_output() {
     assert!(!summary.is_empty());
     assert!(summary.len() <= 1024);
     assert!(summary.starts_with("你好世界"));
+    assert!(!summary.contains('\u{FFFD}'));
+
+    // Reconstruct full stdout stream across all 8 KiB chunks and verify zero UTF-8 corruption.
+    let mut full_stdout = String::new();
+    for line in rec_text.lines().skip(1) {
+        let ev: serde_json::Value = serde_json::from_str(line).unwrap();
+        if ev["event"] == "stdout" {
+            full_stdout.push_str(ev["data"].as_str().unwrap());
+        }
+    }
+    assert!(
+        full_stdout.len() >= 90_000,
+        "expected >90 KiB multi-chunk UTF-8 stream, got {} bytes",
+        full_stdout.len()
+    );
+    assert!(
+        !full_stdout.contains('\u{FFFD}'),
+        "cross-chunk UTF-8 decoding must not corrupt multi-byte characters"
+    );
+    assert_eq!(full_stdout.lines().count(), 250);
+}
+
+#[tokio::test]
+async fn tick_idle_and_alongside_triggers_and_pre_cancelled_preserves_oneshot() {
+    let dir = TempDir::new().unwrap();
+    let cron_dir = dir.path().join("cron");
+    let triggers_dir = cron_dir.join("triggers");
+    std::fs::create_dir_all(&triggers_dir).unwrap();
+    let now_secs: i64 = 1_780_000_500;
+    let now_sys = UNIX_EPOCH + Duration::from_secs(now_secs as u64);
+    let old_mtime = now_sys - Duration::from_secs(10);
+
+    let store = Arc::new(Store::with_clock(
+        cron_dir.join("jobs.jsonl"),
+        Arc::new(move || now_secs),
+    ));
+
+    // 1. Pre-cancelled tick & run_one must NOT delete max_runs=1 job or fire notifications.
+    let mut oneshot = make_job("preserve-me", "@every 5m", Some(now_secs));
+    oneshot.max_runs = 1;
+    store.create(oneshot, CreateOptions::default()).unwrap();
+    let notif_hits = Arc::new(AtomicUsize::new(0));
+    let nh = Arc::clone(&notif_hits);
+    let (pre_src, pre_sig) = CancelSource::new();
+    pre_src.cancel();
+
+    let err = tick(
+        Arc::clone(&store),
+        TickOptions {
+            clock: Some(Arc::new(move || (now_secs, now_sys))),
+            subprocess: Some(Arc::new(|_, _| Ok(cmd_ok("should-not-run")))),
+            cron_dir: Some(cron_dir.clone()),
+            notifier: Some(Arc::new(move |_, _| {
+                nh.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+            ..TickOptions::default()
+        },
+        Some(pre_sig.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, RoutineError::Cancelled { partial } if partial.fired == 0));
+    assert!(
+        store.get("preserve-me").is_ok(),
+        "pre-cancelled tick must preserve max_runs=1 job"
+    );
+    assert_eq!(notif_hits.load(Ordering::SeqCst), 0);
+
+    let err2 = run_one(
+        Arc::clone(&store),
+        "preserve-me",
+        TickOptions {
+            clock: Some(Arc::new(move || (now_secs, now_sys))),
+            subprocess: Some(Arc::new(|_, _| Ok(cmd_ok("should-not-run")))),
+            cron_dir: Some(cron_dir.clone()),
+            ..TickOptions::default()
+        },
+        Some(pre_sig),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err2, RoutineError::Cancelled { .. }));
+    assert!(store.get("preserve-me").is_ok());
+
+    // 1b. Cancellation firing inside resolve_now (after store.get, before run_job_locked launch)
+    // must return Err(Cancelled), NOT Ok(SkippedLockHeld), and preserve max_runs=1 job.
+    let (mid_src, mid_sig) = CancelSource::new();
+    let mid_src = Arc::new(mid_src);
+    let mid_src_clock = Arc::clone(&mid_src);
+    let err3 = run_one(
+        Arc::clone(&store),
+        "preserve-me",
+        TickOptions {
+            clock: Some(Arc::new(move || {
+                mid_src_clock.cancel();
+                (now_secs, now_sys)
+            })),
+            subprocess: Some(Arc::new(|_, _| Ok(cmd_ok("should-not-run")))),
+            cron_dir: Some(cron_dir.clone()),
+            ..TickOptions::default()
+        },
+        Some(mid_sig),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err3, RoutineError::Cancelled { .. }),
+        "mid-window cancel in run_one must return Err(Cancelled), got {err3:?}"
+    );
+    assert!(store.get("preserve-me").is_ok());
+
+    // 1c. Cancellation firing inside resolve_now during tick() must return Err(Cancelled) with fired == 0.
+    let (mid_tick_src, mid_tick_sig) = CancelSource::new();
+    let mid_tick_src = Arc::new(mid_tick_src);
+    let mid_tick_clock = Arc::clone(&mid_tick_src);
+    let err4 = tick(
+        Arc::clone(&store),
+        TickOptions {
+            clock: Some(Arc::new(move || {
+                mid_tick_clock.cancel();
+                (now_secs, now_sys)
+            })),
+            subprocess: Some(Arc::new(|_, _| Ok(cmd_ok("should-not-run")))),
+            cron_dir: Some(cron_dir.clone()),
+            ..TickOptions::default()
+        },
+        Some(mid_tick_sig),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        err4,
+        RoutineError::Cancelled { partial } if partial.fired == 0 && partial.considered == 1
+    ));
+    assert!(store.get("preserve-me").is_ok());
+
+    // 2. Same tick dispatches both due cron job AND trigger file.
+    let trig1 = triggers_dir.join("alongside.json");
+    std::fs::write(&trig1, r#"{"trigger_id":"with-job","prompt":"hi"}"#).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&trig1)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(old_mtime))
+        .unwrap();
+
+    let res = tick(
+        Arc::clone(&store),
+        TickOptions {
+            clock: Some(Arc::new(move || (now_secs, now_sys))),
+            subprocess: Some(Arc::new(|j, _| Ok(cmd_ok(&j.name)))),
+            cron_dir: Some(cron_dir.clone()),
+            ..TickOptions::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.fired, 1);
+    assert_eq!(res.triggers_dispatched, 1);
+    assert!(!trig1.exists());
+    assert!(matches!(
+        store.get("preserve-me"),
+        Err(RoutineError::JobNotFound(_))
+    ));
+
+    // 3. Idle tick (0 due jobs) still dispatches trigger file.
+    let trig2 = triggers_dir.join("idle.json");
+    std::fs::write(&trig2, r#"{"trigger_id":"idle-trig","prompt":"hi"}"#).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&trig2)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(old_mtime))
+        .unwrap();
+
+    let res_idle = tick(
+        Arc::clone(&store),
+        TickOptions {
+            clock: Some(Arc::new(move || (now_secs, now_sys))),
+            subprocess: Some(Arc::new(|j, _| Ok(cmd_ok(&j.name)))),
+            cron_dir: Some(cron_dir.clone()),
+            ..TickOptions::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_idle.fired, 0);
+    assert_eq!(res_idle.triggers_dispatched, 1);
+    assert!(!trig2.exists());
 }

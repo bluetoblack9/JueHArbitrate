@@ -83,12 +83,14 @@ async fn wakeup_metadata_validation_wire_failures_and_cancel() {
 
     let ctx = make_ctx(dir.path(), Workflow::None);
 
-    // Missing fields & delay_seconds=0 -> InvalidArgs.
+    // Missing fields, delay_seconds=0, type mismatches, null, and unknown fields -> InvalidArgs.
     for bad in [
         r#"{}"#,
         r#"{"delay_seconds":300}"#,
         r#"{"prompt":"hi"}"#,
         r#"{"delay_seconds":0,"prompt":"hi"}"#,
+        r#"{"delay_seconds":null,"prompt":"hi"}"#,
+        r#"{"delay_seconds":"60","prompt":"hi"}"#,
         r#"{"delay_seconds":300,"prompt":"hi","extra":1}"#,
     ] {
         let err = tool.execute(&ctx, bad).await.unwrap_err();
@@ -99,7 +101,9 @@ async fn wakeup_metadata_validation_wire_failures_and_cancel() {
     }
 
     // Wire-format range / length failures (must not create cron_dir).
+    let min_i64_args = format!(r#"{{"delay_seconds":{},"prompt":"hi"}}"#, i64::MIN);
     for (args, expected_reason) in [
+        (min_i64_args.as_str(), "delay_too_short"),
         (r#"{"delay_seconds":-10,"prompt":"hi"}"#, "delay_too_short"),
         (r#"{"delay_seconds":1,"prompt":"hi"}"#, "delay_too_short"),
         (r#"{"delay_seconds":59,"prompt":"hi"}"#, "delay_too_short"),
@@ -120,6 +124,29 @@ async fn wakeup_metadata_validation_wire_failures_and_cancel() {
     let huge_args = serde_json::json!({"delay_seconds": 300, "prompt": huge}).to_string();
     let out = tool.execute(&ctx, &huge_args).await.unwrap();
     assert!(out.starts_with("[schedule: failed reason=prompt_too_long]"));
+    assert!(!cron_dir.exists(), "prompt_too_long must not write disk");
+
+    // Exact inclusive boundaries (60s, 86400s, and 32 KiB prompt) succeed.
+    let exact_32k = "b".repeat(32 * 1024);
+    for (delay, prompt) in [
+        (60i64, "min delay"),
+        (86_400i64, "max delay"),
+        (300i64, exact_32k.as_str()),
+    ] {
+        let b_dir = TempDir::new().unwrap();
+        let b_store = Arc::new(Store::with_clock(
+            b_dir.path().join("jobs.jsonl"),
+            Arc::new(move || now),
+        ));
+        let b_tool = WakeupTool::new(b_store).with_clock(Arc::new(move || now));
+        let raw = serde_json::json!({"delay_seconds": delay, "prompt": prompt}).to_string();
+        let res = b_tool.execute(&ctx, &raw).await.unwrap();
+        assert!(
+            res.starts_with("[schedule: waking at "),
+            "boundary delay={delay} len={} should succeed, got {res}",
+            prompt.len()
+        );
+    }
 
     // Cancelled context.
     let (src, sig) = CancelSource::new();
@@ -178,6 +205,16 @@ async fn wakeup_plan_analyze_denied_with_zero_disk_writes_on_empty_and_existing_
         .await
         .unwrap_err();
     assert!(err3.is_denied());
+    // Validation failures on existing jobs.jsonl must also leave the file byte-identical.
+    assert!(
+        tool.execute(&normal_ctx, r#"{"delay_seconds":0,"prompt":"x"}"#)
+            .await
+            .is_err()
+    );
+    let _ = tool
+        .execute(&normal_ctx, r#"{"delay_seconds":10,"prompt":"x"}"#)
+        .await
+        .unwrap();
     let after = std::fs::read(&jobs_path).unwrap();
     assert_eq!(before, after);
 }

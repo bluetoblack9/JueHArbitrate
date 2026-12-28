@@ -160,6 +160,12 @@ impl Job {
                 self.name
             )));
         }
+        if self.prompt.is_empty() {
+            return Err(RoutineError::InvalidJob(format!(
+                "routines: job {:?} missing prompt",
+                self.name
+            )));
+        }
         let wire = JobWire {
             schema_version: Some(SCHEMA_VERSION),
             name: self.name.clone(),
