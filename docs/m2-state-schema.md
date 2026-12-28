@@ -489,6 +489,7 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
 | `opencode-catalog.json` | `Catalogue::refresh` 传 `cache_path = None` | 仅在内存中发布新快照 |
 | 工作树（M4） | 跳过启动救援与孤儿回收，不自动创建管理目录、锁、引用或记录 | 只读列表可用，明确获批的创建和退出按 D11 独立执行 |
 | 子代理（M4） | 不开放 `agent` 工具，启动时严格跳过孤儿协调与通知回填，不写 `subagents.jsonl`、`.lock` 或子转录 | 只读加载自定义代理定义与 `/agents types` 可用；`/agents` 提示不可用 |
+| 定时调度与唤醒（M4 Plan 5–6） | `Store::list` 缺文件/缺锁零写盘；`schedule_wakeup` 在 `PlanAnalyze` 或参数失败时零写盘；宿主在 `--no-save` 下不注册 `schedule_wakeup`（Plan 6 接线） | 只读列举已有 `jobs.jsonl` 不建目录或 `.lock` |
 | 显式获批工具（如 `-yolo` 下 `write`/`edit`/`bash`）与已信任 hook 自身外部副作用 | 按各自权限/信任契约独立处理，不属产品自动持久化 | — |
 
 ### 9.2 M2.4 / M2.5 Linux musl CI 演进计划
@@ -528,3 +529,22 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
 - **D08 并行存活边界与旧父锁暂持**：`Store::probe_session_lock(id)` 先验 ID，再经 `open_private_regular` 只读打开 `<sessions-dir>/<id>.lock`（绝不创建 `.lock`，拒绝符号链接/重解析点/目录/FIFO/多硬链接），缺失返 `Inactive`，常规文件调用 `File::try_lock_shared()`（`WouldBlock` → `Alive`，获锁后立即 `unlock()` → `Inactive`，其他异常 → `Error`）。`SubagentStore::reconcile_orphans` 按唯一 `parent_sid` 缓存探针结果：本进程自有 `own_parent_sid` 短路直接标 `orphaned`，其余仅 `Inactive` 追加 `orphaned`，`Alive` 与 `Error` 保守跳过（后者记入诊断）。启动协调在项目索引写锁内复核候选仍为 `Active`，再批量追加，避免多个进程重复标记。等待锁约 1 秒仍未获得则返回诊断，不阻塞本次启动，后续启动可重试。`/compact` 与 `/branch` 在清理旧检查点后通过 `SessionWriter::into_lock()` 将旧父锁交由子代理管理器暂持，直至该旧父会话下全部活跃后台子代理终态写盘完毕后释放。
 - **增量跟踪 `Follower`**：位于 `arbitrate-state::subagents`（纯 `std::fs`，零 `tokio`/网络，与 `Manager` 解耦供 M5 SSE 复用）。构造与轮询均经 `open_private_regular` 读取完整 `\n` 结尾的 v1 行：构造期单句柄静默预填 `by_sid` 并仅推进完整行偏移（不跳过末尾半行）；轮询期遇截断（`file_len < offset`）清空重置并重放，仅对新 `started` 与合法终态迁移产出 `FollowPush`，跳过 `notified`/重复起点/非 v1/坏行，且非常规文件或打开失败不改 `offset`。
 - `sessions/<parent_sid>/subagents/<sub_sid>/transcript.jsonl` 在成功时以独立相邻锁首次原子发布，禁止覆盖。沿用 §2 的 v1 头和消息行。`last_assistant` 核对版本与子 SID，只从已提交范围读取最后非空 assistant 内容。仅 `Completed` 可续作，未提交成功终态的残留转录不得恢复。续作经 `load_transcript` 校验父子 ID、祖先目录边界与 `open_private_regular` 后严格解码（校验 v1 头、`header.id == sub_sid`，拒绝已提交前缀错误与损坏尾行；仅含头允许空消息），并仅在内存中执行 `Session::repair()` 修补尾部未配对 `tool_calls`/空工具结果（零写盘）。子历史不写回父历史；续作生成新子 ID 与全新 `Tracker`，绝不重复计入旧转录成本。父累计通过 `Tracker::cumulative_with_cost()` 原子配对读取，恢复时只载入已锁定的父基线。
+
+## §12 定时调度与运行记录（M4 Plan 5）
+
+`Paths::cron_dir` 指向 `~/.arbitrate/cron/`（受 `SEEK_HOME` 覆盖），目录权限按 §1 懒建为 `0700`，内部持久化文件 `jobs.jsonl` 与 `runs/<run_id>.jsonl` 统一使用 Rust 自有 `schema_version = 1`、UTC `i64` Unix 秒及 `0600` 权限，绝不发现、读取或迁移 `~/.seek/cron/`。
+
+- **`jobs.jsonl`**：每行一条 `schema_version = 1` 的 `Job` JSON 对象，字段包含 `name`（严格匹配 `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`）、`schedule`（`@hourly`/`@daily`/`@midnight`/`@weekly`/`@every <dur>` 或纯 `std` UTC 5 字段 cron，`@every` 最小 60s 且拒绝非整秒亚秒余数）、`prompt`、可选 `project_root`、`created_at`、可选 `next_run_at`/`last_run_at`/`last_run_id`/`last_error`、`last_status`（`scheduled`/`completed`/`failed`/`killed`）、`max_runs`/`run_count`、`yolo`、`notify`（`always`/`on_failure`/`never`）、`autopilot`、`goal`。
+  - 写路径经进程内 `RwLock` 写锁 + 常驻相邻阻塞锁 `jobs.jsonl.lock` 串行化，并通过 `write_atomic_0600` 原子替换；读路径取进程内读锁，仅在 `jobs.jsonl` 与 `jobs.jsonl.lock` 均已存在时经非跟随只读句柄持 `File::lock_shared()`，缺文件或无锁时零建目录、零建锁（遵守 `D10`）。
+  - 严格损坏门禁：任一非空行 JSON 损坏、缺少或非 `1` 的 `schema_version`、非法 `name`/`schedule` 或重复 `name` 均直接返回 `RoutineError::CorruptStore { line, reason }`，绝不静默跳过并在后续重写时丢失任务。
+  - `create(force = true)` 采用新周期的 `next_run_at`，同时保留历史 `created_at`/`run_count`/`last_run_*`/`last_status`/`last_error`；`mark_run` 在 `max_runs > 0 && run_count >= max_runs` 时自动移除任务。
+- **三类常驻文件锁（遵守 `D08`）**：
+  - `cron/jobs.jsonl.lock`：`Store` 读-改-写跨进程互斥锁；
+  - `cron/tick.lock`：全局 `tick` 非阻塞互斥锁（冲突静默跳过）；
+  - `cron/runs/<job>.lock`：单任务非阻塞防重入锁（冲突静默跳过且不调用 `mark_run`、`run_one` 绕过 `tick.lock` 仅占单任务锁）。
+  - 锁文件跨运行常驻不删除；Unix 经 `O_NOFOLLOW` + `is_file()` + `fchmod 0600` 拒绝符号链接/目录，Windows 经纯 `std` `FILE_FLAG_OPEN_REPARSE_POINT`（`0x0020_0000`）+ `FILE_ATTRIBUTE_REPARSE_POINT`（`0x0400`）校验拒绝重解析点与目录。
+- **`runs/<run_id>.jsonl`**：`run_id` 为 `YYYYMMDD-HHMMSS-<16 小写 hex>`，以 `create_new` + `0600` 独占创建；首行为 `schema_version = 1` 头记录（`run_id`/`job_name`/`started_at`/`project_root?`/`command`/`yolo?`），后续为互斥串行追加的单行事件（`stdout`/`stderr`/`completed`/`failed`/`killed`，均带 `ts: i64`）。GC 双轴清理（默认 `100` 条 / `30` 天）严格仅删 `.jsonl` 普通文件，绝不触碰同目录 `<job>.lock`。
+- **公开外部文件契约（不附加 `schema_version`）**：
+  - `cron/triggers/<id>.json`：字段 `trigger_id`、`prompt`、可选 `created_at`（完整 RFC 3339 `YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`）、可选 `project_root`、`ttl_minutes`（0 = 无 TTL）。受 `1s` 静置期保护（`mtime > now` 或年龄 `< 1s` 静默跳过）；坏 JSON / 缺必填 / 非法 `created_at` 隔离移入 `triggers/.malformed/`（默认 GC `20` 条 / `14` 天，仅删 `.json`）；合法触发以内存临时 `trigger-<id>` 运行且永不写入 `jobs.jsonl`，消费后无论成败删除原文件。
+  - `cron/env`：opt-in dotenv 覆盖文件（缺失非致命、语法/权限错误致命），与宿主环境经跨平台去重 `merge_env`（Unix 精确键、Windows ASCII 大小写不敏感）合并后直接注入受控子 `arbitrate` 进程（有意不经 `childenv` 清洗），所有默认子进程参数均显式前置/携带 `--no-cron-tick` 防递归。
+- **`schedule_wakeup` 工具策略边界**：实现为非只读工具（`is_read_only() == false`），`plan_analyze_check` 与 `execute` 均在 `Workflow::PlanAnalyze` 返回 `PermissionDenied`（零写盘）；延迟限定 `60..=86400` 秒、提示上限 `32 KiB`，成功后以 `max_runs = 1` 写入 `jobs.jsonl` 并返回 `[schedule: waking at <RFC3339>] (job wakeup-...)`。Plan 5 暂不在 `tools/session.rs` 注册，保留 `D15` 27 工具白名单与 `mcptool/bridge.rs` 保留名守卫，留归 Plan 6 统一接线并接入 `--no-save` 不注册门禁。

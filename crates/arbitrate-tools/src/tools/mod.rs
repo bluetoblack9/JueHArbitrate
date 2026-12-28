@@ -22,6 +22,7 @@ pub mod skill;
 pub mod skillinstall;
 mod snapshotter;
 pub mod think;
+pub mod wakeup;
 pub mod webfetch;
 pub mod websearch;
 pub mod worktree;

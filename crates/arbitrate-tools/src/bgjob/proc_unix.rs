@@ -35,7 +35,7 @@ impl PipeReader {
         };
     }
 
-    pub(super) async fn consume(self, mut capture: impl FnMut(&[u8])) -> io::Result<()> {
+    pub(crate) async fn consume(self, mut capture: impl FnMut(&[u8])) -> io::Result<()> {
         set_nonblock(self.fd.as_raw_fd())?;
         // SAFETY: the exclusively owned FD remains valid while registered.
         let async_fd = unsafe { AsyncFd::register(self.fd) }?;
