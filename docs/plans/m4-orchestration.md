@@ -55,6 +55,13 @@
 - Plan 4 由 `arbitrate-agent::Notification` 提供 `event`、`title` 和 `body`，两个 CLI 入口形成报告后向可选异步回调派发一次，交付失败保持原报告和退出码。`goal` 按达成与停止发 `goal.completed` 或 `goal.stopped`。`autopilot` 仅在非空任务全部失败时发 `autopilot.failed`，其余报告发 `autopilot.completed`。Plan 6 接入 Webhook、飞书与交互通知，Plan 5 承接调度存储和唤醒。[通知值](../../crates/arbitrate-agent/src/lib.rs)、[CLI 回调](../../src/cli/unattended.rs)
 - 验证环境覆盖、执行记录、取消与超时、平台通知（Windows OS 桌面通知按上游与 D05 保持有意 no-op）、Webhook 事件过滤/重试（Webhook 按上游有意放行局域网/回环 `http://` 与 `https://`，区别于 `webfetch` [D14](../DECISIONS.md)）、飞书机器人及可注入的 `SpeakerDispatcher` 语音回调槽（真实 TTS 归 M5）。区分定时任务、触发文件、交互完成（`session_notify_seconds` 与 Esc 抑制）、goal 与 autopilot 的事件来源和失败处理；测试仅使用本机回环与替身。
 
+### 3.5 Plan 6 实装接口
+
+- 有盘会话由 `DynamicSessionSlots.wakeup` 接收可用的调度 Store，装配只读检查，首次写入时才创建目录。子会话的 `schedule_wakeup` 仍受父级已开放、子级有盘和工具交集约束。`--no-save` 跳过注册及自动 tick。工具保留名及分析态门控见 [D15](../DECISIONS.md) 和 [Schema §12](../m2-state-schema.md#12-定时调度与运行记录m4-plan-5)。
+- `CronBadgeProvider` 异步刷新只读调度快照，渲染只读内存计数。`SessionNotifier` 接收会话 ID、已有的 `Notification { event, title, body }` 及 `CancelSignal`。空闲回执按当前流核对后发出 `session.completed`，耗时达阈值且未被 Esc 取消才生成通知。关闭时取消网络任务。参见 [M3 §3.3](m3-tui.md#33-核心跨层-trait-与模块接口)。
+- 推送服务从用户配置建立共享客户端与飞书 token 缓存。桌面、可等待的 Webhook 及 Speaker 槽依次独立交付。调度父进程的 `cron.*` 与子进程的 goal/autopilot 报告是独立事件，用户按事件筛选。`--no-cron-tick` 仅控制自动扫描。CLI 已注入的报告回调优先于生产推送配置。[推送服务](../../crates/arbitrate-tools/src/routines/webhook.rs) · [Webhook 指南](../guide-webhooks.md)
+- 手动运行的 CLI 回执取本次结合执行与结算的结果，仅本次结算返回删除才显示自删。自动与手动在单任务锁内核实执行资格，结算在 Store 写锁内核对本次任务身份，避免旧扫描或同名改写让新任务被误执行、误计次。详见 [Plan 6 的 T3](../superpowers/plans/2026-12-28-m4-plan6-scheduler-integration.md)。
+
 ## 4. 验收与风险
 
 | 关注点 | 上游静态核对起点 | Rust 验收重点 |
@@ -71,7 +78,7 @@
 ## Review Status
 
 - **状态**：已通过（已冻结，仅限 M4 阶段概要拆分；后续 6 份具体执行计划仍须独立评审）
-- **计划基线**：正文第 1–65 行（含第 65 行末 LF，排除本节及前置空行），SHA-256 为 `e014652bdc0bd46303090207a8749082c2674b47fd6901be3d2903e423162af3`
+- **计划基线（历史冻结记录）**：评审时正文第 1–65 行（含第 65 行末 LF，排除本节及前置空行），SHA-256 为 `e014652bdc0bd46303090207a8749082c2674b47fd6901be3d2903e423162af3`
 - **本次阶段**：增量评审（阶段拆分概要粒度，继承前两轮完整评审）
 - **常规预算**：完整评审 2/3，首次增量评审 1/2
 - **后续阶段及本次实际轮次**：首次增量 1 轮，复核 §2–4 与 Plan 1 入口

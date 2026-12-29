@@ -34,6 +34,7 @@ use arbitrate_tools::{
     lspclient, mcpconfig, mcptool,
     permission::{Policy, Preference, Workflow},
     registry::Registry,
+    routines::store::Store as RoutineStore,
     tools::{
         self, CheckpointSlot, DynamicSessionSlots, SessionOptions, SessionToolError, SessionTools,
         SkillSetSlot, bash, plan, propose, skill, skillinstall,
@@ -728,6 +729,29 @@ impl<'a> SessionBuilder<'a> {
             process_limits: Default::default(),
             discovery: Default::default(),
         };
+        let mut wakeup_diagnostic = None;
+        let wakeup = if save {
+            let path = self.paths.cron_jobs();
+            let store = tokio::task::spawn_blocking(move || {
+                let store = RoutineStore::new(path);
+                store.check_creation_access().map(|()| store)
+            });
+            match store.await {
+                Ok(Ok(store)) => Some(Arc::new(store)),
+                Ok(Err(error)) => {
+                    wakeup_diagnostic = Some(format!(
+                        "wakeup: cron store unavailable, schedule_wakeup tool not registered: {error}"
+                    ));
+                    None
+                }
+                Err(error) => {
+                    wakeup_diagnostic = Some(format!("wakeup: cron store check failed: {error}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let dynamic_slots = DynamicSessionSlots {
             agent: subagents.as_ref().map(|m| {
                 (
@@ -737,6 +761,7 @@ impl<'a> SessionBuilder<'a> {
             }),
             checkpoint: save.then(|| checkpoint_slot.clone()),
             skills: Some(skills_slot.clone()),
+            wakeup,
         };
         let tools = Arc::new(
             tools::assemble_session_with_slots(
@@ -747,8 +772,15 @@ impl<'a> SessionBuilder<'a> {
                 Some(mcp),
                 cancel,
             )
-            .await?,
+            .await
+            .map_err(|error| match (error, wakeup_diagnostic.as_ref()) {
+                (error @ SessionToolError::UnknownTools { .. }, Some(warning)) => {
+                    SessionStartError::UnknownTools(format!("{error}\n{warning}"))
+                }
+                (error, _) => error.into(),
+            })?,
         );
+        diagnostics.extend(wakeup_diagnostic);
         if cancel.is_cancelled() {
             tools.shutdown().await;
             return Err(SessionStartError::Cancelled);

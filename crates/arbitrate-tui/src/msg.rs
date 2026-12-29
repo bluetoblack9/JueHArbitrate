@@ -20,6 +20,13 @@ pub struct GoalToken {
     pub request: u64,
 }
 
+/// Identity captured when the active stream enters the wait-idle barrier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamingTurn {
+    pub session_id: String,
+    pub submission: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Target {
     Help,
@@ -68,8 +75,10 @@ pub enum Msg {
     Prepared(u64, Result<Prepared, String>),
     Started(u64, Result<String, String>),
     ModeChanged(Mode, Result<(), String>),
-    Idle(u64),
-    IdleSynced(u64, crate::ports::IdleSync),
+    Idle(StreamingTurn, u64),
+    IdleSynced(StreamingTurn, u64, crate::ports::IdleSync),
+    CronRefreshed,
+    SessionNotified,
     Scanned(u64, Vec<String>),
     Captured(u64, Option<Clipboard>),
     Predicted(u64, Option<(PredictionToken, String)>),
@@ -118,4 +127,5 @@ pub enum Effect {
     GoalJudge(GoalToken, String, arbitrate_agent::goal::TurnResult),
     CancelGoalJudge,
     GoalSubmit(GoalToken, String),
+    NotifySession(String, arbitrate_agent::Notification),
 }

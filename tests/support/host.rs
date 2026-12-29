@@ -53,6 +53,7 @@ fn dispatch() {
             .unwrap()
         });
         let host = Host {
+            cron_options: None,
             notifier: env::var_os("TEST_NOTIFICATION").map(|path| {
                 let fail = env::var_os("TEST_NOTIFICATION_FAIL").is_some();
                 std::sync::Arc::new(move |notice: arbitrate_agent::Notification| {

@@ -1,3 +1,5 @@
+#[path = "support/mcp_fixture.rs"]
+mod mcp_fixture;
 mod support;
 
 use std::fs;
@@ -24,9 +26,7 @@ use arbitrate_tools::{
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout};
 
-fn mock_path() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_mcp-mock"))
-}
+use mcp_fixture::mock_path;
 
 fn install_mock(directory: &Path) {
     let target = directory.join(mock_path().file_name().unwrap());

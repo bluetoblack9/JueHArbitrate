@@ -29,7 +29,7 @@ Commands:
   redo         redo file changes from a checkpoint
   hooks        list, check, trust, and audit shell hooks
   worktree     manage Git worktrees
-  cron         schedule prompts (planned)
+  cron         schedule prompts
   agents       manage typed-agent definitions
   keys         manage key bindings (planned)
   serve        run the remote control plane (planned)

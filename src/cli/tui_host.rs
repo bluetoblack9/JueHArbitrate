@@ -17,7 +17,9 @@ use arbitrate_state::{
     },
     skillstats,
 };
-use arbitrate_tools::{askuser, cancel::CancelSignal, worktree::Manager};
+use arbitrate_tools::{
+    askuser, cancel::CancelSignal, routines::store::Store as RoutineStore, worktree::Manager,
+};
 use arbitrate_tui::{
     clipimage::{self, GrabOptions},
     loop_driver::{
@@ -28,14 +30,21 @@ use arbitrate_tui::{
     model::{Mode, Startup},
     ports::{
         BoxFuture, CapturedOutput, Clipboard, CommandRequest as Request, CommandResult as Response,
-        Host, IdleSync, Prediction, Prepared, SubcommandRunner, Submission, TuiOptions,
-        WorktreePanelProvider, WorktreeRow,
+        CronBadgeProvider, Host, IdleSync, Prediction, Prepared, SessionNotifier, SubcommandRunner,
+        Submission, TuiOptions, WorktreePanelProvider, WorktreeRow,
     },
     render::Block,
     run::Runtime,
     statusbar::UsageSnapshot,
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::sync::mpsc;
 pub(super) struct Channels {
     slot: TurnCancelSlot,
@@ -118,6 +127,9 @@ pub(super) struct Options {
     pub resumed: bool,
     pub suggest: bool,
     pub warnings: Arc<dyn CheckpointSink>,
+    pub cron_store: Option<Arc<RoutineStore>>,
+    pub notifier: Option<super::headless::Notifier>,
+    pub session_notify_seconds: i64,
 }
 struct Services {
     session: Arc<SessionHost>,
@@ -126,6 +138,49 @@ struct Services {
     upgrader: Arc<Upgrader>,
     config_lock: tokio::sync::Mutex<()>,
 }
+struct CronBadge {
+    store: Arc<RoutineStore>,
+    count: AtomicUsize,
+}
+
+impl CronBadgeProvider for CronBadge {
+    fn badge_text(&self) -> Option<String> {
+        let count = self.count.load(Ordering::Relaxed);
+        (count > 0).then(|| format!("cron {count}"))
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            let store = self.store.clone();
+            let count = match tokio::task::spawn_blocking(move || store.try_list()).await {
+                Ok(Ok(Some(jobs))) => jobs.len(),
+                Ok(Ok(None)) => return,
+                Ok(Err(_)) | Err(_) => 0,
+            };
+            self.count.store(count, Ordering::Relaxed);
+        })
+    }
+}
+
+struct InteractiveNotifier(super::headless::Notifier);
+
+impl SessionNotifier for InteractiveNotifier {
+    fn notify_turn_complete(
+        &self,
+        _session_id: String,
+        notification: arbitrate_agent::Notification,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Ok(()),
+                result = async { (self.0)(notification).await } => result,
+            }
+        })
+    }
+}
+
 struct Worktrees(Arc<Manager>);
 
 impl WorktreePanelProvider for Worktrees {
@@ -328,6 +383,17 @@ pub(super) async fn run(
     let protected = GrabOptions::from_env(&paths, &options.cwd, options.no_save).protected_dirs;
     let mut ports = TuiOptions::new(session.clone());
     ports.no_save = options.no_save;
+    ports.session_notify_seconds = options.session_notify_seconds;
+    ports.m4_slots.cron = options.cron_store.take().map(|store| {
+        Arc::new(CronBadge {
+            store,
+            count: AtomicUsize::new(0),
+        }) as Arc<dyn CronBadgeProvider>
+    });
+    ports.m4_slots.notifier = options
+        .notifier
+        .take()
+        .map(|notify| Arc::new(InteractiveNotifier(notify)) as Arc<dyn SessionNotifier>);
     ports.m4_slots.goal = Some(session.clone());
     ports.m4_slots.worktrees =
         worktrees.map(|manager| Arc::new(Worktrees(manager)) as Arc<dyn WorktreePanelProvider>);
@@ -777,6 +843,59 @@ mod tests {
     use arbitrate_tui::ports::{AgentsQuery, SubagentPanelProvider};
     use std::fs::OpenOptions;
     use tokio::sync::watch;
+
+    #[tokio::test]
+    async fn cron_badge_tracks_external_changes_and_keeps_snapshot_during_lock_contention() {
+        use arbitrate_tools::routines::{
+            flock::FileLock,
+            job::{Job, Status},
+            store::CreateOptions,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::from_root(tmp.path().to_owned());
+        let store = Arc::new(RoutineStore::new(paths.cron_jobs()));
+        let badge = CronBadge {
+            store: store.clone(),
+            count: AtomicUsize::new(0),
+        };
+        badge.refresh().await;
+        assert_eq!(badge.badge_text(), None);
+        assert!(!paths.cron_dir().exists());
+
+        let job = Job::from_v1_json_line(
+            r#"{"schema_version":1,"name":"one-shot","schedule":"@every 1m","prompt":"fixture","max_runs":1,"last_status":"scheduled"}"#,
+        )
+        .unwrap();
+        store.create(job, CreateOptions::default()).unwrap();
+        // A valid atomic snapshot can predate the lock file.
+        let lock_path = paths.cron_dir().join("jobs.jsonl.lock");
+        std::fs::remove_file(&lock_path).unwrap();
+        badge.refresh().await;
+        assert_eq!(badge.badge_text().as_deref(), Some("cron 1"));
+        assert!(!lock_path.exists());
+
+        let good = std::fs::read(store.path()).unwrap();
+        {
+            let lock = FileLock::try_lock(&lock_path).unwrap().unwrap();
+            std::fs::write(store.path(), b"corrupt\n").unwrap();
+            tokio::time::timeout(Duration::from_secs(3), badge.refresh())
+                .await
+                .expect("badge refresh must not wait for the file lock");
+            assert_eq!(badge.badge_text().as_deref(), Some("cron 1"));
+            drop(lock);
+        }
+        badge.refresh().await;
+        assert_eq!(badge.badge_text(), None);
+        std::fs::write(store.path(), good).unwrap();
+        badge.refresh().await;
+        assert_eq!(badge.badge_text().as_deref(), Some("cron 1"));
+        store
+            .mark_run("one-shot", "fixture-run", Status::Completed, "", 200)
+            .unwrap();
+        badge.refresh().await;
+        assert_eq!(badge.badge_text(), None);
+    }
 
     struct IdleProvider;
     impl Provider for IdleProvider {

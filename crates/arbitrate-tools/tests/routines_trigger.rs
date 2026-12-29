@@ -132,6 +132,41 @@ fn write_trigger_with_mtime(path: &Path, body: &str, mtime: SystemTime) {
     f.set_times(FileTimes::new().set_modified(mtime)).unwrap();
 }
 
+#[tokio::test]
+async fn a_trigger_that_cannot_be_consumed_is_not_launched() {
+    let dir = TempDir::new().unwrap();
+    let inbox = dir.path().join("triggers");
+    let runs = dir.path().join("runs");
+    std::fs::create_dir(&inbox).unwrap();
+    let trigger = inbox.join("pending.json");
+    let now = SystemTime::now();
+    write_trigger_with_mtime(
+        &trigger,
+        r#"{"trigger_id":"pending","prompt":"only once"}"#,
+        now - Duration::from_secs(5),
+    );
+    let dispatched = process_triggers(TriggerProcessContext {
+        triggers_dir: &inbox,
+        runs_dir: &runs,
+        now_secs: now.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64,
+        now_system: now,
+        run_timeout: Duration::from_secs(5),
+        subprocess: Arc::new(move |_, _| {
+            // Withdraw the request between validation and actual admission.
+            std::fs::remove_file(&trigger).unwrap();
+            Ok(ok_spec("must not run"))
+        }),
+        notifier: None,
+        webhook: None,
+        speaker: None,
+        cancel: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(dispatched, 0);
+    assert_eq!(std::fs::read_dir(runs).unwrap().count(), 0);
+}
+
 #[test]
 fn parse_rfc3339_supports_offsets_fractions_leap_years_and_rejects_invalid() {
     assert_eq!(
@@ -285,6 +320,7 @@ async fn trigger_missing_dir_happy_ttl_malformed_fresh_future_and_non_json() {
         })),
         webhook: Some(Arc::new(move |ev, t, _| {
             w_ev.lock().unwrap().push(format!("webhook:{ev}:{t}"));
+            Box::pin(async {})
         })),
         speaker: Some(Arc::new(move |ev, t, _| {
             s_ev.lock().unwrap().push(format!("speaker:{ev}:{t}"));
@@ -414,6 +450,7 @@ async fn trigger_build_failure_not_counted_and_timeout_records_killed() {
         })),
         webhook: Some(Arc::new(move |ev, _, _| {
             f_w.lock().unwrap().push(format!("webhook:{ev}"));
+            Box::pin(async {})
         })),
         speaker: Some(Arc::new(move |ev, _, _| {
             f_s.lock().unwrap().push(format!("speaker:{ev}"));
@@ -458,6 +495,7 @@ async fn trigger_build_failure_not_counted_and_timeout_records_killed() {
         notifier: None,
         webhook: Some(Arc::new(move |ev, _, _| {
             h_clone.lock().unwrap().push(ev.to_owned());
+            Box::pin(async {})
         })),
         speaker: Some(Arc::new(move |ev, _, _| {
             s_clone.lock().unwrap().push(ev.to_owned());

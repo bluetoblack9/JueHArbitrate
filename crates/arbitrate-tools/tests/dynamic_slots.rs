@@ -526,3 +526,72 @@ async fn no_save_ignores_dynamic_checkpoint_slot() {
     assert!(!state_dir.exists());
     let _ = session.shutdown().await;
 }
+
+#[tokio::test]
+async fn child_wakeup_requires_an_authorized_parent_and_template_intersection() {
+    use arbitrate_tools::routines::store::Store as RoutineStore;
+    use arbitrate_tools::tools::assemble_child;
+
+    let fixture = TempFixture::new("child-wakeup");
+    let cwd = fixture.path();
+    let jobs = Arc::new(RoutineStore::new(cwd.join("cron/jobs.jsonl")));
+    let (_source, cancel) = CancelSource::new();
+    for (parent_whitelist, template, child_save, included) in [
+        ("schedule_wakeup", vec!["schedule_wakeup"], true, true),
+        ("schedule_wakeup", vec!["read"], true, false),
+        ("read", vec!["schedule_wakeup"], true, false),
+        ("schedule_wakeup", vec!["schedule_wakeup"], false, false),
+    ] {
+        let parent = assemble_session_with_slots(
+            Registry::new(),
+            full_m2_dependencies(cwd, None),
+            DynamicSessionSlots {
+                wakeup: Some(jobs.clone()),
+                ..Default::default()
+            },
+            SessionOptions {
+                whitelist: parent_whitelist,
+                ..Default::default()
+            },
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let allowed = template.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let child = assemble_child(
+            &parent,
+            &allowed,
+            full_m2_dependencies(cwd, None),
+            SessionOptions {
+                save: child_save,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(child.registry().contains("schedule_wakeup"), included);
+        if included {
+            let policy = Arc::new(Policy::new(cwd, Preference::Yolo).unwrap());
+            policy.set_workflow(arbitrate_tools::permission::Workflow::PlanAnalyze);
+            let result = child
+                .registry()
+                .dispatch(
+                    &ExecContext::with_cancel(policy, cancel.clone()),
+                    "schedule_wakeup",
+                    r#"{"delay_seconds":60,"prompt":"fixture"}"#,
+                )
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(arbitrate_tools::registry::ToolError::PermissionDenied(_))
+                ),
+                "{result:?}"
+            );
+        }
+        child.shutdown().await;
+        parent.shutdown().await;
+    }
+    assert!(!jobs.path().exists());
+}

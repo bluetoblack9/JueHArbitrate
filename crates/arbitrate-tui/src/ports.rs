@@ -5,8 +5,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use arbitrate_agent::Event;
 use arbitrate_agent::agent::SummaryError;
+use arbitrate_agent::{Event, Notification};
 use arbitrate_core::types::{FilePart, ImagePart, Message, Usage};
 use arbitrate_tools::cancel::CancelSignal;
 use tokio::sync::mpsc;
@@ -264,18 +264,20 @@ pub trait WorktreePanelProvider: Send + Sync {
     fn list(&self, cancel: CancelSignal) -> BoxFuture<'_, Result<Vec<WorktreeRow>, String>>;
 }
 
-/// M4 placeholder for scheduled routines / cron badge.
+/// Supplies an asynchronously refreshed, in-memory snapshot of registered routines.
 pub trait CronBadgeProvider: Send + Sync {
     fn badge_text(&self) -> Option<String>;
+    fn refresh(&self) -> BoxFuture<'_, ()>;
 }
 
-/// M4 placeholder for session-completion notifications (e.g. webhook).
+/// Delivers session-completion notifications outside the terminal loop.
 pub trait SessionNotifier: Send + Sync {
-    fn notify_turn_complete<'a>(
-        &'a self,
-        session_id: &'a str,
-        summary: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>>;
+    fn notify_turn_complete(
+        &self,
+        session_id: String,
+        notification: Notification,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<(), String>>;
 }
 
 /// Optional M4 extension slots; all default to `None` throughout M3.
@@ -305,6 +307,7 @@ pub struct TuiOptions {
     pub upgrade: Option<Arc<dyn UpgradeService>>,
     pub subcommands: Option<Arc<dyn SubcommandRunner>>,
     pub m4_slots: M4Slots,
+    pub session_notify_seconds: i64,
     pub no_save: bool,
 }
 
@@ -315,6 +318,7 @@ impl TuiOptions {
             upgrade: None,
             subcommands: None,
             m4_slots: M4Slots::default(),
+            session_notify_seconds: 60,
             no_save: false,
         }
     }

@@ -380,7 +380,12 @@ async fn all_builtin_schemas_and_meta() {
     let tools = assemble_session_with_slots(
         Registry::new(),
         deps,
-        trusted_slots(Arc::new(Spawner)),
+        DynamicSessionSlots {
+            wakeup: Some(Arc::new(arbitrate_tools::routines::store::Store::new(
+                fixture.0.join("cron/jobs.jsonl"),
+            ))),
+            ..trusted_slots(Arc::new(Spawner))
+        },
         SessionOptions::default(),
         None,
         &cancel,
@@ -409,6 +414,7 @@ async fn all_builtin_schemas_and_meta() {
         "propose",
         "read",
         "references",
+        "schedule_wakeup",
         "skill_commit",
         "skill_fetch",
         "think",
@@ -903,4 +909,36 @@ async fn sibling_child_sessions_have_independent_repeat_guards_and_observation_s
         .await
         .unwrap();
     assert!(!fourth_a_read_a.contains("[repeat-guard]"));
+}
+
+#[tokio::test]
+async fn preinjected_wakeup_cannot_satisfy_the_host_slot_or_whitelist() {
+    use arbitrate_tools::{routines::store::Store, tools::wakeup::WakeupTool};
+
+    let fixture = TestDirectory::new();
+    let (_source, cancel) = CancelSource::new();
+    let store = Arc::new(Store::new(fixture.0.join("cron/jobs.jsonl")));
+    let mut registry = Registry::new();
+    registry
+        .register(Arc::new(WakeupTool::new(store.clone())))
+        .unwrap();
+    assert!(matches!(
+        apply_tools_whitelist(&mut registry, "schedule_wakeup"),
+        Err(SessionToolError::UnknownTools { unknown, .. }) if unknown == ["schedule_wakeup"]
+    ));
+    assert!(matches!(
+        assemble_session_with_slots(
+            registry,
+            dependencies(&fixture.0, false, false),
+            DynamicSessionSlots {
+                wakeup: Some(store),
+                ..Default::default()
+            },
+            SessionOptions::default(),
+            None,
+            &cancel,
+        )
+        .await,
+        Err(SessionToolError::ReservedName(name)) if name == "schedule_wakeup"
+    ));
 }

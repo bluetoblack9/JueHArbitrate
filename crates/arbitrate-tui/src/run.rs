@@ -438,6 +438,7 @@ struct Jobs {
     capture: Option<CancelSource>,
     prediction: Option<CancelSource>,
     goal_judge: Option<CancelSource>,
+    notifications: Option<(CancelSource, CancelSignal)>,
     scan: Option<Arc<AtomicBool>>,
     pending: VecDeque<Block>,
 }
@@ -459,6 +460,9 @@ impl Jobs {
         cancel(&mut self.prepare);
         cancel(&mut self.prediction);
         cancel(&mut self.goal_judge);
+        if let Some((source, _)) = self.notifications.take() {
+            source.cancel();
+        }
     }
     fn cancel_commands(&mut self) {
         for (_, source) in std::mem::take(&mut self.commands) {
@@ -707,6 +711,22 @@ impl Jobs {
                     Msg::GoalJudged(token, verdict)
                 });
             }
+            Effect::NotifySession(session_id, notice) => {
+                if let Some(notifier) = rt.options.m4_slots.notifier.clone()
+                    && let Some(cancel) = self
+                        .notifications
+                        .as_ref()
+                        .map(|(_, signal)| signal.clone())
+                    && !cancel.is_cancelled()
+                {
+                    self.tasks.spawn(async move {
+                        let _ = notifier
+                            .notify_turn_complete(session_id, notice, cancel)
+                            .await;
+                        Msg::SessionNotified
+                    });
+                }
+            }
             Effect::CancelGoalJudge => cancel(&mut self.goal_judge),
             Effect::GoalSubmit(token, directive) => {
                 return Ok(Some(Msg::GoalSubmit(token, directive)));
@@ -732,7 +752,25 @@ pub async fn drive<B: Backend>(
     mut channels: LoopChannels,
     out: &mut impl Write,
 ) -> io::Result<()> {
-    let mut jobs = Jobs::default();
+    let mut jobs = Jobs {
+        notifications: Some(channels.external_cancel.child()),
+        ..Jobs::default()
+    };
+    model.set_session_notify_seconds(
+        rt.options
+            .m4_slots
+            .notifier
+            .as_ref()
+            .map(|_| rt.options.session_notify_seconds),
+    );
+    let cron = rt
+        .options
+        .m4_slots
+        .cron
+        .clone()
+        .filter(|_| !rt.options.no_save);
+    let mut cron_refresh = interval(Duration::from_secs(1));
+    let mut refreshing_cron = false;
     let mut observations = rt.observations.take();
     let mut awaiting_ack = false;
     let (stop_probe, signal) = channels.external_cancel.child();
@@ -784,16 +822,25 @@ pub async fn drive<B: Backend>(
                     true,
                     |e| Msg::Failed(e.to_string()),
                 );
-                let result = if let Some(receiver) = &mut observations {
-                    tokio::select! {
-                        msg=next_msg=>msg,
-                        notice=receiver.recv()=>match notice {
-                            Some(value)=>Some(Msg::Observed(value)),
-                            None=>{observations=None; None}
+                let result = tokio::select! {
+                    msg = next_msg => msg,
+                    notice = async { observations.as_mut().expect("observation receiver").recv().await },
+                        if observations.is_some() => match notice {
+                        Some(value) => Some(Msg::Observed(value)),
+                        None => {
+                            observations = None;
+                            None
                         }
+                    },
+                    _ = cron_refresh.tick(), if cron.is_some() && !refreshing_cron => {
+                        let cron = cron.as_ref().expect("cron provider").clone();
+                        refreshing_cron = true;
+                        jobs.tasks.spawn(async move {
+                            cron.refresh().await;
+                            Msg::CronRefreshed
+                        });
+                        None
                     }
-                } else {
-                    next_msg.await
                 };
                 let Some(msg) = result else {
                     continue;
@@ -801,17 +848,23 @@ pub async fn drive<B: Backend>(
                 msg
             };
             if matches!(msg, Msg::Core(CoreMsg::StreamEnded)) {
+                let Some(turn) = model.streaming_turn() else {
+                    continue;
+                };
                 let agent = rt.options.agent.clone();
                 let host = rt.host.clone();
                 jobs.tasks.spawn(async move {
                     agent.wait_idle().await;
                     let version = host.turn_version();
                     match host.sync_idle() {
-                        Some(sync) => Msg::IdleSynced(version, sync),
-                        None => Msg::Idle(version),
+                        Some(sync) => Msg::IdleSynced(turn, version, sync),
+                        None => Msg::Idle(turn, version),
                     }
                 });
                 continue;
+            }
+            if matches!(msg, Msg::CronRefreshed) {
+                refreshing_cron = false;
             }
             if let Msg::Failed(e) = msg {
                 return Err(io::Error::other(e));
@@ -885,6 +938,7 @@ pub async fn drive<B: Backend>(
                     last_announced_sub_sid = None;
                 }
             }
+            model.start.status.cron = cron.as_ref().and_then(|provider| provider.badge_text());
             loop_driver::render_model(terminal, model).map_err(backend_error)?;
             if awaiting_ack
                 && jobs.commands.is_empty()

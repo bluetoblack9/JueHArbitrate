@@ -1,0 +1,6 @@
+[Unit]
+Description=Run arbitrate cron tick
+
+[Service]
+Type=oneshot
+ExecStart="@ARBITRATE_EXE@" cron tick

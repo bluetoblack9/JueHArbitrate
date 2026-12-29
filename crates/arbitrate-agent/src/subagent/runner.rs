@@ -123,6 +123,7 @@ const AUTOPILOT_EXCLUDED: &[&str] = &[
     "memory_amend",
     "memory_archive",
     "memory_observe",
+    "schedule_wakeup",
 ];
 
 fn child_bash_options(

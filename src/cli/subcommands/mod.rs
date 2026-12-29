@@ -1,5 +1,8 @@
+use arbitrate_tools::routines::tick::TickOptions;
+
 mod agents;
 mod checkpoint;
+mod cron;
 mod hooks;
 mod memory;
 mod session;
@@ -7,6 +10,14 @@ mod skill;
 mod worktree;
 
 pub async fn run(verb: &str, args: &[String]) -> i32 {
+    run_with_cron_options(verb, args, None).await
+}
+
+pub(crate) async fn run_with_cron_options(
+    verb: &str,
+    args: &[String],
+    options: Option<TickOptions>,
+) -> i32 {
     let result = match verb {
         "agents" => {
             let args = args.to_vec();
@@ -22,6 +33,15 @@ pub async fn run(verb: &str, args: &[String]) -> i32 {
             .and_then(|result| result)
         }
         "skill" => skill::run(args),
+        "cron" => {
+            cron::run(
+                args,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+                options,
+            )
+            .await
+        }
         "hooks" => hooks::run(args).await,
         "worktree" => worktree::run(args, &mut std::io::stdout(), &mut std::io::stderr()).await,
         "session" => session::run(args),

@@ -1125,3 +1125,73 @@ fn no_save_interactive_host_supports_agents_types_and_preserves_all_three_trees(
         assert_eq!(snap(), before, "populated={populated} wrote to disk");
     }
 }
+
+#[test]
+fn interactive_session_notifies_only_subscribed_webhooks_after_a_long_turn() {
+    let root = TempRoot::new("inline-session-notify");
+    let mut slow = reply();
+    if let Reply::Sse { chunks, delay_ms } = &mut slow {
+        chunks.insert(0, ": waiting\n\n".into());
+        *delay_ms = 1100;
+    }
+    let mut short = reply();
+    if let Reply::Sse { chunks, delay_ms } = &mut short {
+        chunks.insert(0, ": waiting\n\n".into());
+        *delay_ms = 150;
+    }
+    let server = MockHttp::start(vec![slow, short]);
+    let webhook = MockHttp::start(vec![Reply::Json {
+        status: 200,
+        body: "{}".into(),
+    }]);
+    let home = root.path.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join("config.json"),
+        json!({
+            "session_notify_seconds": 1,
+            "push_webhooks": [
+                {"url": format!("http://{}/finished", webhook.addr), "events": ["session.completed"]},
+                {"url": format!("http://{}/cron", webhook.addr), "events": ["cron.completed"]}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cron = Paths::from_root(home.clone());
+    fs::create_dir_all(cron.cron_dir()).unwrap();
+    fs::write(
+        cron.cron_jobs(),
+        r#"{"schema_version":1,"name":"fixture","schedule":"@every 1m","prompt":"scheduled","last_status":"scheduled"}"#,
+    )
+    .unwrap();
+
+    // A short model name and /effort off leave room for the low-priority
+    // cron badge even with "peak (off-peak in 12h59m)" on the 80-column backend.
+    let output = host::command(
+        &root,
+        &server,
+        &["--no-cron-tick", "-provider", "openai", "-model", "m"],
+    )
+    .env("OPENAI_API_KEY", "fixture")
+    .env("TEST_TTY", "1")
+    .env(
+        "TEST_INPUT",
+        "@scrollback\n/effort off\nlong fixture task\nshort fixture task\n/exit",
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let screen = String::from_utf8_lossy(&output.stdout);
+    assert!(screen.contains("cron 1"), "{screen}");
+    assert!(!cron.cron_dir().join("jobs.jsonl.lock").exists());
+
+    assert_eq!(server.requests.lock().unwrap().len(), 2, "{output:?}");
+    let requests = webhook.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1, "{output:?}");
+    assert_eq!(requests[0].path, "/finished");
+    let payload: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+    assert_eq!(payload["event"], "session.completed");
+    assert_eq!(payload["body"], "Task: long fixture task");
+}

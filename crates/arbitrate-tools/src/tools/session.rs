@@ -18,6 +18,7 @@ use crate::mcpconfig;
 use crate::mcptool;
 use crate::registry::{Registry, RegistryError, Tool};
 use crate::repeatguard::{RepeatGuard, with_repeat_guard};
+use crate::routines::store::Store as RoutineStore;
 use crate::spawner::{AgentSpawner, Templates};
 
 use super::session_tasks::SessionTasks;
@@ -35,7 +36,9 @@ use super::{
     plan, propose,
     read::ReadFile,
     references::References,
-    skill, skillinstall, think, webfetch,
+    skill, skillinstall, think,
+    wakeup::WakeupTool,
+    webfetch,
     websearch::WebSearch,
     worktree::{EnterWorktree, ExitWorktree, OwnedWorktrees},
     write::WriteFile,
@@ -57,6 +60,7 @@ pub struct DynamicSessionSlots {
     pub agent: Option<(Templates, Arc<dyn AgentSpawner>)>,
     pub checkpoint: Option<CheckpointSlot>,
     pub skills: Option<SkillSetSlot>,
+    pub wakeup: Option<Arc<RoutineStore>>,
 }
 
 /// Host-owned configuration with conservative defaults for a saved session.
@@ -160,6 +164,7 @@ impl std::error::Error for SessionToolError {}
 pub struct SessionTools {
     registry: Registry,
     mcp_section: String,
+    wakeup: Option<Arc<RoutineStore>>,
     startup_diagnostics: Vec<mcptool::Diagnostic>,
     mcp: mcptool::Session,
     jobs: Arc<bgjob::Manager>,
@@ -255,7 +260,9 @@ pub async fn assemble_session_with_slots(
         deps.proposal.artifact_reporter = None;
         deps.skill_stats = None;
         slots.checkpoint = None;
+        slots.wakeup = None;
     }
+    let wakeup = slots.wakeup.clone();
     let tasks = Arc::new(SessionTasks::default());
     register_builtins(&mut registry, deps, slots, &options, &tasks, None, None)
         .map_err(SessionToolError::Registration)?;
@@ -293,10 +300,12 @@ pub async fn assemble_session_with_slots(
         let _ = discovery.session.close().await;
         return Err(error);
     }
+    let wakeup = wakeup.filter(|_| registry.contains_builtin("schedule_wakeup"));
     registry.wire();
     Ok(SessionTools {
         registry,
         mcp_section,
+        wakeup,
         startup_diagnostics: discovery.diagnostics,
         mcp: discovery.session,
         jobs,
@@ -332,10 +341,14 @@ pub fn assemble_child(
         deps.proposal.artifact_reporter = None;
         deps.skill_stats = None;
     }
+    let slots = DynamicSessionSlots {
+        wakeup: parent.wakeup.clone(),
+        ..DynamicSessionSlots::default()
+    };
     register_builtins(
         &mut registry,
         deps,
-        DynamicSessionSlots::default(),
+        slots,
         &options,
         &tasks,
         Some(ChildSelection {
@@ -350,6 +363,7 @@ pub fn assemble_child(
     Ok(SessionTools {
         registry,
         mcp_section: parent.mcp_section.clone(),
+        wakeup: None,
         startup_diagnostics: Vec::new(),
         mcp: mcptool::Session::default(),
         jobs,
@@ -432,6 +446,11 @@ fn register_builtins(
         register(Arc::new(
             AgentTool::new(templates, spawner).with_session_tasks(tasks.clone()),
         ))?;
+    }
+    if options.save
+        && let Some(store) = slots.wakeup
+    {
+        register(Arc::new(WakeupTool::new(store)))?;
     }
     if let Some(manager) = deps.worktrees {
         let mut enter = EnterWorktree::new(manager.clone()).with_session_tasks(tasks.clone());

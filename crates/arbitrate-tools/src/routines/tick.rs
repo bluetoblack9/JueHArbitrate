@@ -27,7 +27,7 @@ use super::notify::{
     should_notify,
 };
 use super::run::{RunRecorder, new_run_id};
-use super::store::Store;
+use super::store::{MarkRunOutcome, Store};
 use super::subprocess::{SubprocessFn, default_subprocess_spec};
 use super::trigger::{TriggerProcessContext, process_triggers};
 
@@ -55,6 +55,30 @@ pub struct TickOptions {
     pub speaker: Option<SpeakerDispatcher>,
 }
 
+async fn snapshot(
+    store: &Arc<Store>,
+    cancel: Option<&CancelSignal>,
+) -> Result<Vec<Job>, RoutineError> {
+    loop {
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(RoutineError::Cancelled {
+                partial: TickResult::default(),
+            });
+        }
+        let reader = store.clone();
+        let list = tokio::task::spawn_blocking(move || reader.try_list())
+            .await
+            .map_err(|e| RoutineError::Other(format!("routines: store list join: {e}")))??;
+        if let Some(jobs) = list {
+            return Ok(jobs);
+        }
+        tokio::select! {
+            _ = cancelled(cancel) => return Err(RoutineError::Cancelled { partial: TickResult::default() }),
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+}
+
 /// Summary returned by [`tick`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TickResult {
@@ -74,6 +98,7 @@ pub enum RunOneOutcome {
 
 #[derive(Debug)]
 pub(crate) enum ExecOutcome {
+    NotAdmitted,
     SpawnFailed(String),
     Exited {
         code: i32,
@@ -186,11 +211,8 @@ pub async fn tick(
     };
 
     // 2. Load jobs and filter due jobs under `now`.
+    let jobs = snapshot(&store, cancel.as_ref()).await?;
     let (now_secs, now_sys) = resolve_now(&opts);
-    let store_for_list = Arc::clone(&store);
-    let jobs = tokio::task::spawn_blocking(move || store_for_list.list())
-        .await
-        .map_err(|err| RoutineError::Other(format!("routines: store list join: {err}")))??;
 
     if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
         let _ = tick_lock.unlock();
@@ -236,7 +258,7 @@ pub async fn tick(
             run_job_locked(
                 store_c,
                 runs_dir_c,
-                job,
+                Launch::Due(Box::new(job)),
                 now_secs,
                 run_timeout,
                 sub_c,
@@ -249,8 +271,11 @@ pub async fn tick(
         });
     }
     while let Some(joined) = join_set.join_next().await {
-        if matches!(joined, Ok(JobRunOutcome::CancelledBeforeLaunch)) {
-            res.fired = res.fired.saturating_sub(1);
+        match joined {
+            Ok(Ok(_)) => {}
+            Ok(Err(RoutineError::Cancelled { .. })) => res.fired = res.fired.saturating_sub(1),
+            Ok(Err(err)) => eprintln!("routines: scheduled job: {err}"),
+            Err(err) => eprintln!("routines: job task: {err}"),
         }
     }
 
@@ -336,34 +361,69 @@ pub async fn run_one(
     opts: TickOptions,
     cancel: Option<CancelSignal>,
 ) -> Result<RunOneOutcome, RoutineError> {
+    match run_one_detailed(store, name, opts, cancel).await? {
+        DetailedRunOutcome::SkippedLockHeld => Ok(RunOneOutcome::SkippedLockHeld),
+        DetailedRunOutcome::Ran { run_id, status, .. } => Ok(RunOneOutcome::Ran { run_id, status }),
+    }
+}
+
+#[derive(Debug)]
+pub enum DetailedRunOutcome {
+    SkippedLockHeld,
+    Ran {
+        run_id: String,
+        status: Status,
+        error: String,
+        deleted: bool,
+    },
+}
+
+enum Launch {
+    Manual(String),
+    Due(Box<Job>),
+}
+
+impl Launch {
+    fn name(&self) -> &str {
+        match self {
+            Self::Manual(name) => name,
+            Self::Due(job) => &job.name,
+        }
+    }
+}
+
+/// Returns this invocation's result without racing a second read of the store.
+pub async fn run_one_detailed(
+    store: Arc<Store>,
+    name: &str,
+    opts: TickOptions,
+    cancel: Option<CancelSignal>,
+) -> Result<DetailedRunOutcome, RoutineError> {
     validate_name(name)?;
     if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
         return Err(RoutineError::Cancelled {
             partial: TickResult::default(),
         });
     }
-    let name_owned = name.to_owned();
-    let store_get = Arc::clone(&store);
-    let job = tokio::task::spawn_blocking(move || store_get.get(&name_owned))
-        .await
-        .map_err(|err| RoutineError::Other(format!("routines: store get join: {err}")))??;
-
-    if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
-        return Err(RoutineError::Cancelled {
-            partial: TickResult::default(),
-        });
+    // Missing jobs must not create lock files or require a resolvable home.
+    // Re-read the actual job under its lock before executing.
+    if !snapshot(&store, cancel.as_ref())
+        .await?
+        .iter()
+        .any(|job| job.name == name)
+    {
+        return Err(RoutineError::JobNotFound(name.to_owned()));
     }
-
     let tp = resolve_tick_paths(&opts)?;
     let (now_secs, _) = resolve_now(&opts);
     let sub_fn = resolve_subprocess(&opts, tp.env_path);
     let run_timeout = resolve_timeout(&opts);
     let notifier = resolve_notifier(&opts);
 
-    match run_job_locked(
+    run_job_locked(
         store,
         tp.runs_dir,
-        job,
+        Launch::Manual(name.into()),
         now_secs,
         run_timeout,
         sub_fn,
@@ -373,26 +433,13 @@ pub async fn run_one(
         cancel,
     )
     .await
-    {
-        JobRunOutcome::SkippedLockHeld => Ok(RunOneOutcome::SkippedLockHeld),
-        JobRunOutcome::CancelledBeforeLaunch => Err(RoutineError::Cancelled {
-            partial: TickResult::default(),
-        }),
-        JobRunOutcome::Ran { run_id, status } => Ok(RunOneOutcome::Ran { run_id, status }),
-    }
-}
-
-enum JobRunOutcome {
-    SkippedLockHeld,
-    CancelledBeforeLaunch,
-    Ran { run_id: String, status: Status },
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_job_locked(
     store: Arc<Store>,
     runs_dir: PathBuf,
-    job: Job,
+    launch: Launch,
     ran_at: i64,
     timeout: Duration,
     sub_fn: SubprocessFn,
@@ -400,47 +447,45 @@ async fn run_job_locked(
     webhook: Option<WebhookDispatcher>,
     speaker: Option<SpeakerDispatcher>,
     cancel: Option<CancelSignal>,
-) -> JobRunOutcome {
-    let lock_path = runs_dir.join(format!("{}.lock", job.name));
-    let job_lock = match tokio::task::spawn_blocking(move || FileLock::try_lock(&lock_path)).await {
-        Ok(Ok(Some(lock))) => lock,
-        Ok(Ok(None)) => return JobRunOutcome::SkippedLockHeld,
-        Ok(Err(err)) => {
-            eprintln!("routines: per-job lock {}: {err}", job.name);
-            return JobRunOutcome::SkippedLockHeld;
-        }
-        Err(err) => {
-            eprintln!("routines: per-job lock {} join: {err}", job.name);
-            return JobRunOutcome::SkippedLockHeld;
-        }
+) -> Result<DetailedRunOutcome, RoutineError> {
+    let name = launch.name();
+    let lock_path = runs_dir.join(format!("{name}.lock"));
+    let Some(_job_lock) = tokio::task::spawn_blocking(move || FileLock::try_lock(&lock_path))
+        .await
+        .map_err(|e| RoutineError::Other(format!("routines: per-job lock {name}: {e}")))??
+    else {
+        return Ok(DetailedRunOutcome::SkippedLockHeld);
     };
-
+    let current = snapshot(&store, cancel.as_ref())
+        .await?
+        .into_iter()
+        .find(|j| j.name == name);
     if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
-        let _ = job_lock.unlock();
-        return JobRunOutcome::CancelledBeforeLaunch;
+        return Err(RoutineError::Cancelled {
+            partial: TickResult::default(),
+        });
     }
-
+    if let Launch::Due(expected) = &launch
+        && current.as_ref() != Some(expected.as_ref())
+    {
+        // A manual run or an edit won the race between scan and lock acquisition.
+        return Ok(DetailedRunOutcome::SkippedLockHeld);
+    }
+    let job = current.ok_or_else(|| RoutineError::JobNotFound(name.into()))?;
     let run_id = new_run_id(ran_at);
 
     // 1. Build subprocess spec. Failure still calls mark_run.
-    let spec = match sub_fn(&job, &run_id) {
+    let built = sub_fn(&job, &run_id);
+    if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+        return Err(RoutineError::Cancelled {
+            partial: TickResult::default(),
+        });
+    }
+    let spec = match built {
         Ok(spec) => spec,
         Err(err) => {
             let msg = format!("subprocess build failed: {err}");
-            mark_run_blocking(
-                Arc::clone(&store),
-                job.name.clone(),
-                run_id.clone(),
-                Status::Failed,
-                msg,
-                ran_at,
-            )
-            .await;
-            let _ = job_lock.unlock();
-            return JobRunOutcome::Ran {
-                run_id,
-                status: Status::Failed,
-            };
+            return Ok(settle(store, job, run_id, Status::Failed, msg, ran_at).await);
         }
     };
 
@@ -465,46 +510,30 @@ async fn run_job_locked(
     .await
     {
         Ok(Ok(rec)) => Arc::new(rec),
+        _ if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) => {
+            return Err(RoutineError::Cancelled {
+                partial: TickResult::default(),
+            });
+        }
         Ok(Err(err)) => {
             let msg = format!("create run record: {err}");
-            mark_run_blocking(
-                Arc::clone(&store),
-                job.name.clone(),
-                run_id.clone(),
-                Status::Failed,
-                msg,
-                ran_at,
-            )
-            .await;
-            let _ = job_lock.unlock();
-            return JobRunOutcome::Ran {
-                run_id,
-                status: Status::Failed,
-            };
+            return Ok(settle(store, job, run_id, Status::Failed, msg, ran_at).await);
         }
         Err(err) => {
             let msg = format!("create run record join: {err}");
-            mark_run_blocking(
-                Arc::clone(&store),
-                job.name.clone(),
-                run_id.clone(),
-                Status::Failed,
-                msg,
-                ran_at,
-            )
-            .await;
-            let _ = job_lock.unlock();
-            return JobRunOutcome::Ran {
-                run_id,
-                status: Status::Failed,
-            };
+            return Ok(settle(store, job, run_id, Status::Failed, msg, ran_at).await);
         }
     };
 
     // 3. Execute process tree with bounded timeout/cancel/drain/cleanup.
-    let outcome = execute_process_tree(spec, Arc::clone(&recorder), timeout, cancel).await;
+    let outcome = execute_process_tree(spec, Arc::clone(&recorder), timeout, cancel, || true).await;
 
     let (status, err_msg, note) = match outcome {
+        ExecOutcome::NotAdmitted => {
+            return Err(RoutineError::Cancelled {
+                partial: TickResult::default(),
+            });
+        }
         ExecOutcome::SpawnFailed(err) => {
             let rec = Arc::clone(&recorder);
             let msg = format!("start: {err}");
@@ -513,20 +542,7 @@ async fn run_job_locked(
                 let _ = rec.close();
             })
             .await;
-            mark_run_blocking(
-                Arc::clone(&store),
-                job.name.clone(),
-                run_id.clone(),
-                Status::Failed,
-                err,
-                ran_at,
-            )
-            .await;
-            let _ = job_lock.unlock();
-            return JobRunOutcome::Ran {
-                run_id,
-                status: Status::Failed,
-            };
+            return Ok(settle(store, job, run_id, Status::Failed, err, ran_at).await);
         }
         ExecOutcome::Exited {
             code: 0,
@@ -602,22 +618,15 @@ async fn run_job_locked(
     };
 
     // 4. Commit store.mark_run BEFORE dispatching notifications.
-    mark_run_blocking(
-        Arc::clone(&store),
-        job.name.clone(),
-        run_id.clone(),
-        status,
-        err_msg,
-        ran_at,
-    )
-    .await;
-
-    // 5. Dispatch terminal notifications synchronously (blocking pool + catch_unwind).
     let title = format!("arbitrate cron: {} ({})", job.name, status.as_str());
+    let notify_enabled = should_notify(job.notify, status);
+    let outcome = settle(store, job, run_id, status, err_msg, ran_at).await;
+
+    // Dispatch only after attempting to commit the run.
     let event = format!("cron.{}", status.as_str());
     dispatch_terminal_notifications(
         Some(notifier),
-        should_notify(job.notify, status),
+        notify_enabled,
         webhook,
         speaker,
         event,
@@ -626,27 +635,41 @@ async fn run_job_locked(
     )
     .await;
 
-    let _ = job_lock.unlock();
-    JobRunOutcome::Ran { run_id, status }
+    Ok(outcome)
 }
 
-async fn mark_run_blocking(
+async fn settle(
     store: Arc<Store>,
-    name: String,
+    job: Job,
     run_id: String,
     status: Status,
-    err_msg: String,
+    error: String,
     ran_at: i64,
-) {
-    let job_name = name.clone();
-    match tokio::task::spawn_blocking(move || {
-        store.mark_run(&name, &run_id, status, &err_msg, ran_at)
+) -> DetailedRunOutcome {
+    let name = job.name.clone();
+    let id = run_id.clone();
+    let reason = error.clone();
+    let deleted = match tokio::task::spawn_blocking(move || {
+        store.mark_current(&job.name, Some(&job), &id, status, &reason, ran_at)
     })
     .await
     {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => eprintln!("routines: mark_run {job_name}: {err}"),
-        Err(err) => eprintln!("routines: mark_run {job_name} join: {err}"),
+        Ok(Ok(MarkRunOutcome::Deleted)) => true,
+        Ok(Ok(MarkRunOutcome::Updated(_))) => false,
+        Ok(Err(err)) => {
+            eprintln!("routines: mark_run {name}: {err}");
+            false
+        }
+        Err(err) => {
+            eprintln!("routines: mark_run {name} join: {err}");
+            false
+        }
+    };
+    DetailedRunOutcome::Ran {
+        run_id,
+        status,
+        error,
+        deleted,
     }
 }
 
@@ -787,9 +810,22 @@ pub(crate) async fn execute_process_tree(
     recorder: Arc<RunRecorder>,
     timeout: Duration,
     cancel: Option<CancelSignal>,
+    admit: impl FnOnce() -> bool,
 ) -> ExecOutcome {
-    if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
-        return ExecOutcome::Cancelled { duration_ms: 0 };
+    // Creating the header is blocking I/O. Cancellation can arrive while
+    // awaiting it. Until admission the task is still pending, never killed.
+    if cancel.as_ref().is_some_and(CancelSignal::is_cancelled) || !admit() {
+        match tokio::task::spawn_blocking(move || {
+            recorder.close()?;
+            std::fs::remove_file(recorder.path())
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => eprintln!("routines: discard unstarted run: {err}"),
+            Err(err) => eprintln!("routines: discard unstarted run join: {err}"),
+        }
+        return ExecOutcome::NotAdmitted;
     }
     if !valid_launch(&spec) {
         return ExecOutcome::SpawnFailed("invalid process argument or environment variable".into());
@@ -799,8 +835,10 @@ pub(crate) async fn execute_process_tree(
     let mut tree = match ProcessTree::spawn(&spec) {
         Ok(tree) => tree,
         Err(error) => {
-            if let Some(mut uncleaned) = error.uncleaned {
-                let _ = cleanup_tree(&mut uncleaned).await;
+            if let Some(mut uncleaned) = error.uncleaned
+                && let Err(err) = cleanup_tree(&mut uncleaned).await
+            {
+                eprintln!("routines: failed launch cleanup: {err}");
             }
             return ExecOutcome::SpawnFailed(error.message);
         }
@@ -907,11 +945,43 @@ pub(crate) async fn execute_process_tree(
             } => status,
         };
 
-        let _ = tokio::join!(cleanup_tree(&mut tree), async {
+        // The scheduled CLI owns additional Unix process groups for its tools.
+        // Let its signal handler cancel and reap those before the hard fallback.
+        #[cfg(unix)]
+        if matches!(status, RawStatus::Cancelled | RawStatus::TimedOut)
+            && std::env::current_exe().is_ok_and(|exe| exe == spec.program)
+        {
+            if let Err(err) = tree.request_leader_shutdown() {
+                eprintln!("routines: request child shutdown: {err}");
+            } else {
+                let mut stopping = pin!(tokio::time::timeout(
+                    CLEANUP_BUDGET,
+                    tree.wait_leader_exit()
+                ));
+                let result = tokio::select! {
+                    result = &mut stopping => result,
+                    _ = &mut drain, if !drained => {
+                        drained = true;
+                        stopping.await
+                    }
+                };
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => eprintln!("routines: wait for child shutdown: {err}"),
+                    Err(_) => {
+                        eprintln!("routines: child shutdown timed out, forcing group cleanup")
+                    }
+                }
+            }
+        }
+        let (cleanup, ()) = tokio::join!(cleanup_tree(&mut tree), async {
             if !drained {
                 let _ = tokio::time::timeout(POST_KILL_PIPE_DRAIN_GRACE, drain).await;
             }
         });
+        if let Err(err) = cleanup {
+            eprintln!("routines: process group cleanup: {err}");
+        }
 
         status
     };
@@ -966,4 +1036,31 @@ async fn drain_pipe(pipe: Option<PipeReader>, capture: impl FnMut(&[u8])) -> io:
         pipe.consume(capture).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancellation_after_record_creation_discards_header_before_admission() {
+    let id = new_run_id(1);
+    let dir = std::env::temp_dir().join(format!("arbitrate-unstarted-{id}"));
+    let recorder = RunRecorder::create(&dir, &id, "one-shot", "", vec![], false, 1).unwrap();
+    assert!(recorder.path().is_file());
+    let (stop, signal) = crate::cancel::CancelSource::new();
+    stop.cancel();
+    let spec = SpawnSpec {
+        program: dir.join("never-executed"),
+        args: vec![],
+        cwd: None,
+        env: None,
+    };
+    let outcome = execute_process_tree(
+        spec,
+        Arc::new(recorder),
+        DEFAULT_RUN_TIMEOUT,
+        Some(signal),
+        || panic!("cancelled trigger must not be consumed"),
+    )
+    .await;
+    assert!(matches!(outcome, ExecOutcome::NotAdmitted));
+    std::fs::remove_dir(dir).expect("the unstarted run must not leave a header");
 }

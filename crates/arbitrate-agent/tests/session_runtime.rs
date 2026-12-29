@@ -308,6 +308,11 @@ async fn rejected_new_session_leaves_no_files() {
     for name in ["unknown", "schedule_wakeup", "read"] {
         let dir = Dir::new();
         let paths = Paths::from_root(dir.0.join("home"));
+        // Saved sessions expose wakeup unless the cron store is unavailable.
+        if name == "schedule_wakeup" {
+            std::fs::create_dir_all(paths.root()).unwrap();
+            std::fs::write(paths.cron_dir(), b"not a directory").unwrap();
+        }
         let store = Store::at(paths.sessions()).unwrap();
         let session = Session::new("model", "", "", false, false).unwrap();
         let (source, cancel) = CancelSource::new();

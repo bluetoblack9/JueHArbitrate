@@ -221,6 +221,18 @@ impl ProcessTree {
         self.stderr.take()
     }
 
+    /// Give a cooperating child a chance to shut down its own process groups.
+    /// The caller still owns the mandatory group cleanup and reap.
+    pub(crate) fn request_leader_shutdown(&self) -> io::Result<()> {
+        if let UnixTreePhase::Live { pid, .. } = self.phase {
+            // SAFETY: the unreaped direct child pins this PID throughout Live.
+            if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     /// Waits for the direct child process to exit using `waitid(P_PID, pid, WEXITED | WNOWAIT)`
     /// WITHOUT reaping it so `pgid == pid` stays kernel-pinned until `terminate_and_verify_reap`.
     pub async fn wait_leader_exit(&mut self) -> Result<i32, BgJobError> {
@@ -237,12 +249,15 @@ impl ProcessTree {
             self.waiter_join = Some(join);
         }
         let rx = self.waiter_rx.as_mut().expect("waiter_rx initialized");
-        match rx.await {
+        let result = rx.await;
+        // A cancelled waiter may be resumed during graceful shutdown. Never
+        // poll a completed oneshot again, even if joining the helper yields.
+        self.waiter_rx = None;
+        match result {
             Ok(Ok(code)) => {
                 if let Some(j) = self.waiter_join.take() {
                     let _ = j.await;
                 }
-                self.waiter_rx = None;
                 Ok(code)
             }
             Ok(Err(err)) => Err(BgJobError::KillFailed(format!("waitid(WNOWAIT): {err}"))),

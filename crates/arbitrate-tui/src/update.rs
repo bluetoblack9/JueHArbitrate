@@ -2,11 +2,12 @@
 use crate::{
     elm::{AppModel, CoreMsg},
     model::{Deferred, Mode, Model, Phase, PredictionState},
-    msg::{Effect, Intent, Msg, Target},
+    msg::{Effect, Intent, Msg, StreamingTurn, Target},
     ports::Submission,
     render::Block,
 };
-use arbitrate_agent::Event;
+use arbitrate_agent::{Event, Notification};
+use std::time::Duration;
 
 impl Model {
     pub(crate) fn invalidate(&mut self) -> Vec<Effect> {
@@ -54,7 +55,7 @@ impl Model {
                 }
             }
             Deferred::Switch(s) => {
-                if matches!(self.phase, Phase::Streaming) {
+                if matches!(self.phase, Phase::Streaming(_)) {
                     self.deferred = Some(Deferred::Switch(s));
                     fx.push(Effect::Cancel);
                     return fx;
@@ -67,6 +68,7 @@ impl Model {
                 if self.start.interactive {
                     fx.extend(self.ui.transfer_globals(&mut new.ui))
                 }
+                new.session_notify_after = self.session_notify_after;
                 new.seq = self.seq;
                 new.now = self.now;
                 new.width = self.width;
@@ -79,7 +81,7 @@ impl Model {
                 command,
                 warnings,
             } => {
-                if matches!(self.phase, Phase::Streaming) {
+                if matches!(self.phase, Phase::Streaming(_)) {
                     self.deferred = Some(Deferred::ProductSwitch {
                         start,
                         command,
@@ -103,6 +105,7 @@ impl Model {
                 if self.start.interactive {
                     fx.extend(self.ui.transfer_globals(&mut new.ui))
                 }
+                new.session_notify_after = self.session_notify_after;
                 new.seq = self.seq;
                 new.now = self.now;
                 new.width = self.width;
@@ -136,10 +139,18 @@ impl Model {
         }
         fx
     }
-    fn idle(&mut self, version: u64, sync: Option<crate::ports::IdleSync>) -> Vec<Effect> {
-        if !matches!(self.phase, Phase::Streaming) {
+    fn idle(
+        &mut self,
+        turn: StreamingTurn,
+        version: u64,
+        sync: Option<crate::ports::IdleSync>,
+    ) -> Vec<Effect> {
+        if !matches!(self.phase, Phase::Streaming(id) if id == turn.submission)
+            || self.start.session_id != turn.session_id
+        {
             return vec![];
         }
+        let notification = self.session_notification();
         self.phase = Phase::Idle;
         self.start.turn_version = version;
         let view = self.view();
@@ -149,6 +160,9 @@ impl Model {
             .into_iter()
             .map(Effect::Commit)
             .collect();
+        if let Some(notice) = notification {
+            fx.push(Effect::NotifySession(turn.session_id, notice));
+        }
         let mut sync_failed = false;
         if let Some(sync) = sync {
             self.start.status.model = sync.model;
@@ -213,6 +227,47 @@ impl Model {
         fx.extend(self.goal_idle(judge));
         fx
     }
+    fn session_notification(&self) -> Option<Notification> {
+        let threshold = self.session_notify_after?;
+        let started = self.stream.started?;
+        let elapsed = self.now.saturating_sub(started);
+        if self.interrupted || elapsed < threshold {
+            return None;
+        }
+
+        let rounded = elapsed.saturating_add(Duration::from_millis(500)).as_secs();
+        let hours = rounded / 3600;
+        let minutes = rounded / 60 % 60;
+        let seconds = rounded % 60;
+        let elapsed = if hours > 0 {
+            format!("{hours}h{minutes}m{seconds}s")
+        } else {
+            crate::summary::duration(Duration::from_secs(rounded))
+        };
+
+        let body = match &self.last {
+            Some(submission) => {
+                let first = submission
+                    .text
+                    .split('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .trim();
+                let mut chars = first.char_indices();
+                match chars.nth(159) {
+                    Some((end, _)) if chars.next().is_some() => format!("Task: {}…", &first[..end]),
+                    _ => format!("Task: {first}"),
+                }
+            }
+            None => "Your arbitrate task finished.".into(),
+        };
+        Some(Notification {
+            event: "session.completed".into(),
+            title: format!("arbitrate: task finished in {elapsed}"),
+            body,
+        })
+    }
+
     fn failure(&mut self, s: Submission, why: String) -> Vec<Effect> {
         self.phase = Phase::Idle;
         let mut fx = vec![Effect::Commit(Block::Error(why))];
@@ -250,7 +305,7 @@ impl Model {
         fx
     }
     fn agent_event(&mut self, event: Event) -> Vec<Effect> {
-        if !matches!(self.phase, Phase::Streaming) {
+        if !matches!(self.phase, Phase::Streaming(_)) {
             return vec![];
         }
         match &event {
@@ -373,7 +428,7 @@ impl Model {
                 match r {
                     Err(e) => return self.failure(s, e),
                     Ok(text) => {
-                        self.phase = Phase::Streaming;
+                        self.phase = Phase::Streaming(id);
                         self.editor
                             .remember_with_images(s.text.clone(), s.images.clone());
                         self.last = Some(s);
@@ -424,8 +479,8 @@ impl Model {
             Msg::GoalWritten(token, result) => return self.goal_written(token, result),
             Msg::GoalJudged(token, verdict) => return self.goal_judged(token, verdict),
             Msg::GoalSubmit(token, directive) => return self.submit_goal(token, directive),
-            Msg::Idle(version) => return self.idle(version, None),
-            Msg::IdleSynced(version, sync) => return self.idle(version, Some(sync)),
+            Msg::Idle(turn, version) => return self.idle(turn, version, None),
+            Msg::IdleSynced(turn, version, sync) => return self.idle(turn, version, Some(sync)),
             Msg::Core(core) => match core {
                 C::Key(k) => return self.key(k),
                 C::Paste(text) => return self.paste(text),
@@ -434,7 +489,11 @@ impl Model {
                     self.height = height;
                 }
                 C::AgentEvent(e) => return self.agent_event(e),
-                C::StreamEnded => return self.idle(self.start.turn_version, None),
+                C::StreamEnded => {
+                    if let Some(turn) = self.streaming_turn() {
+                        return self.idle(turn, self.start.turn_version, None);
+                    }
+                }
                 C::ExternalCancel => return self.defer(Deferred::Quit),
                 C::BackgroundNotice(s) => return vec![Effect::Commit(Block::Notice(s))],
                 C::M4Wake(w) => {

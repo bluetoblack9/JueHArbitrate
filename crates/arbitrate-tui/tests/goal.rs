@@ -132,7 +132,7 @@ fn finish_stream(model: &mut Model, version: u64, tools: usize) -> Vec<Effect> {
     ] {
         model.update(CoreMsg::AgentEvent(event).into());
     }
-    let effects = model.update(Msg::Idle(version));
+    let effects = model.update(Msg::Idle(model.streaming_turn().unwrap(), version));
     assert!(
         !effects
             .iter()
@@ -689,4 +689,202 @@ async fn goal_cancel_during_judge_cancels_the_request_and_clears() {
 #[tokio::test]
 async fn goal_cancel_before_exit_drains_the_work_before_clearing() {
     cancel_runtime_goal(false).await;
+}
+
+#[test]
+fn session_notification_belongs_to_the_completed_turn_before_goal_continues() {
+    let mut model = Model::new(startup("session-a", ""));
+    model.set_session_notify_seconds(Some(60));
+    start_goal(&mut model, "finish the migration");
+
+    model.update(Msg::Time(Duration::from_secs(60), 0));
+    let effects = finish_stream(&mut model, 1, 1);
+    let notifications = effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::NotifySession(sid, notice) if sid == "session-a" => Some(notice),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [notice] = notifications.as_slice() else {
+        panic!("expected one notification before the judge: {effects:?}");
+    };
+    assert_eq!(notice.event, "session.completed");
+    assert_eq!(notice.title, "arbitrate: task finished in 1m0s");
+    assert_eq!(notice.body, "Task: finish the migration");
+    let notify = effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::NotifySession(..)));
+    let judge = effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::GoalJudge(..)));
+    assert!(
+        notify
+            .zip(judge)
+            .is_some_and(|(notify, judge)| notify < judge)
+    );
+}
+
+#[test]
+fn notification_threshold_applies_to_cancelled_and_failed_streams() {
+    for (threshold, millis, cancelled, failed, expected) in [
+        (Some(60), 59_000, false, false, false),
+        (Some(60), 59_999, false, false, false),
+        (Some(60), 60_000, false, false, true),
+        (Some(12), 12_000, false, true, true),
+        (Some(12), 12_000, true, false, false),
+        (Some(0), 60_000, false, false, false),
+        (Some(-1), 60_000, false, false, false),
+        (None, 60_000, false, false, false),
+    ] {
+        let mut model = Model::new(startup("session-a", ""));
+        model.set_session_notify_seconds(threshold);
+        let prompt = format!("   {}   \nsecond line", "界".repeat(170));
+        let effects = command(&mut model, &prompt);
+        start_stream(&mut model, effects);
+        let turn = model.streaming_turn().unwrap();
+        if cancelled {
+            model.update(CoreMsg::Key(KeyEvent::from(KeyCode::Esc)).into());
+        }
+        if failed {
+            model.update(
+                CoreMsg::AgentEvent(Event::ErrorEvent {
+                    err: "fixture failure".into(),
+                })
+                .into(),
+            );
+        }
+        model.update(Msg::Time(Duration::from_millis(millis), 0));
+        let notifications = model
+            .update(Msg::Idle(turn.clone(), 1))
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::NotifySession(sid, notice) => Some((sid, notice)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(notifications.len(), usize::from(expected));
+        if let Some((sid, notice)) = notifications.first() {
+            assert_eq!(sid, "session-a");
+            assert_eq!(notice.body, format!("Task: {}…", "界".repeat(159)));
+        }
+        assert!(model.update(Msg::Idle(turn, 1)).is_empty());
+    }
+}
+
+#[test]
+fn old_idle_cannot_finish_a_queued_turn_or_a_turn_in_a_new_session() {
+    let mut model = Model::new(startup("session-a", ""));
+    model.set_session_notify_seconds(Some(1));
+    let effects = command(&mut model, "first task");
+    start_stream(&mut model, effects);
+    let first = model.streaming_turn().unwrap();
+    command(&mut model, "queued task");
+    model.update(Msg::Time(Duration::from_secs(1), 0));
+    let effects = model.update(Msg::Idle(first.clone(), 1));
+    assert!(effects.iter().any(
+        |e| matches!(e, Effect::NotifySession(_, notice) if notice.body == "Task: first task")
+    ));
+    start_stream(&mut model, effects);
+    assert!(model.update(Msg::Idle(first.clone(), 1)).is_empty());
+    assert!(model.busy());
+    model.update(Msg::Switch(Box::new(startup("session-b", ""))));
+    let queued = model.streaming_turn().unwrap();
+    model.update(Msg::Idle(queued, 2));
+    let effects = command(&mut model, "new task");
+    start_stream(&mut model, effects);
+    assert!(model.update(Msg::Idle(first, 1)).is_empty());
+    assert!(model.busy());
+}
+
+struct SlowSessionNotifier {
+    started: Notify,
+    cancelled: Notify,
+}
+
+impl arbitrate_tui::ports::SessionNotifier for SlowSessionNotifier {
+    fn notify_turn_complete(
+        &self,
+        session_id: String,
+        notification: arbitrate_agent::Notification,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            assert_eq!(session_id, "session");
+            assert_eq!(notification.body, "Task: before webhook");
+            self.started.notify_one();
+            cancel.cancelled().await;
+            self.cancelled.notify_one();
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn slow_session_notification_does_not_block_the_next_turn_or_shutdown() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let (work, mut requests) = mpsc::unbounded_channel();
+    let host = Arc::new(GoalHost {
+        work,
+        goal: Mutex::default(),
+        judging: Notify::new(),
+        judge_canceled: Notify::new(),
+        cleared: Notify::new(),
+    });
+    let notifier = Arc::new(SlowSessionNotifier {
+        started: Notify::new(),
+        cancelled: Notify::new(),
+    });
+    let (input, inputs) = mpsc::channel(1);
+    let (_source, signal) = CancelSource::new();
+    let mut options = TuiOptions::new(host.clone());
+    options.m4_slots.notifier = Some(notifier.clone());
+    let mut channels = LoopChannels::minimal(signal.clone());
+    channels.terminal_rx = Some(inputs);
+    let now = Arc::new(AtomicU64::new(0));
+    let mut runtime = Runtime::new(options, host, TurnCancelSlot::new(signal));
+    runtime.clock = Box::new({
+        let now = now.clone();
+        move || (Duration::from_secs(now.load(Ordering::Relaxed)), 0)
+    });
+    let mut terminal = InlineTerminal::from_backend(TestBackend::new(82, 24), 1).unwrap();
+    let mut model = Model::new(startup("session", ""));
+    let mut output = vec![];
+    let interaction = async {
+        input
+            .send(TerminalInput::Paste("before webhook".into()))
+            .await
+            .unwrap();
+        input
+            .send(TerminalInput::Key(KeyEvent::from(KeyCode::Enter)))
+            .await
+            .unwrap();
+        let (_, events, _) = requests.recv().await.unwrap();
+        now.store(60, Ordering::Relaxed);
+        drop(events);
+        notifier.started.notified().await;
+        input
+            .send(TerminalInput::Paste("during webhook".into()))
+            .await
+            .unwrap();
+        input
+            .send(TerminalInput::Key(KeyEvent::from(KeyCode::Enter)))
+            .await
+            .unwrap();
+        let (text, events, _) = requests.recv().await.unwrap();
+        assert_eq!(text, "during webhook");
+        drop(events);
+        drop(input);
+        notifier.cancelled.notified().await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            drive(&mut terminal, &mut model, runtime, channels, &mut output),
+            interaction
+        )
+    })
+    .await
+    .expect("notification should not block the terminal");
+    result.unwrap();
 }

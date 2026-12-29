@@ -1,14 +1,36 @@
 //! Opt-in `cron/env` dotenv-style overlay parsing and cross-platform deduplicating merge.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use super::RoutineError;
 
+fn read_overlay(path: &Path) -> io::Result<String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    // This runs during child admission on the host runtime. A FIFO must
+    // never wait for a writer. Keep accepting links to regular files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
 /// Parses a minimal `KEY=VALUE` env overlay file. Returns `Ok(None)` when the file does not exist.
 pub fn load_env_file(path: &Path) -> Result<Option<BTreeMap<String, String>>, RoutineError> {
-    let raw = match std::fs::read_to_string(path) {
+    let raw = match read_overlay(path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -28,14 +50,14 @@ pub fn load_env_file(path: &Path) -> Result<Option<BTreeMap<String, String>>, Ro
         }
         let Some((before, after)) = line.split_once('=') else {
             return Err(RoutineError::Env(format!(
-                "routines: env file {}:{line_no} missing '=' in {raw_line:?}",
+                "routines: env file {}:{line_no} missing '='",
                 path.display()
             )));
         };
         let key = before.trim();
         if key.is_empty() {
             return Err(RoutineError::Env(format!(
-                "routines: env file {}:{line_no} empty key in {raw_line:?}",
+                "routines: env file {}:{line_no} empty key",
                 path.display()
             )));
         }

@@ -2,6 +2,7 @@
 
 pub mod args;
 mod catalog;
+mod cron_host;
 pub mod fetchers;
 mod help;
 pub mod install;
@@ -21,6 +22,14 @@ use arbitrate_state::{atomic::format_rfc3339_utc, session::Store};
 use args::{FlagError, Flags};
 
 pub fn run_process() -> i32 {
+    run_process_with_host(headless::Host::default(), None)
+}
+
+/// Run the ordinary argv dispatcher with the embedding application's services.
+pub fn run_process_with_host(
+    mut host: headless::Host,
+    options: Option<arbitrate_tools::routines::tick::TickOptions>,
+) -> i32 {
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -34,8 +43,13 @@ pub fn run_process() -> i32 {
             Ok(runtime) => runtime.block_on(async {
                 match route {
                     Dispatch::Exit(code) => code,
-                    Dispatch::Subcommand { verb, args } => subcommands::run(verb, args).await,
-                    Dispatch::Headless(flags) => headless::run(*flags).await,
+                    Dispatch::Subcommand { verb, args } => {
+                        subcommands::run_with_cron_options(verb, args, options).await
+                    }
+                    Dispatch::Headless(flags) => {
+                        host.cron_options = options.or(host.cron_options);
+                        headless::run_host(*flags, host).await
+                    }
                     Dispatch::Upgrade(request) => upgrade::run(request).await,
                 }
             }),
@@ -64,8 +78,8 @@ enum Entry<'a> {
 fn entry(args: &[String]) -> Entry<'_> {
     match args.first().map_or("", String::as_str) {
         verb @ ("skill" | "memory" | "session" | "checkpoint" | "undo" | "redo" | "hooks"
-        | "worktree" | "agents") => Entry::Subcommand(verb),
-        verb @ ("cron" | "keys" | "serve") => Entry::Stub(verb),
+        | "worktree" | "agents" | "cron") => Entry::Subcommand(verb),
+        verb @ ("keys" | "serve") => Entry::Stub(verb),
         _ if help::help_requested(args) => Entry::Help,
         _ => Entry::Flags(Flags::parse(args).map(Box::new)),
     }
