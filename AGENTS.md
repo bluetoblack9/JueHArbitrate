@@ -27,15 +27,14 @@
 
 ## 验证
 
-从 M4 Plan 4 起采用以下流程。M4 Plan 3 按冻结计划及原工作流收口。在仓库根目录运行命令，按 [CI 工作流](.github/workflows/ci.yml) 核对门禁。
+在仓库根目录运行命令，按 [CI 工作流](.github/workflows/ci.yml) 核对门禁。自 M5 起，按[计划评审规范](docs/workflows/plan-review.md#执行计划的本地验收范围)确定本地测试范围并写入执行计划。已冻结计划沿用原要求。
 
 - 开发时先测当前任务。修复后重跑失败用例和相关回归，跨模块改动覆盖调用方与受影响的 crate。子代理可并行静态评审，由主代理协调共享同一 `target/` 的 Cargo 任务，避免并发争锁。
-- 最终实现基线须完整通过以下三项及计划规定的专项检查。同一基线已通过且可复核的结果可在开发、评审和提交前复用。输入变化或证据不足时重跑受影响的检查。
+- 最终实现基线须通过以下两项、冻结计划规定的本地测试及专项检查。按计划要求或实际风险扩大到全工作区时执行 `cargo test --workspace --locked -- -q`。同一基线已通过且可复核的结果可在开发、评审和提交前复用。输入变化或证据不足时重跑受影响的检查。
 
 ```sh
 cargo fmt --check --all
 cargo clippy --workspace --locked -- -D warnings
-cargo test --workspace --locked -- -q
 ```
 
 - 定向测试和全量测试可加 `-- -q` 压缩成功输出，失败时针对单个用例去掉 `-q` 查看详情。查询失败 CI 日志优先用 `gh run view --job <id> --log-failed` 过滤关键报错行。
