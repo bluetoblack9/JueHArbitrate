@@ -2,7 +2,7 @@
 
 # Code Review Status
 
-- **状态**：已通过（本地代码评审通过；待用户授权后提交、推送并验证三平台原生 CI、归档与 PR）
+- **状态**：已通过（本地代码评审通过；实现提交 `ce557c5` 三平台原生 CI Run `52723028726` 全部通过，已归档待合并）
 - **目标计划及冻结基线**：[执行计划](../superpowers/plans/2026-12-30-m5-plan1-foundation-contracts.md)正文第 1–143 行（含第 143 行末 LF，排除 `## Review Status` 及前置空行；复算时将勾选框还原为未勾选、§3 最后一列还原为“待实施”），SHA-256 为 `64c7447cf95972f5e18cfc2b313332ca9c4abb79d751dcee00df9227c8f21df5`（本次评审未修改冻结计划正文及计划评审状态）。[M5 阶段拆分](../plans/m5-surfaces.md)（冻结基线 `6cdea3d55e424382bced89a32a15625050d1789cfd3276aafcecd1502799c7d2`）已核对。
 - **实施前基线及当前代码基线**：实施前基线为 `5eb8552`（分支 `feat/m5-plan1-foundation-contracts`，基于原 `docs/m5-m6-plans` 并继承 `main @ a0e6649`）；当前最终验收基线为 `5eb8552` + 工作区全部 19 个变更/新增文件（`Cargo.toml`、`Cargo.lock`、`crates/arbitrate-core/src/paths.rs`、`crates/arbitrate-core/tests/paths.rs`、`crates/arbitrate-surfaces/Cargo.toml`、`crates/arbitrate-surfaces/src/lib.rs`、`crates/arbitrate-surfaces/src/rpc/{mod,types,registry}.rs`、`crates/arbitrate-surfaces/src/controlplane/{mod,frontend}.rs`、`crates/arbitrate-surfaces/tests/contracts.rs`、`src/cli/{mod,subcommands/mod}.rs`、`tests/{cli_scaffold,dependency_graph}.rs`、`docs/{MIGRATION,m2-state-schema,plans/m5-surfaces}.md`，不含执行计划与本评审记录自身），按下方命令复算的内容校验摘要为 `2a8a4f27a0d6cb0e3a289ecf015c2e04f27131ee8106973785df529d674419e9`。
 - **本次阶段**：独立全量复评
@@ -25,8 +25,8 @@
   - 正式评审：**通过**（2/3 轮，0 P0 / 0 P1）。
   - 独立全量复评：**通过**（2/3 轮，0 P0 / 0 P1）。
   - 本地代码评审总结果：**通过**。
-  - 三平台原生 CI：待提交推送后执行（Linux 含 `cargo deny` 与 musl 静态构建/冒烟、macOS、Windows）。
-  - PR 合并与阶段签收：待三平台 CI 全绿后更新 `docs/MIGRATION.md` §3.4 与 `docs/archive/m5-plan1-foundation-contracts/README.md`，提 PR 经检查通过后按授权以 merge commit 合并至 `main` 并清理本地分支。
+  - 三平台原生 CI：**通过**（实现提交 `ce557c5378f4eb1174d43e301a4a4c0f31680fa8`，GitHub Actions Run `52723028726`：Linux `163201186249`、macOS `163201184075`、Windows `163201268466` 全绿；归档见 [archive/m5-plan1-foundation-contracts/README.md](../archive/m5-plan1-foundation-contracts/README.md)）。
+  - PR 合并与阶段签收：已更新 `docs/MIGRATION.md` §3.4 与归档 README，待 PR 检查通过后以 merge commit 合并至 `main` 并清理本地分支。
   - 手测状态：本计划无新增手测项（浏览器与 Zed 手测归 M5 Plan 8，M3/M4 延后手测继续按 `docs/deferred.md` 跟踪）。
 
 ```sh
