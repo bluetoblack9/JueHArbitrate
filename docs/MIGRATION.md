@@ -17,11 +17,11 @@
 | **M2.3（Plan 6）** | 批 C：`arbitrate-agent`（循环/hooks/suggester/fileroute/distill/friction） | **已签收（PR #17，合并 SHA `92c167e`）** | [Plan 6 执行计划](superpowers/plans/2026-12-12-m2-plan6-agent.md) · [plans/m2-headless-agent.md](plans/m2-headless-agent.md) §M2.3 · [归档](archive/m2-plan6-agent/README.md) |
 | **M2.4–M2.5（Plan 7）** | 批 D：Headless CLI、7 子命令、`-install`、Stub 与 M2 全量阶段验收 | **已签收（PR #18，合并 SHA `db266c2`）** | 冻结实现 `8e458e3`（`live_deepseek_smoke` 手工在线门控未验证）· [Plan 7 执行计划](superpowers/plans/2026-12-14-m2-plan7-cli-acceptance.md) · [M2 全阶段覆盖汇总](m2-test-matrix.md#m2-全阶段覆盖核对与签收汇总) · [代码评审](reviews/m2-plan7-cli-acceptance-code-review.md) · [归档](archive/m2-plan7-cli-acceptance/README.md) |
 | **M3** | TUI + `clipimage` + `skilldistill` + `upgrade` | **已签收**（补验 PR #26，合并 SHA `361cf2e`，仅[真实终端手测](deferred.md#m3-收口核对)延后） | [M3 阶段文档](plans/m3-tui.md) · [验收矩阵](m3-test-matrix.md) · [子计划进度](#32-m3) |
-| **M4** | 编排（`subagent`/`worktree`/`goal`/`autopilot`/`routines` + 4 工具 + CLI） | **进行中**（Plan 1–5 已签收，Plan 6 已通过三平台 CI，[调度器实测](deferred.md#m4-收口核对)待验） | [阶段文档](plans/m4-orchestration.md) · [子计划进度](#33-m4) |
+| **M4** | 编排（`subagent`/`worktree`/`goal`/`autopilot`/`routines` + 4 工具 + CLI） | **已签收**（Plan 1–6 均已合入，[三平台真实调度器手测](deferred.md#m4-收口核对)延后） | [阶段文档](plans/m4-orchestration.md) · [子计划进度](#33-m4) · [阶段归档](archive/m4/README.md) |
 | **M5** | 表面与运维（`rpc`/`acp`/`controlplane`/`servecli`/`keyscli`/`dream`/`benchmark`） | 占位概要 | [plans/m5-surfaces.md](plans/m5-surfaces.md) |
 | **M6** | Rust 全量验收、缓存正对照与三平台发布构建 | 占位概要 | [plans/m6-acceptance-release.md](plans/m6-acceptance-release.md) |
 
-**当前验收入口**　[M4 Plan 6 调度接线与阶段验收](superpowers/plans/2026-12-28-m4-plan6-scheduler-integration.md)。范围与后续依赖见[M4 编排阶段拆分](plans/m4-orchestration.md)。M3 三平台真实终端手测保留为 [TODO](deferred.md#m3-收口核对)，未实测，不阻塞 M4。
+**当前开工入口**　[M5 表面与运维](plans/m5-surfaces.md)。先完成阶段拆分，并从冻结的 `assets/webfrontend.html` 静态提取客户端契约清单。[M3 真实终端](deferred.md#m3-收口核对)与 [M4 真实调度器](deferred.md#m4-收口核对)手测分别保留为 TODO，均未实测，不阻塞 M5。
 
 ## 2. 已签收模块映射（M0 + M1 + M2.0）
 
@@ -68,7 +68,7 @@
 | [Plan 3 后台、续作与交互](superpowers/plans/2026-12-24-m4-plan3-background-resume-tui.md) | `arbitrate-core`、`arbitrate-state`、`arbitrate-tools`、`arbitrate-agent`、根 CLI、TUI 子代理面板 | **已签收（PR #30，合并 SHA `7d1b726`）** · [行为覆盖](superpowers/plans/2026-12-24-m4-plan3-background-resume-tui.md#3-行为覆盖记录) · [代码评审](reviews/m4-plan3-background-resume-tui-code-review.md) · [归档](archive/m4-plan3-background-resume-tui/README.md) |
 | [Plan 4 目标循环与无人值守](superpowers/plans/2026-12-27-m4-plan4-goal-autopilot.md) | `arbitrate-agent` 目标循环、拆分与并发执行、`arbitrate-tools` 子任务隔离与本地提交、根 CLI、TUI 目标控制 | **已签收（PR #33，合并 SHA `d637709`）** · [行为覆盖](superpowers/plans/2026-12-27-m4-plan4-goal-autopilot.md#3-行为覆盖记录) · [代码评审](reviews/m4-plan4-goal-autopilot-code-review.md) · [归档](archive/m4-plan4-goal-autopilot/README.md) |
 | [Plan 5 调度与执行](superpowers/plans/2026-12-27-m4-plan5-routines-wakeup.md) | `arbitrate-tools` 调度、记录与唤醒工具 | **已签收（PR #32，合并 SHA `c79b470`）** · [行为覆盖](superpowers/plans/2026-12-27-m4-plan5-routines-wakeup.md#3-行为覆盖记录) · [代码评审](reviews/m4-plan5-routines-wakeup-code-review.md) · [归档](archive/m4-plan5-routines-wakeup/README.md) |
-| [Plan 6 调度接线与阶段验收](superpowers/plans/2026-12-28-m4-plan6-scheduler-integration.md) | `arbitrate-tools`、根 CLI、TUI、调度模板和集成测试 | **CI 已通过（待合并，实现 SHA `3cbb5f9`）** · [行为覆盖](superpowers/plans/2026-12-28-m4-plan6-scheduler-integration.md#3-行为覆盖记录) · [代码评审](reviews/m4-plan6-scheduler-integration-code-review.md) · [归档](archive/m4-plan6-scheduler-integration/README.md) |
+| [Plan 6 调度接线与阶段验收](superpowers/plans/2026-12-28-m4-plan6-scheduler-integration.md) | `arbitrate-tools`、根 CLI、TUI、调度模板和集成测试 | **已签收（PR #34，合并 SHA `d115b5b`）** · [行为覆盖](superpowers/plans/2026-12-28-m4-plan6-scheduler-integration.md#3-行为覆盖记录) · [代码评审](reviews/m4-plan6-scheduler-integration-code-review.md) · [归档](archive/m4-plan6-scheduler-integration/README.md) |
 
 ## 4. 后续阶段目录索引（M3 – M6，已核对上游实际路径）
 

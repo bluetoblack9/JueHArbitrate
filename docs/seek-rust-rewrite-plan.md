@@ -103,8 +103,8 @@ Rust 模块按依赖边界拆分，不整包复制上游耦合：checkpoint 的 
 | **M1** | Provider 层 | pkg/deepseek 全量（stream/retry/files/fim/search/vision/asr/tts）+ pkg/llm 四 provider + opencatalog 获取/缓存（llm）及纯数据（core） | ~3.7k | 双 provider crate，mock 测试全过，分层禁令 CI 生效 | [plans/m1-providers.md](plans/m1-providers.md)（**已签收**，PR #9 `a9cb906`；8 项手工在线门控未验证） |
 | **M2** | 状态 + 工具 + headless agent | session/memory/checkpoint/skill/assets + 24 静态逻辑工具（20 目录含 MCP 桥，动态工具另计）+ permission/hooks/sandbox/suggester + agent 循环 + print 模式 CLI/-install | ~27k（最大） | **首个可用 CLI**：Rust 新建/重启/续作链路与 headless 行为验收 | [plans/m2-headless-agent.md](plans/m2-headless-agent.md)（**已签收**，PR #10/#12/#13/#15/#16/#17/#18，收口合并 `db266c2`；`live_deepseek_smoke` 手工在线门控未验证） |
 | **M3** | TUI + upgrade | internal/tui 全量 + clipimage + skilldistill + upgrade + askuser UI 侧 | ~14k | 完整交互 TUI，Rust 场景测试与快照通过 | [M3 阶段拆分](plans/m3-tui.md) · [阶段验收矩阵](m3-test-matrix.md) · **已签收**（PR #21–#26，`361cf2e`，[手测 TODO](deferred.md#m3-收口核对)） |
-| **M4** | 编排 | subagent/worktree/goal/autopilot/routines(cron) + 4 个工具（含 schedule_wakeup） | ~10.7k（含从 M2 移入的 wakeup） | 并行 worktree 子代理、goal 循环、零 daemon 调度 | [M4 阶段拆分](plans/m4-orchestration.md) · [当前开工入口](MIGRATION.md#1-主阶段与当前进度总览) |
-| **M5** | 表面 + 运维 | rpc/acp/controlplane(serve)/servecli/keyscli/dream/benchmark | ~7.2k | 五入口齐全；web 前端原样嵌入跑通 | [plans/m5-surfaces.md](plans/m5-surfaces.md)（占位概要） |
+| **M4** | 编排 | subagent/worktree/goal/autopilot/routines(cron) + 4 个工具（含 schedule_wakeup） | ~10.7k（含从 M2 移入的 wakeup） | 并行 worktree 子代理、goal 循环、零 daemon 调度 | [M4 阶段拆分](plans/m4-orchestration.md) · [阶段归档](archive/m4/README.md) · **已签收**（PR #34 收口，`d115b5b`，[调度器手测 TODO](deferred.md#m4-收口核对)） |
+| **M5** | 表面 + 运维 | rpc/acp/controlplane(serve)/servecli/keyscli/dream/benchmark | ~7.2k | 五入口齐全；web 前端原样嵌入跑通 | [plans/m5-surfaces.md](plans/m5-surfaces.md)（占位概要） · [当前开工入口](MIGRATION.md#1-主阶段与当前进度总览) |
 | **M6** | Rust 全量验收 + 发布 | Rust eval/benchmark / 自有存储续作终验 / 缓存实测 / 三平台发布构建 | 验收为主 | 满足 Rust 行为与质量门禁的发布产物 | [plans/m6-acceptance-release.md](plans/m6-acceptance-release.md)（占位概要） |
 
 交付节奏：M2 末即有可用 headless CLI，M3 末即有完整 TUI；每阶段独立可验收、可暂停。

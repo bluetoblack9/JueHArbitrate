@@ -2,7 +2,7 @@
 
 ## Code Review Status
 
-- **状态**　本地代码评审已通过。独立完整评审及复核已完成，M4 完整签收待验。
+- **状态**　本地代码评审已通过。独立完整评审及复核已完成。后续签收决定见 [M4 阶段归档](../archive/m4/README.md)。
 - **目标计划及冻结基线**　[执行计划](../superpowers/plans/2026-12-28-m4-plan6-scheduler-integration.md)按 Review Status 归一化后 SHA-256 为 `309c03a38586ca6a96424e3f9430fad3a6904f2c20bb2f229b64907fb64d216f`，8 项任务、15 组行为、27 处链接、35 个测试目标。评审未改动计划。
 - **实施前基线**　`c79b47060b3644268708522c4575dbd4dbd16b15`。首次评审时 66 个变更文件，内容清单摘要 `bf14becbfd463cc9c2f1843ce42b18490474d13727db95030db08a9854ec3f99`。
 - **首次评审终点及独立评审起点**　同一 HEAD，70 个变更文件，摘要 `f27d29b8d5d3550d5ddd4c8be81abbc537870d9c9f71941cfd215c26331deac2`。清单为 `git diff --name-only -z HEAD` 与 `git ls-files -zo --exclude-standard` 的并集，去掉本记录，路径去重后按字节排序。逐文件拼接路径、NUL、文件 SHA-256 小写十六进制、LF，对拼接结果取 SHA-256。
@@ -100,4 +100,4 @@ future-job p50=3.692854ms p95=4.904417ms
 
 - **独立完整评审通过**。首次评审 C01–C06 保持关闭。本次 P1 C07–C13 已解决，均已验证。未解决或未验证 P0/P1、未完成改动、待清理项均无。P2 见独立评审记录。
 - **集成补记**　实现提交 `3cbb5f9` 的常规及无缓存三平台 CI 均已通过，含 Linux 和 Windows 模板语法检查。详见[归档](../archive/m4-plan6-scheduler-integration/README.md)。PR 检查与合并结果以 GitHub 记录为准。
-- **M4 完整签收仍受阻**。按 T8 在获准的 macOS、Linux、Windows 隔离用户或测试机核对注册、手动与周期触发、首次启动时延、日志、执行记录、防重入、停用和清理，补齐[实机证据](../deferred.md#m4-收口核对)。
+- **评审时的待验项**　T8 缺少三平台调度器实机证据，按原计划阻塞 M4 完整签收。2026-12-30 归档时改为[逐平台手测 TODO](../deferred.md#m4-收口核对)，保留未实测结论。
