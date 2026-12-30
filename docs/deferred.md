@@ -119,7 +119,12 @@ M3 已于 2026-12-22 按[验收矩阵](m3-test-matrix.md)签收（补验 PR #26�
 
 # M4 收口核对
 
-按[迁移表 §3.3](MIGRATION.md#33-m4)保留各计划的行为覆盖记录和归档。Plan 1–5 已签收，Plan 6 的跨进程联调、模板和冷启动记录见[调度接线与阶段验收](superpowers/plans/2026-12-28-m4-plan6-scheduler-integration.md#3-行为覆盖记录)。
+2026-12-30 [M4 归档](archive/m4/README.md)时，决定将 [Plan 6 T8](superpowers/plans/2026-12-28-m4-plan6-scheduler-integration.md) 的真实调度器手测延后。以下三项均未实测，不阻塞 M4 签收或 M5 开工。[模板校验、回环联调与冷启动记录](superpowers/plans/2026-12-28-m4-plan6-scheduler-integration.md#3-行为覆盖记录)仅作为自动化验证证据。
 
-- [ ] 在获准的隔离用户或测试机上分别核验 launchd、systemd 用户服务和 Windows 任务计划程序。按 Plan 6 T8 记录注册、手动及周期触发、日志、运行计次、停用和清理。三项均待实测，影响 M4 完整签收。模板语法测试和回环联调各自单列。
+- [ ] TODO · macOS — launchd 用户 LaunchAgent。
+- [ ] TODO · Linux — systemd 用户服务及定时器。
+- [ ] TODO · Windows — 任务计划程序（Task Scheduler）。
+
+按[调度指南](guide-cron.md)在获准的隔离用户或测试机上使用唯一任务名和临时数据根，保留已有任务。逐平台记录系统与程序版本、时间、注册与查询、手动触发、实际等待一分钟周期触发、首次启动时延、日志、运行计次、防重入、停用及清理结果。将证据附在对应项下后再勾选。
+
 - M5 接手 Web/SSE、ACP 与真实语音输出。M4 保留可注入的语音回调，默认关闭。上面的 M3 终端手测及在线门控仍按原清单跟踪。
