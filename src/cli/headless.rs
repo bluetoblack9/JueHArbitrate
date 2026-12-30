@@ -81,6 +81,7 @@ pub type Notifier = Arc<
 #[derive(Default)]
 pub struct Host {
     pub notifier: Option<Notifier>,
+    pub cron_options: Option<arbitrate_tools::routines::tick::TickOptions>,
     /// Embedded terminal input. The executable always uses the native terminal.
     pub terminal_script: Option<Vec<String>>,
     pub endpoint: Option<reqwest::Url>,
@@ -117,6 +118,18 @@ async fn drive_signals(
 }
 
 pub async fn run(flags: Flags) -> i32 {
+    run_host(flags, Host::default()).await
+}
+
+pub(super) async fn run_host(flags: Flags, host: Host) -> i32 {
+    signal_scope(|source| async move { run_with(flags, host, &source).await })
+        .await
+        .unwrap_or_else(super::fail)
+}
+
+pub(super) async fn signal_scope<T, F: Future<Output = T>>(
+    action: impl FnOnce(Arc<CancelSource>) -> F,
+) -> Result<T, String> {
     // The synchronous project approval callback may be waiting for stdin.
     // Run the signal driver independently of the current-thread agent runtime.
     let (source, _) = CancelSource::new();
@@ -165,16 +178,16 @@ pub async fn run(flags: Flags) -> i32 {
             Ok(())
         })
     });
-    let code = if started.recv().is_ok() {
-        run_with(flags, Host::default(), &source).await
+    let result = if started.recv().is_ok() {
+        Ok(action(source).await)
     } else {
-        1
+        Err("signal listener failed to start".into())
     };
     let _ = stop.send(());
     match thread.join() {
-        Ok(Ok(())) => code,
-        Ok(Err(e)) => super::fail(e),
-        Err(_) => super::fail("signal listener failed"),
+        Ok(Ok(())) => result,
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("signal listener failed".into()),
     }
 }
 
@@ -215,7 +228,10 @@ pub async fn run_with(flags: Flags, host: Host, source: &CancelSource) -> i32 {
         }
         cfg = config::load_from(&path);
     }
-    let cfg = cfg.unwrap_or_default();
+    let cfg = cfg.unwrap_or_else(|_| {
+        eprintln!("arbitrate: configuration unavailable, push notifications disabled");
+        Config::default()
+    });
     let built = match provider::build(&flags, &cfg, &env, host.endpoint.clone()) {
         Ok(b) => b,
         Err(e) => return super::fail(e),
@@ -546,87 +562,111 @@ async fn execute(
             Err(err) => eprintln!("subagent: notice recover: {err}"),
         }
     }
-    if cancel.is_cancelled() || request.is_some() {
-        let result = match request {
-            Some(request) if !cancel.is_cancelled() => {
-                request.run(&runtime, cancel, host.notifier).await
+    let push = arbitrate_tools::routines::webhook::PushService::new(&cfg.push_webhooks);
+    let notifier = host.notifier.or_else(|| {
+        push.as_ref()
+            .map(|service| super::cron_host::notifier(service, cancel))
+    });
+    let enabled = !cancel.is_cancelled()
+        && !flags.no_save
+        && !flags.no_cron_tick
+        && !matches!(
+            request.as_ref().map(|r| r.command),
+            Some(Command::Autopilot)
+        );
+    let startup = enabled
+        .then(|| super::cron_host::Startup::start(paths, cancel, host.cron_options, push.as_ref()));
+    let result = async {
+        if cancel.is_cancelled() || request.is_some() {
+            let result = match request {
+                Some(request) if !cancel.is_cancelled() => {
+                    request.run(&runtime, cancel, notifier).await
+                }
+                _ => Err("session start cancelled".into()),
+            };
+            for warning in runtime.shutdown().await {
+                eprintln!("{warning}");
             }
-            _ => Err("session start cancelled".into()),
-        };
+            for warning in warnings.0.lock().unwrap().drain(..) {
+                eprintln!("{warning}");
+            }
+            return result.map(|()| 0);
+        }
+        if let Some(channels) = channels {
+            let options = super::tui_host::Options {
+                cron_store: (!flags.no_save).then(|| super::cron_host::store(paths)),
+                notifier,
+                session_notify_seconds: cfg.session_notify_seconds_or_default(),
+                root: paths.root().to_owned(),
+                cwd,
+                provider: built.label,
+                catalog_key: built.catalog_key,
+                catalog: host.catalog,
+                script: host.terminal_script,
+                no_save: flags.no_save,
+                keep: flags.keep_checkpoints,
+                theme: flags.theme,
+                resumed: flags.cont || !flags.resume.is_empty(),
+                suggest,
+                warnings: warnings.clone(),
+            };
+            arbitrate_core::i18n::set_default(Some(arbitrate_core::i18n::Bundle::new(
+                &arbitrate_core::i18n::resolve(&cfg.language),
+            )));
+            let result = super::tui_host::run(options, runtime, channels).await;
+            for warning in warnings.0.lock().unwrap().drain(..) {
+                eprintln!("{warning}")
+            }
+            return result.map(|()| 0);
+        }
+        let dir = paths.project_assets(&cwd);
+        let (text, images) = vision::route(
+            &cwd,
+            (!flags.no_save).then_some(dir.as_path()),
+            &flags.model,
+            &flags.prompt,
+        );
+        let (text, files) = runtime.router.route_into(cancel, &flags.prompt, text).await;
+        flags.plan = runtime.bridge.policy.workflow() != Workflow::None;
+        let result = drive(
+            io::stdout(),
+            runtime.agent.model(),
+            &runtime.id,
+            &runtime.tracker,
+            &flags,
+            source,
+            || {
+                runtime
+                    .agent
+                    .prompt_files(&text, images, files, cancel.clone())
+            },
+        )
+        .await;
+        runtime.agent.wait_idle().await;
+        if result.is_ok() && suggest && !cancel.is_cancelled() {
+            let (deadline, child) = cancel.child();
+            let timer = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                deadline.cancel()
+            });
+            if let Err(e) = runtime.agent.predict_next(&child).await {
+                eprintln!("suggest: {e}")
+            }
+            timer.abort();
+        }
         for warning in runtime.shutdown().await {
-            eprintln!("{warning}");
+            eprintln!("{warning}")
         }
-        for warning in warnings.0.lock().unwrap().drain(..) {
-            eprintln!("{warning}");
-        }
-        return result.map(|()| 0);
-    }
-    if let Some(channels) = channels {
-        let options = super::tui_host::Options {
-            root: paths.root().to_owned(),
-            cwd,
-            provider: built.label,
-            catalog_key: built.catalog_key,
-            catalog: host.catalog,
-            script: host.terminal_script,
-            no_save: flags.no_save,
-            keep: flags.keep_checkpoints,
-            theme: flags.theme,
-            resumed: flags.cont || !flags.resume.is_empty(),
-            suggest,
-            warnings: warnings.clone(),
-        };
-        arbitrate_core::i18n::set_default(Some(arbitrate_core::i18n::Bundle::new(
-            &arbitrate_core::i18n::resolve(&cfg.language),
-        )));
-        let result = super::tui_host::run(options, runtime, channels).await;
         for warning in warnings.0.lock().unwrap().drain(..) {
             eprintln!("{warning}")
         }
-        return result.map(|()| 0);
+        result.map(|()| 0)
     }
-    let dir = paths.project_assets(&cwd);
-    let (text, images) = vision::route(
-        &cwd,
-        (!flags.no_save).then_some(dir.as_path()),
-        &flags.model,
-        &flags.prompt,
-    );
-    let (text, files) = runtime.router.route_into(cancel, &flags.prompt, text).await;
-    flags.plan = runtime.bridge.policy.workflow() != Workflow::None;
-    let result = drive(
-        io::stdout(),
-        runtime.agent.model(),
-        &runtime.id,
-        &runtime.tracker,
-        &flags,
-        source,
-        || {
-            runtime
-                .agent
-                .prompt_files(&text, images, files, cancel.clone())
-        },
-    )
     .await;
-    runtime.agent.wait_idle().await;
-    if result.is_ok() && suggest && !cancel.is_cancelled() {
-        let (deadline, child) = cancel.child();
-        let timer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            deadline.cancel()
-        });
-        if let Err(e) = runtime.agent.predict_next(&child).await {
-            eprintln!("suggest: {e}")
-        }
-        timer.abort();
+    if let Some(startup) = startup {
+        startup.finish().await;
     }
-    for warning in runtime.shutdown().await {
-        eprintln!("{warning}")
-    }
-    for warning in warnings.0.lock().unwrap().drain(..) {
-        eprintln!("{warning}")
-    }
-    result.map(|()| 0)
+    result
 }
 
 async fn worktree_startup_gc(

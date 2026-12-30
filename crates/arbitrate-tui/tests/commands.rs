@@ -238,7 +238,7 @@ fn every_command_spelling_dispatches_locally_from_idle_and_streaming_input() {
                     "{text:?}, streaming={streaming}"
                 );
                 if streaming {
-                    let after = h.send(Msg::Idle(1));
+                    let after = h.send(Msg::Idle(h.model().streaming_turn().unwrap(), 1));
                     assert!(
                         !after.iter().any(|effect| matches!(
                             effect,
@@ -281,7 +281,7 @@ fn invalid_command_arguments_are_consumed_without_starting_a_turn() {
             assert_eq!(h.model().target(), Target::Chat);
             assert_eq!(h.model().editor.text(), "");
             if streaming {
-                let after = h.send(Msg::Idle(1));
+                let after = h.send(Msg::Idle(h.model().streaming_turn().unwrap(), 1));
                 assert!(
                     !after
                         .iter()
@@ -332,7 +332,7 @@ fn steer_spellings_submit_only_the_payload_and_wait_for_stream_drain() {
             let mut effects = submit(&mut h, &format!("{command} new direction"));
             if streaming {
                 assert!(matches!(effects.as_slice(), [Effect::Cancel]));
-                effects = h.send(Msg::Idle(1));
+                effects = h.send(Msg::Idle(h.model().streaming_turn().unwrap(), 1));
             }
             let dispatch = if streaming {
                 assert!(matches!(

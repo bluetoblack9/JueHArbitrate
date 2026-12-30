@@ -12,7 +12,7 @@ use crate::{
     filepicker::{CommandMenu, FileMenu, MenuCommand},
     input::Editor,
     markdown::ThemeKind,
-    msg::{Effect, Target},
+    msg::{Effect, StreamingTurn, Target},
     ports::Submission,
     statusbar::{Status, UsageSnapshot},
     summary::Stats,
@@ -54,7 +54,7 @@ pub(crate) enum Phase {
     Idle,
     Preparing(u64, Submission),
     Starting(u64, Submission),
-    Streaming,
+    Streaming(u64),
 }
 pub(crate) enum Deferred {
     Send(Submission),
@@ -98,6 +98,7 @@ pub struct Model {
     pub(crate) queue: Option<Submission>,
     pub(crate) steer: Option<Submission>,
     pub(crate) interrupted: bool,
+    pub(crate) session_notify_after: Option<Duration>,
     pub(crate) prediction: Option<PredictionState>,
     pub(crate) deferred: Option<Deferred>,
     pub(crate) capture: Option<(u64, Target, usize)>,
@@ -155,6 +156,7 @@ impl Model {
             queue: None,
             steer: None,
             interrupted: false,
+            session_notify_after: None,
             prediction: None,
             deferred: None,
             capture: None,
@@ -164,6 +166,22 @@ impl Model {
             suggestible: false,
         }
     }
+    pub fn set_session_notify_seconds(&mut self, seconds: Option<i64>) {
+        self.session_notify_after = seconds
+            .filter(|&seconds| seconds > 0)
+            .map(|seconds| Duration::from_secs(seconds as u64));
+    }
+
+    pub fn streaming_turn(&self) -> Option<StreamingTurn> {
+        let Phase::Streaming(submission) = self.phase else {
+            return None;
+        };
+        Some(StreamingTurn {
+            session_id: self.start.session_id.clone(),
+            submission,
+        })
+    }
+
     pub fn busy(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
     }

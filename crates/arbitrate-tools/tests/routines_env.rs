@@ -86,6 +86,7 @@ fn load_env_file_rejects_malformed_lines_and_directory() {
         err.to_string().contains(":1"),
         "expected line number: {err}"
     );
+    assert!(!err.to_string().contains("KEY_ONLY"));
 
     let empty_key = dir.path().join("empty_key");
     std::fs::write(&empty_key, "OK=1\n=val\n").unwrap();
@@ -95,6 +96,28 @@ fn load_env_file_rejects_malformed_lines_and_directory() {
         err.to_string().contains(":2"),
         "expected line number: {err}"
     );
+    assert!(!err.to_string().contains("=val"));
+}
+
+#[cfg(unix)]
+#[test]
+fn env_overlay_rejects_fifo_without_waiting_for_a_writer() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("env");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(load_env_file(&path)).unwrap());
+    assert!(matches!(
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("env reader blocked"),
+        Err(RoutineError::Env(_))
+    ));
 }
 
 #[test]

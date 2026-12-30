@@ -1,7 +1,13 @@
 //! Acceptance tests for Task 2 cross-layer port traits, M4 placeholder slots,
 //! and minimal Elm `update -> Effect -> Msg -> render` loop on `TestBackend`.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use arbitrate_agent::Event;
 use arbitrate_agent::agent::SummaryError;
@@ -20,7 +26,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 struct MemoryUpgradeService {
     cache: Mutex<Option<CheckCacheEntry>>,
@@ -283,17 +289,118 @@ impl CronBadgeProvider for StubCron {
     fn badge_text(&self) -> Option<String> {
         Some("CRON".into())
     }
+
+    fn refresh(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+struct RefreshingCron {
+    reads: AtomicUsize,
+    sampled: watch::Sender<Option<usize>>,
+}
+
+impl CronBadgeProvider for RefreshingCron {
+    fn badge_text(&self) -> Option<String> {
+        let count = self.reads.load(Ordering::Relaxed).min(2);
+        self.sampled.send_replace(Some(count));
+        (count > 0).then(|| format!("cron {count}"))
+    }
+
+    fn refresh(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        })
+    }
+}
+
+async fn drive_with_cron(
+    no_save: bool,
+    cron: Arc<RefreshingCron>,
+    cancel: CancelSignal,
+) -> Option<String> {
+    use arbitrate_tui::{
+        loop_driver::{LoopChannels, TurnCancelSlot},
+        model::{Model, Startup},
+        run::{Runtime, drive},
+        terminal::InlineTerminal,
+    };
+    use ratatui::backend::TestBackend;
+
+    let mut options = TuiOptions::new(Arc::new(MemoryAgentHandle::new()));
+    options.no_save = no_save;
+    options.m4_slots.cron = Some(cron);
+    let runtime = Runtime::new(
+        options,
+        Arc::new(WorktreeHost),
+        TurnCancelSlot::new(cancel.clone()),
+    );
+    let mut terminal = InlineTerminal::from_backend(TestBackend::new(120, 24), 1).unwrap();
+    let mut model = Model::new(Startup::default());
+    drive(
+        &mut terminal,
+        &mut model,
+        runtime,
+        LoopChannels::minimal(cancel),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    model.start.status.cron
+}
+
+#[tokio::test]
+async fn saved_tui_refreshes_cron_on_start_and_later_without_reading_in_no_save() {
+    let (sampled, mut observations) = watch::channel(None);
+    let saved = Arc::new(RefreshingCron {
+        reads: AtomicUsize::new(0),
+        sampled,
+    });
+    let no_save = Arc::new(RefreshingCron {
+        reads: AtomicUsize::new(0),
+        sampled: watch::channel(None).0,
+    });
+    let (stop, signal) = CancelSource::new();
+    let observe = async {
+        drop(
+            observations
+                .wait_for(|&count| count == Some(1))
+                .await
+                .unwrap(),
+        );
+        drop(
+            observations
+                .wait_for(|&count| count == Some(2))
+                .await
+                .unwrap(),
+        );
+        stop.cancel();
+    };
+    let (saved_badge, no_save_badge, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            drive_with_cron(false, saved, signal.clone()),
+            drive_with_cron(true, no_save.clone(), signal),
+            observe,
+        )
+    })
+    .await
+    .expect("saved TUI should sample the badge both at startup and after the next refresh");
+    assert_eq!(saved_badge.as_deref(), Some("cron 2"));
+    assert_eq!(no_save_badge, None);
+    assert_eq!(no_save.reads.load(Ordering::Relaxed), 0);
+    assert!(no_save.sampled.borrow().is_none());
 }
 
 struct StubNotifier;
 impl SessionNotifier for StubNotifier {
-    fn notify_turn_complete<'a>(
-        &'a self,
-        session_id: &'a str,
-        summary: &'a str,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn notify_turn_complete(
+        &self,
+        session_id: String,
+        notification: arbitrate_agent::Notification,
+        cancel: CancelSignal,
+    ) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            if session_id.is_empty() || summary.is_empty() {
+            if session_id.is_empty() || notification.body.is_empty() || cancel.is_cancelled() {
                 Err("empty".into())
             } else {
                 Ok(())
@@ -472,15 +579,23 @@ async fn ports_m4_slots_default_none_and_traits_are_object_safe() {
     );
     cancel.cancel();
     assert!(worktrees.list(signal).await.is_err());
-    assert_eq!(
-        opts.m4_slots.cron.as_ref().unwrap().badge_text().as_deref(),
-        Some("CRON")
-    );
+    let cron = opts.m4_slots.cron.as_ref().unwrap();
+    cron.refresh().await;
+    assert_eq!(cron.badge_text().as_deref(), Some("CRON"));
+    let (_source, signal) = CancelSource::new();
     opts.m4_slots
         .notifier
         .as_ref()
         .unwrap()
-        .notify_turn_complete("s1", "done")
+        .notify_turn_complete(
+            "s1".into(),
+            arbitrate_agent::Notification {
+                event: "session.completed".into(),
+                title: "fixture".into(),
+                body: "done".into(),
+            },
+            signal,
+        )
         .await
         .unwrap();
 

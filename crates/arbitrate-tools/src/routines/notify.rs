@@ -1,6 +1,7 @@
-//! Decoupled notification, webhook, and speaker callback slots (real backends live in Plan 6 / M5).
+//! Desktop notifications and optional webhook and speech callbacks for terminal events.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use super::job::{NotifyPolicy, Status};
@@ -9,7 +10,8 @@ use super::job::{NotifyPolicy, Status};
 pub type Notifier = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
 
 /// Best-effort webhook push slot `(event, title, body)` independent of `Job.notify`.
-pub type WebhookDispatcher = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+pub type WebhookDispatcher =
+    Arc<dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// Best-effort speech broadcast slot `(event, title, body)` independent of `Job.notify`.
 pub type SpeakerDispatcher = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
@@ -23,13 +25,82 @@ pub fn should_notify(policy: NotifyPolicy, status: Status) -> bool {
     }
 }
 
-/// Default no-op OS notifier used until Plan 6 wires platform backends.
+/// No-op OS notifier for hosts that do not install a desktop backend.
 pub fn noop_notifier() -> Notifier {
     Arc::new(|_, _| Ok(()))
 }
 
-/// Synchronously runs terminal notification callbacks in `spawn_blocking` with per-channel
-/// `catch_unwind` isolation so short-lived ticks never drop notifications or panic-abort.
+/// Selects the native desktop backend for this process.
+pub fn platform_notifier() -> Notifier {
+    #[cfg(target_os = "macos")]
+    {
+        const SCRIPT: &str = "on run argv\n  display notification (item 2 of argv) with title (item 1 of argv)\nend run";
+        desktop_notifier("osascript", &["-e", SCRIPT, "--"])
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        {
+            return desktop_notifier("notify-send", &["--"]);
+        }
+        noop_notifier()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    noop_notifier()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn desktop_notifier(program: &'static str, args: &'static [&'static str]) -> Notifier {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    Arc::new(move |title, body| {
+        let mut child = Command::new(program)
+            .args(args)
+            .arg(truncate(title, 256).as_ref())
+            .arg(truncate(body, 4096).as_ref())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("{program}: could not launch: {err}"))?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => return Err(format!("{program}: {status}")),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(match result {
+                        Err(err) => format!("{program}: could not wait: {err}"),
+                        _ => format!("{program}: timed out"),
+                    });
+                }
+            }
+        }
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn truncate(text: &str, limit: usize) -> std::borrow::Cow<'_, str> {
+    if text.len() <= limit {
+        return text.into();
+    }
+    let mut end = limit - '…'.len_utf8();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end]).into()
+}
+
+/// Waits for terminal callbacks in desktop, webhook, speech order.
+/// The failure of any one channel leaves the rest of the dispatch intact.
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch_terminal_notifications(
     notifier: Option<Notifier>,
@@ -40,33 +111,28 @@ pub async fn dispatch_terminal_notifications(
     title: String,
     body: String,
 ) {
-    let has_notifier = notify_enabled && notifier.is_some();
-    if !has_notifier && webhook.is_none() && speaker.is_none() {
-        return;
+    if notify_enabled && let Some(notify) = notifier {
+        let title = title.clone();
+        let body = body.clone();
+        match tokio::task::spawn_blocking(move || notify(&title, &body)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => eprintln!("routines: desktop notification failed: {err}"),
+            Err(_) => eprintln!("routines: desktop notification task failed"),
+        }
     }
-
-    let _ = tokio::task::spawn_blocking(move || {
-        if notify_enabled && let Some(notify) = notifier {
-            match catch_unwind(AssertUnwindSafe(|| notify(&title, &body))) {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    eprintln!("routines: notify failed for {title}: {err}");
-                }
-                Err(_) => {
-                    eprintln!("routines: notifier panicked for {title}");
-                }
-            }
+    if let Some(dispatch) = webhook {
+        let (event, title, body) = (event.clone(), title.clone(), body.clone());
+        let mut task = tokio::task::JoinSet::new();
+        task.spawn(async move { dispatch(event, title, body).await });
+        if task.join_next().await.is_some_and(|result| result.is_err()) {
+            eprintln!("routines: webhook dispatcher task failed");
         }
-        if let Some(dispatch) = webhook
-            && catch_unwind(AssertUnwindSafe(|| dispatch(&event, &title, &body))).is_err()
-        {
-            eprintln!("routines: webhook dispatcher panicked for {event}");
-        }
-        if let Some(dispatch) = speaker
-            && catch_unwind(AssertUnwindSafe(|| dispatch(&event, &title, &body))).is_err()
-        {
-            eprintln!("routines: speaker dispatcher panicked for {event}");
-        }
-    })
-    .await;
+    }
+    if let Some(dispatch) = speaker
+        && tokio::task::spawn_blocking(move || dispatch(&event, &title, &body))
+            .await
+            .is_err()
+    {
+        eprintln!("routines: speaker dispatcher task failed");
+    }
 }

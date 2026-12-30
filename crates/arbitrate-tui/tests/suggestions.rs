@@ -63,7 +63,7 @@ fn predicted() -> (Model, u64, PredictionToken) {
         turn_version: 7,
     };
     let seq = model
-        .update(Msg::Idle(7))
+        .update(Msg::Idle(model.streaming_turn().unwrap(), 7))
         .into_iter()
         .find_map(|e| {
             if let Effect::Predict(seq) = e {

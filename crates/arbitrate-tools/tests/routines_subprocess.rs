@@ -145,6 +145,7 @@ async fn notify_policy_and_panic_isolated_dispatch() {
         true,
         Some(Arc::new(move |ev, t, b| {
             w_log.lock().unwrap().push(format!("webhook:{ev}:{t}:{b}"));
+            Box::pin(async {})
         })),
         Some(Arc::new(move |ev, t, b| {
             s_log.lock().unwrap().push(format!("speaker:{ev}:{t}:{b}"));

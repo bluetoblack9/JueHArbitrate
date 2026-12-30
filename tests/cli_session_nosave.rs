@@ -1,5 +1,7 @@
 #[path = "support/host.rs"]
 mod host;
+#[path = "support/mcp_fixture.rs"]
+mod mcp_fixture;
 mod support;
 use arbitrate_agent::hooksconfig::{Scope, TrustStore};
 use arbitrate_core::{
@@ -43,7 +45,12 @@ fn project_configs(root: &TempRoot, authorize: bool) {
  ]).to_string()).unwrap();
     let config = project_mcp_json(&cwd);
     fs::create_dir_all(config.parent().unwrap()).unwrap();
-    fs::write(&config,json!({"mcpServers":{"fixture":{"command":env!("CARGO_BIN_EXE_mcp-mock"),"args":[script]}}}).to_string()).unwrap();
+    fs::write(
+        &config,
+        json!({"mcpServers":{"fixture":{"command":mcp_fixture::mock_path(),"args":[script]}}})
+            .to_string(),
+    )
+    .unwrap();
     let hooks = project_hooks_toml(&cwd);
     fs::write(
         &hooks,
@@ -699,10 +706,16 @@ fn worktree_startup_gc_session_cancel_shuts_down_and_skips_inference() {
     let git = bin.join("git");
     fs::write(
         &git,
-        format!("#!/bin/sh\n: > '{}'\nexec /bin/sleep 30\n", ready.display()),
+        format!("#!/bin/sh\nif [ \"$1\" = --fixture-check ]; then exit 0; fi\n: > '{}'\nexec /bin/sleep 30\n", ready.display()),
     )
     .unwrap();
     fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    // Separate the OS's first execution of a new fixture from the GC deadline.
+    let check = support::isolated_command(&git)
+        .arg("--fixture-check")
+        .output()
+        .unwrap();
+    assert!(check.status.success() && !ready.exists(), "{check:?}");
     let inference = MockHttp::start(vec![Reply::Sse {
         chunks: vec![DONE.to_owned()],
         delay_ms: 0,
@@ -804,6 +817,28 @@ fn no_save_executes_parent_tools_without_agent_and_preserves_three_trees_includi
                 json!({"agents":{"explore":{"effort":"low"}}}).to_string(),
             )
             .unwrap();
+            fs::create_dir_all(paths.cron_triggers()).unwrap();
+            fs::write(
+                paths.cron_jobs(),
+                format!(
+                    "{}\n",
+                    json!({
+                        "schema_version": 1, "name": "due", "schedule": "@every 1m",
+                        "prompt": "must not fire", "created_at": 100, "next_run_at": 160,
+                        "last_status": "scheduled",
+                    })
+                ),
+            )
+            .unwrap();
+            fs::write(
+                paths.cron_triggers().join("fixture.json"),
+                json!({
+                    "trigger_id": "fixture", "prompt": "must not fire",
+                    "created_at": arbitrate_state::atomic::format_rfc3339_utc(unix_now_secs()),
+                })
+                .to_string(),
+            )
+            .unwrap();
         }
 
         let dirs = [home, sessions, proj_dot];
@@ -881,6 +916,7 @@ fn no_save_executes_parent_tools_without_agent_and_preserves_three_trees_includi
             .collect();
         assert!(tool_names.contains(&"read"), "{tool_names:?}");
         assert!(!tool_names.contains(&"agent"), "{tool_names:?}");
+        assert!(!tool_names.contains(&"schedule_wakeup"), "{tool_names:?}");
         if populated {
             assert!(tool_names.contains(&"fixture__raw"), "{tool_names:?}");
             assert!(requests[0].body.contains("PRE_APPROVED_CONTEXT"));

@@ -1,6 +1,7 @@
 //! One-shot `schedule_wakeup` LLM tool backed by `routines::Store`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -14,7 +15,7 @@ use crate::registry::{
 use crate::routines::job::{Job, NotifyPolicy, Status};
 use crate::routines::run::new_run_id;
 use crate::routines::schedule::{Schedule, format_go_duration_secs};
-use crate::routines::store::{ClockFn, CreateOptions, Store};
+use crate::routines::store::{ClockFn, CreateAttempt, CreateOptions, Store};
 
 pub const TOOL_NAME: &str = "schedule_wakeup";
 pub const MIN_DELAY_SECONDS: i64 = 60;
@@ -155,7 +156,7 @@ impl Tool for WakeupTool {
 
             let name = format!("wakeup-{}", new_run_id(now));
             let next_run = now.saturating_add(args.delay_seconds);
-            let job = Job {
+            let job = Arc::new(Job {
                 name: name.clone(),
                 schedule,
                 prompt: args.prompt,
@@ -172,22 +173,35 @@ impl Tool for WakeupTool {
                 notify: NotifyPolicy::Always,
                 autopilot: false,
                 goal: false,
-            };
+            });
 
-            let store = Arc::clone(&self.store);
-            let created = tokio::task::spawn_blocking(move || {
-                store.create(job, CreateOptions { force: false })
-            })
-            .await;
-
-            match created {
-                Ok(Ok(_)) => Ok(format!(
-                    "[schedule: waking at {}] (job {name})",
-                    format_rfc3339_utc(next_run)
-                )),
-                Ok(Err(err)) => Ok(fail_wire("store_error", err)),
-                Err(err) => Ok(fail_wire("store_error", err)),
+            loop {
+                let store = self.store.clone();
+                let job = job.clone();
+                let context = ctx.clone();
+                let attempt = tokio::task::spawn_blocking(move || {
+                    store.try_create(&job, CreateOptions::default(), || context.is_cancelled())
+                })
+                .await;
+                match attempt {
+                    Ok(Ok(CreateAttempt::Created)) => {
+                        return Ok(format!(
+                            "[schedule: waking at {}] (job {name})",
+                            format_rfc3339_utc(next_run)
+                        ));
+                    }
+                    Ok(Ok(CreateAttempt::Cancelled)) => break,
+                    Ok(Ok(CreateAttempt::Busy)) => {
+                        tokio::select! {
+                            () = ctx.cancelled() => break,
+                            () = tokio::time::sleep(Duration::from_millis(25)) => {}
+                        }
+                    }
+                    Ok(Err(err)) => return Ok(fail_wire("store_error", err)),
+                    Err(err) => return Ok(fail_wire("store_error", err)),
+                }
             }
+            Err(ToolError::Cancelled("schedule_wakeup cancelled".into()))
         })
     }
 }

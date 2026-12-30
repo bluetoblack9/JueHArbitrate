@@ -328,7 +328,11 @@ async fn process_one_trigger(ctx: &TriggerProcessContext<'_>, path: &Path) -> bo
     };
 
     let run_id = new_run_id(ctx.now_secs);
-    let spec = match (ctx.subprocess)(&synth_job, &run_id) {
+    let built = (ctx.subprocess)(&synth_job, &run_id);
+    if ctx.cancel.as_ref().is_some_and(CancelSignal::is_cancelled) {
+        return false;
+    }
+    let spec = match built {
         Ok(spec) => spec,
         Err(err) => {
             eprintln!("routines: trigger {display_id}: subprocess build: {err}");
@@ -357,6 +361,7 @@ async fn process_one_trigger(ctx: &TriggerProcessContext<'_>, path: &Path) -> bo
     .await
     {
         Ok(Ok(rec)) => Arc::new(rec),
+        _ if ctx.cancel.as_ref().is_some_and(CancelSignal::is_cancelled) => return false,
         Ok(Err(err)) => {
             eprintln!("routines: trigger {display_id}: run record: {err}");
             let _ = std::fs::remove_file(path);
@@ -369,18 +374,24 @@ async fn process_one_trigger(ctx: &TriggerProcessContext<'_>, path: &Path) -> bo
         }
     };
 
-    // Always consume trigger file to prevent duplicate re-firing on subsequent ticks.
-    let _ = std::fs::remove_file(path);
-
     let outcome = execute_process_tree(
         spec,
         Arc::clone(&recorder),
         ctx.run_timeout,
         ctx.cancel.clone(),
+        || match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(err) => {
+                // An unconsumed request could fire again on every subsequent tick.
+                eprintln!("routines: trigger {display_id}: cannot consume request: {err}");
+                false
+            }
+        },
     )
     .await;
 
     let (status, note) = match outcome {
+        ExecOutcome::NotAdmitted => return false,
         ExecOutcome::SpawnFailed(err) => {
             let rec = Arc::clone(&recorder);
             let msg = format!("start: {err}");

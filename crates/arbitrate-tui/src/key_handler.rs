@@ -399,7 +399,7 @@ impl Model {
                 }
                 self.phase = Phase::Idle;
             }
-            Phase::Streaming => self.interrupted = true,
+            Phase::Streaming(_) => self.interrupted = true,
             _ => {}
         }
         fx.extend(self.cancel_goal());

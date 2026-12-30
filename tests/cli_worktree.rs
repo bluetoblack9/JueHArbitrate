@@ -293,6 +293,13 @@ fn main() -> ExitCode {{
         "{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
+    // First launch of a freshly compiled git shim can exceed the GC deadline.
+    // Check both the shim and its forwarding path before exercising GC.
+    let check = support::isolated_command(&bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(check.status.success(), "{check:?}");
     let output = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
         .env("PATH", &fake_dir)
         .env("SEEK_HOME", root.path.join("home"))

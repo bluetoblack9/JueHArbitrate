@@ -416,6 +416,15 @@ fn git_root() -> TempRoot {
 #[test]
 fn autopilot_runs_eight_children() {
     let root = git_root();
+    // The real Fleet selects general-purpose, whose template explicitly asks for wakeup.
+    let paths = arbitrate_core::paths::Paths::from_root(root.path.join("home"));
+    fs::create_dir_all(paths.user_agents()).unwrap();
+    fs::write(
+        paths.user_agents().join("general-purpose.md"),
+        "---\ndescription: Fleet fixture\ntools: [read, schedule_wakeup]\n---\nFleet fixture role\n",
+    )
+    .unwrap();
+
     let barrier = Arc::new((Mutex::new((0, false)), Condvar::new()));
     let children = barrier.clone();
     let server = MockHttp::start_with(move |request| {
@@ -444,7 +453,15 @@ fn autopilot_runs_eight_children() {
     let out = host::command(
         &root,
         &server,
-        &["-model", "deepseek-flash", "autopilot", "run", "dispatch"],
+        &[
+            "-model",
+            "deepseek-flash",
+            "-tools",
+            "read,schedule_wakeup",
+            "autopilot",
+            "run",
+            "dispatch",
+        ],
     )
     .env("DEEPSEEK_API_KEY", "fixture")
     .env("TEST_NOTIFICATION", &notice)
@@ -464,6 +481,16 @@ fn autopilot_runs_eight_children() {
     for request in requests.iter() {
         let body: Value = serde_json::from_str(&request.body).unwrap();
         assert_eq!(body["model"], "deepseek-flash");
+        if body["stream"] == true {
+            assert!(request.body.contains("Fleet fixture role"), "{body}");
+            let names = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["function"]["name"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["read"], "{body}");
+        }
     }
 }
 

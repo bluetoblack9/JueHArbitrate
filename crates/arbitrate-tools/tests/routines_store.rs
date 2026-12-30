@@ -83,6 +83,34 @@ fn list_on_missing_file_returns_empty_and_creates_nothing() {
 }
 
 #[test]
+#[cfg(unix)]
+fn store_snapshots_reject_linked_and_nonregular_tables() {
+    let dir = TempDir::new().unwrap();
+    let table = dir.path().join("jobs.jsonl");
+    let other = dir.path().join("other");
+    std::fs::write(&other, "").unwrap();
+    std::os::unix::fs::symlink(&other, &table).unwrap();
+    let store = Store::new(table.clone());
+    assert!(store.try_list().is_err());
+    assert!(store.list().is_err());
+    std::fs::remove_file(&table).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&table)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(store.try_list()).unwrap());
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("reader blocked on FIFO")
+            .is_err()
+    );
+}
+
+#[test]
 fn create_list_sorted_get_delete_and_duplicate_guard() {
     let dir = TempDir::new().unwrap();
     let now = Arc::new(AtomicI64::new(1_780_000_000));

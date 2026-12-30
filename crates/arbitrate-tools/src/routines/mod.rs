@@ -2,6 +2,7 @@
 //! run records, env overlays, triggers, GC, notifications, and tick execution.
 
 pub mod env;
+mod feishu_bot;
 pub mod flock;
 pub mod gc;
 pub mod job;
@@ -12,6 +13,7 @@ pub mod store;
 pub mod subprocess;
 pub mod tick;
 pub mod trigger;
+pub mod webhook;
 
 use std::fmt;
 use std::io;

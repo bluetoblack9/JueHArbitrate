@@ -8,6 +8,7 @@ use arbitrate_tools::cancel::{CancelSource, ExecContext};
 use arbitrate_tools::permission::{Policy, Preference, Workflow};
 use arbitrate_tools::registry::{Registry, Tool, ToolError};
 use arbitrate_tools::routines::RoutineError;
+use arbitrate_tools::routines::flock::FileLock;
 use arbitrate_tools::routines::job::{NotifyPolicy, Status};
 use arbitrate_tools::routines::store::Store;
 use arbitrate_tools::routines::tick::{TickOptions, tick};
@@ -217,6 +218,56 @@ async fn wakeup_plan_analyze_denied_with_zero_disk_writes_on_empty_and_existing_
         .unwrap();
     let after = std::fs::read(&jobs_path).unwrap();
     assert_eq!(before, after);
+}
+
+#[tokio::test]
+async fn wakeup_cancels_while_the_store_write_lock_is_held() {
+    let dir = TempDir::new().unwrap();
+    let jobs = dir.path().join("jobs.jsonl");
+    let lock_path = dir.path().join("jobs.jsonl.lock");
+    let store = Arc::new(Store::new(jobs.clone()));
+    let tool = WakeupTool::new(store.clone());
+    let (source, signal) = CancelSource::new();
+    let policy = Arc::new(Policy::new(dir.path(), Preference::Yolo).unwrap());
+    let ctx = ExecContext::with_cancel(policy, signal);
+    let args = r#"{"delay_seconds":300,"prompt":"check ci"}"#;
+
+    let lock = FileLock::try_lock(&lock_path).unwrap().unwrap();
+    let mut execution = tool.execute(&ctx, args);
+    std::future::poll_fn(|cx| {
+        assert!(execution.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    source.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(3), execution).await;
+    let jobs_written_while_locked = jobs.exists();
+    drop(lock);
+
+    assert!(
+        result
+            .expect("cancellation must finish while the lock is held")
+            .unwrap_err()
+            .is_cancelled()
+    );
+    assert!(!jobs_written_while_locked);
+    assert!(store.list().unwrap().is_empty());
+
+    let ctx = make_ctx(dir.path(), Workflow::None);
+    let lock = FileLock::try_lock(&lock_path).unwrap().unwrap();
+    let mut execution = tool.execute(&ctx, args);
+    std::future::poll_fn(|cx| {
+        assert!(execution.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(lock);
+    let result = tokio::time::timeout(Duration::from_secs(3), execution)
+        .await
+        .expect("registration must resume after the lock is released")
+        .unwrap();
+    assert!(result.starts_with("[schedule: waking at "));
+    assert_eq!(store.list().unwrap().len(), 1);
 }
 
 #[tokio::test]

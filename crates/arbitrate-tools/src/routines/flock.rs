@@ -27,6 +27,19 @@ impl FileLock {
         }
     }
 
+    /// An absent lock file requires no guard. Only real contention returns None.
+    pub(crate) fn try_shared_if_exists(path: &Path) -> io::Result<Option<Self>> {
+        let file = open_existing_readonly_nofollow(path)?;
+        if let Some(existing) = &file {
+            match existing.try_lock_shared() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        Ok(Some(Self { file }))
+    }
+
     /// Blocking exclusive lock used by [`super::store::Store`] write mutations.
     pub(crate) fn lock_blocking(path: &Path) -> io::Result<Self> {
         let file = open_lock_file_rw(path)?;
@@ -139,9 +152,28 @@ fn open_lock_file_rw(path: &Path) -> io::Result<File> {
     }
 }
 
-fn open_existing_readonly_nofollow(path: &Path) -> io::Result<Option<File>> {
+/// Open the existing lock or job table without following links or waiting
+/// for a FIFO peer. Validate the opened handle, not just the directory entry.
+pub(super) fn open_existing_readonly_nofollow(path: &Path) -> io::Result<Option<File>> {
+    open_existing_nofollow(path, false)
+}
+
+/// Verify an existing lock can be opened for writing without creating or locking it.
+pub(super) fn check_lock_access(path: &Path) -> io::Result<()> {
+    if let Some(file) = open_existing_nofollow(path, true)?
+        && file.metadata()?.permissions().readonly()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("read-only lock: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn open_existing_nofollow(path: &Path, writable: bool) -> io::Result<Option<File>> {
     let mut opts = OpenOptions::new();
-    opts.read(true);
+    opts.read(true).write(writable);
 
     #[cfg(unix)]
     {
@@ -156,10 +188,7 @@ fn open_existing_readonly_nofollow(path: &Path) -> io::Result<Option<File>> {
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "routines: lock path is not a regular file: {}",
-                    path.display()
-                ),
+                format!("routines: path is not a regular file: {}", path.display()),
             ));
         }
         Ok(Some(file))
@@ -182,10 +211,7 @@ fn open_existing_readonly_nofollow(path: &Path) -> io::Result<Option<File>> {
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "routines: lock path is not a regular file: {}",
-                    path.display()
-                ),
+                format!("routines: path is not a regular file: {}", path.display()),
             ));
         }
         Ok(Some(file))
@@ -201,10 +227,7 @@ fn open_existing_readonly_nofollow(path: &Path) -> io::Result<Option<File>> {
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "routines: lock path is not a regular file: {}",
-                    path.display()
-                ),
+                format!("routines: path is not a regular file: {}", path.display()),
             ));
         }
         Ok(Some(file))

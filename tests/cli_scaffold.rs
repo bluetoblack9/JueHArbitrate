@@ -56,9 +56,23 @@ fn version_and_short_circuit_priority() {
 
 #[test]
 fn pre_parse_stub_verbs_own_help() {
-    for verb in ["cron", "keys", "serve"] {
+    for verb in ["keys", "serve"] {
         assert_stub(&[verb, "-h"], verb);
     }
+}
+
+#[test]
+fn cron_is_available_in_root_help() {
+    let output = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        help.lines()
+            .any(|line| line == "  cron         schedule prompts")
+    );
 }
 
 #[test]

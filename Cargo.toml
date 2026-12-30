@@ -70,3 +70,8 @@ path = "src/main.rs"
 [[bin]]
 name = "mcp-mock"
 path = "src/bin/mcp-mock.rs"
+
+[[test]]
+name = "cron_process"
+path = "tests/cron_process.rs"
+harness = false

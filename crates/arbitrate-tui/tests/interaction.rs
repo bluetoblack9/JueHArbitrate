@@ -282,7 +282,7 @@ fn steer_beats_queue_and_esc_revokes_preapproval_and_restores_the_queue() {
             ));
             assert_eq!(h.model().editor.text(), "queued");
         }
-        let fx = h.send(Msg::Idle(2));
+        let fx = h.send(Msg::Idle(h.model().streaming_turn().unwrap(), 2));
         let submitted = fx.iter().find_map(|e| match e {
             Effect::Prepare(_, s) => Some(s.text.as_str()),
             _ => None,
@@ -296,7 +296,7 @@ fn esc_does_not_restore_into_secret_or_branch_input() {
         let mut h = started();
         h.send(key(KeyCode::Esc));
         h.send(Msg::Panel(target, Some(vec![])));
-        h.send(Msg::Idle(1));
+        h.send(Msg::Idle(h.model().streaming_turn().unwrap(), 1));
         assert_eq!(h.model().editor.text(), "");
     }
 }
@@ -328,7 +328,7 @@ fn switch_during_active_turn_cannot_be_lost_to_esc_or_late_input() {
         ..Default::default()
     })));
     h.send(key(KeyCode::Esc));
-    h.send(Msg::Idle(1));
+    h.send(Msg::Idle(h.model().streaming_turn().unwrap(), 1));
     assert_eq!(h.model().start.session_id, "next");
 }
 
@@ -338,7 +338,7 @@ fn enter_while_draining_an_interrupt_keeps_the_new_draft() {
     h.send(key(KeyCode::Esc));
     h.send(paste("during drain"));
     h.send(key(KeyCode::Enter));
-    let fx = h.send(Msg::Idle(1));
+    let fx = h.send(Msg::Idle(h.model().streaming_turn().unwrap(), 1));
     assert!(!fx.iter().any(|item| matches!(item, Effect::Prepare(..))));
     assert_eq!(h.model().editor.text(), "during drain");
     assert!(
@@ -354,7 +354,7 @@ fn restoring_the_interrupted_prompt_invalidates_a_late_clipboard_read() {
     let [Effect::Capture(id)] = fx.as_slice() else {
         panic!()
     };
-    h.send(Msg::Idle(1));
+    h.send(Msg::Idle(h.model().streaming_turn().unwrap(), 1));
     h.send(Msg::Captured(*id, Some(Clipboard::Text("late".into()))));
     assert_eq!(h.model().editor.text(), "first");
 }
@@ -377,7 +377,7 @@ fn dispatched_history_round_trips_a_path_with_spaces() {
     assert_eq!(first.images.len(), 1);
     h.send(Msg::Prepared(*id, Ok(Default::default())));
     h.send(Msg::Started(*id, Ok("image".into())));
-    h.send(Msg::Idle(1));
+    h.send(Msg::Idle(h.model().streaming_turn().unwrap(), 1));
     h.send(key(KeyCode::Up));
     let fx = h.send(key(KeyCode::Enter));
     assert!(
@@ -782,7 +782,7 @@ fn a_queued_turn_waits_for_the_help_panel_to_close() {
     submit(&mut h, "queued");
     submit(&mut h, "/keys");
     assert_eq!(h.model().target(), Target::Help);
-    let fx = h.send(Msg::Idle(2));
+    let fx = h.send(Msg::Idle(h.model().streaming_turn().unwrap(), 2));
     assert!(!fx.iter().any(|e| matches!(e, Effect::Prepare(..))));
     let fx = h.send(key(KeyCode::Esc));
     assert!(
@@ -1022,6 +1022,7 @@ fn idle_sync_error_reconciles_status_and_blocks_queued_prepare() {
     submit(&mut h, "queued");
     h.model_mut().start.status.model = "wrong-model".into();
     let fx = h.send(Msg::IdleSynced(
+        h.model().streaming_turn().unwrap(),
         2,
         IdleSync {
             model: "real-model".into(),

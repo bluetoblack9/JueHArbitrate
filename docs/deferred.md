@@ -116,3 +116,10 @@ M3 已于 2026-12-22 按[验收矩阵](m3-test-matrix.md)签收（补验 PR #26�
 保留 [Plan 4](reviews/m3-plan4-tui-engine-code-review.md) 的剪贴板替身及 [Plan 5](reviews/m3-plan5-tui-integration-code-review.md) 的 MCP、后台任务间歇失败记录。复现时保留平台、并发负载、子进程启动时长和原始错误。
 
 后续归属沿用 [M3 阶段边界](plans/m3-tui.md#1-阶段概述) 与 M2 移交清单。M4 接入目标循环、子代理、工作树、调度、徽章和通知。M5 接入远程协议、Web、运维命令和语音。M6 验证正式发布源与发布构建、在线前缀缓存、Rust 评测及存量上游归档清理。旧数据与配置兼容始终排除。
+
+# M4 收口核对
+
+按[迁移表 §3.3](MIGRATION.md#33-m4)保留各计划的行为覆盖记录和归档。Plan 1–5 已签收，Plan 6 的跨进程联调、模板和冷启动记录见[调度接线与阶段验收](superpowers/plans/2026-12-28-m4-plan6-scheduler-integration.md#3-行为覆盖记录)。
+
+- [ ] 在获准的隔离用户或测试机上分别核验 launchd、systemd 用户服务和 Windows 任务计划程序。按 Plan 6 T8 记录注册、手动及周期触发、日志、运行计次、停用和清理。三项均待实测，影响 M4 完整签收。模板语法测试和回环联调各自单列。
+- M5 接手 Web/SSE、ACP 与真实语音输出。M4 保留可注入的语音回调，默认关闭。上面的 M3 终端手测及在线门控仍按原清单跟踪。

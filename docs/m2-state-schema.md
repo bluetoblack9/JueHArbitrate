@@ -489,7 +489,7 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
 | `opencode-catalog.json` | `Catalogue::refresh` 传 `cache_path = None` | 仅在内存中发布新快照 |
 | 工作树（M4） | 跳过启动救援与孤儿回收，不自动创建管理目录、锁、引用或记录 | 只读列表可用，明确获批的创建和退出按 D11 独立执行 |
 | 子代理（M4） | 不开放 `agent` 工具，启动时严格跳过孤儿协调与通知回填，不写 `subagents.jsonl`、`.lock` 或子转录 | 只读加载自定义代理定义与 `/agents types` 可用；`/agents` 提示不可用 |
-| 定时调度与唤醒（M4 Plan 5–6） | `Store::list` 缺文件/缺锁零写盘；`schedule_wakeup` 在 `PlanAnalyze` 或参数失败时零写盘；宿主在 `--no-save` 下不注册 `schedule_wakeup`（Plan 6 接线） | 只读列举已有 `jobs.jsonl` 不建目录或 `.lock` |
+| 定时调度与唤醒（M4 Plan 5–6） | `Store::list` 缺文件/缺锁零写盘；`schedule_wakeup` 在 `PlanAnalyze` 或参数失败时零写盘；宿主在 `--no-save` 下跳过启动 tick 且不注册 `schedule_wakeup` | 只读列举已有 `jobs.jsonl` 不建目录或 `.lock` |
 | 显式获批工具（如 `-yolo` 下 `write`/`edit`/`bash`）与已信任 hook 自身外部副作用 | 按各自权限/信任契约独立处理，不属产品自动持久化 | — |
 
 ### 9.2 M2.4 / M2.5 Linux musl CI 演进计划
@@ -547,4 +547,5 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
 - **公开外部文件契约（不附加 `schema_version`）**：
   - `cron/triggers/<id>.json`：字段 `trigger_id`、`prompt`、可选 `created_at`（完整 RFC 3339 `YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|±HH:MM)`）、可选 `project_root`、`ttl_minutes`（0 = 无 TTL）。受 `1s` 静置期保护（`mtime > now` 或年龄 `< 1s` 静默跳过）；坏 JSON / 缺必填 / 非法 `created_at` 隔离移入 `triggers/.malformed/`（默认 GC `20` 条 / `14` 天，仅删 `.json`）；合法触发以内存临时 `trigger-<id>` 运行且永不写入 `jobs.jsonl`，消费后无论成败删除原文件。
   - `cron/env`：opt-in dotenv 覆盖文件（缺失非致命、语法/权限错误致命），与宿主环境经跨平台去重 `merge_env`（Unix 精确键、Windows ASCII 大小写不敏感）合并后直接注入受控子 `arbitrate` 进程（有意不经 `childenv` 清洗），所有默认子进程参数均显式前置/携带 `--no-cron-tick` 防递归。
-- **`schedule_wakeup` 工具策略边界**：实现为非只读工具（`is_read_only() == false`），`plan_analyze_check` 与 `execute` 均在 `Workflow::PlanAnalyze` 返回 `PermissionDenied`（零写盘）；延迟限定 `60..=86400` 秒、提示上限 `32 KiB`，成功后以 `max_runs = 1` 写入 `jobs.jsonl` 并返回 `[schedule: waking at <RFC3339>] (job wakeup-...)`。Plan 5 暂不在 `tools/session.rs` 注册，保留 `D15` 27 工具白名单与 `mcptool/bridge.rs` 保留名守卫，留归 Plan 6 统一接线并接入 `--no-save` 不注册门禁。
+- **`schedule_wakeup` 工具策略边界**：实现为非只读工具（`is_read_only() == false`），`plan_analyze_check` 与 `execute` 均在 `Workflow::PlanAnalyze` 返回 `PermissionDenied`（零写盘）；延迟限定 `60..=86400` 秒、提示上限 `32 KiB`，成功后以 `max_runs = 1` 写入 `jobs.jsonl` 并返回 `[schedule: waking at <RFC3339>] (job wakeup-...)`。Plan 6 在有盘会话且调度 Store 可用时通过 `DynamicSessionSlots.wakeup` 注册。装配只检查路径及状态文件，无需预建目录或锁。`--no-save` 或 Store 不可用时该工具缺席。子会话须同时满足子级有盘、父级已开放及有效工具交集。四个保留名守卫继续按 [D15](DECISIONS.md) 生效。
+- **推送配置**：复用 Rust `config.json` 的 `push_webhooks`（普通目标使用 `url`，`format` 和 `events` 可省略，模板和飞书应用字段按格式选择）及 `session_notify_seconds`（缺省 60，非正数关闭交互通知）。飞书 token 仅在进程内缓存。配置写入与敏感字段权限沿用现有配置契约。

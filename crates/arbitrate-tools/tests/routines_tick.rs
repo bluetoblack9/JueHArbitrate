@@ -15,6 +15,200 @@ use arbitrate_tools::routines::tick::{RunOneOutcome, TickOptions, run_one, tick}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[tokio::test]
+async fn cancel_after_build_preserves_manual_oneshot_and_trigger() {
+    for trigger in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let store = Arc::new(Store::new(root.join("jobs.jsonl")));
+        let path = root.join("triggers/pending.json");
+        if trigger {
+            std::fs::create_dir(root.join("triggers")).unwrap();
+            std::fs::write(&path, r#"{"trigger_id":"pending","prompt":"check"}"#).unwrap();
+        } else {
+            let mut job = make_job("once", "@hourly", Some(1));
+            job.max_runs = 1;
+            store.create(job, CreateOptions::default()).unwrap();
+        }
+        let (stop, signal) = CancelSource::new();
+        let notices = Arc::new(AtomicUsize::new(0));
+        let n = notices.clone();
+        let options = TickOptions {
+            clock: Some(Arc::new(|| {
+                (
+                    2_000_000_000,
+                    UNIX_EPOCH + Duration::from_secs(2_000_000_000),
+                )
+            })),
+            cron_dir: Some(root.to_owned()),
+            subprocess: Some(Arc::new(move |_, _| {
+                stop.cancel();
+                Ok(cmd_ok("never"))
+            })),
+            notifier: Some(Arc::new(move |_, _| {
+                n.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        if trigger {
+            let result = tick(store.clone(), options, Some(signal)).await;
+            assert!(
+                matches!(result, Err(RoutineError::Cancelled { partial }) if partial.triggers_dispatched == 0)
+            );
+            assert!(path.exists());
+        } else {
+            let result = run_one(store.clone(), "once", options, Some(signal)).await;
+            assert!(
+                matches!(result, Err(RoutineError::Cancelled { .. })),
+                "{result:?}"
+            );
+            assert_eq!(store.get("once").unwrap().run_count, 0);
+        }
+        assert_eq!(notices.load(Ordering::SeqCst), 0);
+        if root.join("runs").exists() {
+            assert!(
+                std::fs::read_dir(root.join("runs")).unwrap().all(|e| e
+                    .unwrap()
+                    .path()
+                    .extension()
+                    .unwrap()
+                    == "lock")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn manual_completion_after_scan_invalidates_the_pending_launch() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::new(dir.path().join("jobs.jsonl")));
+    let mut job = make_job("once", "@daily", Some(1));
+    job.max_runs = 1;
+    store.create(job, CreateOptions::default()).unwrap();
+    let manual = store.clone();
+    let launches = Arc::new(AtomicUsize::new(0));
+    let count = launches.clone();
+    // The tick samples its clock after taking the due-list snapshot. At
+    // this exact boundary let a competing manual run commit and unlock.
+    let options = TickOptions {
+        cron_dir: Some(dir.path().to_owned()),
+        clock: Some(Arc::new(move || {
+            manual
+                .mark_run("once", "manual", Status::Completed, "", 100)
+                .unwrap();
+            (100, UNIX_EPOCH + Duration::from_secs(100))
+        })),
+        subprocess: Some(Arc::new(move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Err("stale dispatch".into())
+        })),
+        ..Default::default()
+    };
+    let result = tick(store.clone(), options, None).await.unwrap();
+    assert_eq!(result.considered, 1);
+    assert_eq!(launches.load(Ordering::SeqCst), 0);
+    assert!(store.list().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn changed_definition_is_not_charged_for_previous_run() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::new(dir.path().join("jobs.jsonl")));
+    store
+        .create(
+            make_job("once", "@daily", Some(1)),
+            CreateOptions::default(),
+        )
+        .unwrap();
+    let other = store.clone();
+    let opts = TickOptions {
+        cron_dir: Some(dir.path().to_owned()),
+        subprocess: Some(Arc::new(move |old, _| {
+            let mut new = old.clone();
+            new.prompt = "new task".into();
+            new.max_runs = 1;
+            other.create(new, CreateOptions { force: true }).unwrap();
+            Err("simulated build error".into())
+        })),
+        ..Default::default()
+    };
+    let outcome = run_one(store.clone(), "once", opts, None).await.unwrap();
+    assert!(matches!(
+        outcome,
+        RunOneOutcome::Ran {
+            status: Status::Failed,
+            ..
+        }
+    ));
+    let updated = store.get("once").unwrap();
+    assert_eq!(updated.prompt, "new task");
+    assert_eq!(updated.run_count, 0);
+}
+
+#[tokio::test]
+async fn unsafe_lock_path_is_not_a_busy_job() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::new(dir.path().join("jobs.jsonl")));
+    store
+        .create(make_job("bad", "@daily", Some(1)), CreateOptions::default())
+        .unwrap();
+    std::fs::create_dir_all(dir.path().join("runs/bad.lock")).unwrap();
+    let opts = TickOptions {
+        cron_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    };
+    assert!(run_one(store.clone(), "bad", opts, None).await.is_err());
+    assert_eq!(store.get("bad").unwrap().run_count, 0);
+}
+
+#[tokio::test]
+async fn cancelling_before_launch_does_not_wait_for_a_contended_store() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(Store::new(dir.path().join("jobs.jsonl")));
+    store
+        .create(make_job("job", "@daily", Some(1)), CreateOptions::default())
+        .unwrap();
+    let lock = FileLock::try_lock(&dir.path().join("jobs.jsonl.lock"))
+        .unwrap()
+        .unwrap();
+    let opts = TickOptions {
+        cron_dir: Some(dir.path().to_owned()),
+        ..Default::default()
+    };
+    for manual in [false, true] {
+        let (source, signal) = CancelSource::new();
+        let task = async {
+            if manual {
+                run_one(store.clone(), "job", opts.clone(), Some(signal))
+                    .await
+                    .map(drop)
+            } else {
+                tick(store.clone(), opts.clone(), Some(signal))
+                    .await
+                    .map(drop)
+            }
+        };
+        tokio::pin!(task);
+        tokio::select! {
+            biased;
+            result=&mut task => panic!("lock bypassed: {result:?}"),
+            _=std::future::ready(())=>source.cancel(),
+        }
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancel while waiting for jobs lock");
+        assert!(matches!(result, Err(RoutineError::Cancelled { .. })));
+        assert!(
+            FileLock::try_lock(&dir.path().join("tick.lock"))
+                .unwrap()
+                .is_some()
+        );
+    }
+    drop(lock);
+    assert_eq!(store.get("job").unwrap().run_count, 0);
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -254,6 +448,7 @@ async fn tick_due_jobs_notify_webhook_speaker_and_gc_run_when_idle() {
             })),
             webhook: Some(Arc::new(move |ev, t, _| {
                 hk.lock().unwrap().push(format!("{ev}:{t}"));
+                Box::pin(async {})
             })),
             speaker: Some(Arc::new(move |ev, t, _| {
                 sp.lock().unwrap().push(format!("{ev}:{t}"));
@@ -482,6 +677,7 @@ async fn tick_failure_timeout_cancel_and_large_utf8_output() {
                 assert_eq!(committed.last_status, Status::Failed);
                 assert_eq!(committed.run_count, 1);
                 fh_w.lock().unwrap().push(format!("webhook:{ev}"));
+                Box::pin(async {})
             })),
             speaker: Some(Arc::new(move |ev, _, _| {
                 fh_s.lock().unwrap().push(format!("speaker:{ev}"));
@@ -520,6 +716,7 @@ async fn tick_failure_timeout_cancel_and_large_utf8_output() {
             cron_dir: Some(cron_dir.clone()),
             webhook: Some(Arc::new(move |ev, _, _| {
                 kh_w.lock().unwrap().push(format!("webhook:{ev}"));
+                Box::pin(async {})
             })),
             speaker: Some(Arc::new(move |ev, _, _| {
                 kh_s.lock().unwrap().push(format!("speaker:{ev}"));
