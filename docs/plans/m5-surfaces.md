@@ -26,7 +26,7 @@
 
 1. **严格分层与零 C-sys 依赖（约束 5、8，`D02`、`D05`）**：
    - `arbitrate-surfaces` 现有内部依赖为 core、state。Plan 1 在 [既有依赖边界](../../tests/dependency_graph.rs) 内按需接入 tools、deepseek、llm、agent，保持 surfaces 与 tui 双向隔离。
-   - HTTP/SSE 服务端优先复用 `Cargo.lock` 既有纯 Rust 依赖栈（`hyper`、`hyper-util`、`http`、`http-body-util`、`tokio`、`flate2`、`subtle`、`sha2`、`base64`、`getrandom`/`rand`），不引入任何破坏 Linux musl 静态二进制的 C-sys crate；`cargo deny --workspace --locked check` 与 `serde_json` 禁 `preserve_order`（`D03`）持续生效。
+   - HTTP/SSE 服务端优先复用 `Cargo.lock` 既有纯 Rust 依赖栈（`hyper`、`hyper-util`、`http`、`http-body-util`、`tokio`、`flate2`、`subtle`、`sha2`、`base64`、`getrandom`/`rand`），不引入任何破坏 Linux musl 静态二进制的 C-sys crate；注意当前 `Cargo.lock` 中 `hyper` 仅解析了 `client` 特性，Plan 1 启用 `hyper` `server+http1` 会同步向 `Cargo.lock` 引入纯 Rust 的 `httpdate`（避免启用 `hyper-util/server-auto` 拉入 `h2`），同时在 Plan 1 统一启用 `tokio` 的 `net`/`io-std` 与 `serde_json/raw_value`（仍禁止 `preserve_order`，`D03`），避免 Wave 1 并行计划争改清单；`cargo deny --workspace --locked check` 持续生效。
    - `feishu` 保留为可选渠道占位。默认构建不启用该特性、不引入外部聊天 SDK。依赖声明与实际启用的特性分别核查。
 2. **冻结 `assets/webfrontend.html` 契约适配与原样保留（约束 10，`D18`）**：
    - `assets/webfrontend.html` 保持字节零改动，由 `include_str!` / `include_bytes!` 编译期嵌入（零 Node 构建链）。
@@ -111,10 +111,10 @@
 | 工作项 | 内容 | 完成判据 |
 |---|---|---|
 | 冻结 `webfrontend.html` 客户端契约正式归档 | 以本文 §3.1 为起点，交叉核对冻结页面和锁定版服务端的路由、鉴权、SSE 与 12 项 `/rpc` 契约，以 §3.1 为共用清单，后续发现差异时按契约变更流程同步澄清 | 逐条对照 `assets/webfrontend.html`（1,267 行）零遗漏，且 `assets/webfrontend.html` SHA-256 保持不变（`tests/assets.rs` 通过） |
-| `arbitrate-surfaces` 依赖与 HTTP 栈 | 按需启用已有 Rust 依赖，统一声明默认关闭的 `feishu` 特性。维持现有分层约束，另核验默认构建实际启用的特性和依赖 | HTTP 栈可用、无新增 C-sys 依赖。Plan 7 补齐启用特性后的扇入验证 |
+| `arbitrate-surfaces` 依赖与 HTTP 栈 | 在 Plan 1 一次性启用 `arbitrate-surfaces` 所需内部依赖（`tools`/`deepseek`/`llm`/`agent`）、纯 Rust HTTP/1.1 栈（`hyper` `server+http1` 与 `hyper-util`/`http`/`http-body-util`/`subtle`，更新 `Cargo.lock` 引入 `httpdate` 且不启用 `h2`）、`tokio/{net,io-std}` 与 `serde_json/raw_value`，统一声明默认关闭的 `feishu` 特性。维持现有分层约束，另核验默认构建实际启用的特性和依赖 | HTTP 栈与 RPC/ACP 依赖一次性就绪、无新增 C-sys 依赖、Wave 1 计划无需争改 `Cargo.toml`/`Cargo.lock`。Plan 7 补齐启用特性后的扇入验证 |
 | 公共类型与端口 | Plan 1 定义 `rpc` 信封、错误及 Registry 公共接口和 `controlplane` 的 Frontend、StreamSender、ConvID、Inbound、Reply、RunEvent，核实 `core::paths` 的服务路径 | Plan 2 实现 RPC 分发与方法，Plan 5 实现控制面行为和替身，两者沿用前置定义 |
 | M5 Rust 自有 Schema 草案定稿 | 定义 `bindings.json`（`schema_version = 1` + `i64` UTC）、`voice-usage.jsonl`（`schema_version = 1` + `i64` UTC）与纯文本 `web.token`（`0600`）格式边界、原子写与损坏处理策略（正式开工 PR 同步回写 [m2-state-schema.md](../m2-state-schema.md)） | Schema 字段、未知版本报错与损坏降级规则无歧义 |
-| 共享入口与 M4 移交 | 对照 [CLI 审计](../cli-source-audit.md)、`cmd/seek/main.go` 和 [Rust 分发](../../src/cli/mod.rs)，确定帮助、预分发、位置入口与顶层标志的组合优先级。保留 `-dream` 在创建会话与 Agent 前返回、后续 benchmark → RPC → ACP 的分流顺序。核实 §1 的三个已有接口 | 计划 2、3、4、7 各自接线时保持统一分发顺序，并能独立验证未交付入口的占位行为 |
+| 共享入口与 M4 移交 | 对照 [CLI 审计](../cli-source-audit.md)、`cmd/seek/main.go` 和 [Rust 分发](../../src/cli/mod.rs)，调整当前占位顺序以对齐上游分发优先级：`-dream` 在创建会话与 Agent 前返回，`autopilot` 位于工作树/子代理装配后，随后按 `benchmark → RPC → ACP → goal` 分流；将 `acp` 位置识别由 `args.first()` 改为 `flags.positional.first()`（兼容前置顶层 flag），并同步 `is_interactive_invocation`/`will_use_tui` 屏蔽向导与 TUI；为 `src/cli/subcommands/mod.rs` 补齐退出码与不重复打印通道（承接 `keys` `exit 2` 与 `serve` `0/1/2` 契约）。核实 §1 的三个已有接口 | 计划 2、3、4、7 各自接线时仅替换对应分支与占位断言，保持统一分发顺序与退出码契约，不再在 `src/cli/mod.rs`/`subcommands/mod.rs` 发生结构性冲突 |
 
 ---
 
@@ -127,7 +127,7 @@
 | `internal/keyscli/keyscli.go` | 160 | 157 | `src/cli/subcommands/keys.rs` | `arbitrate keys <list\|check\|actions>` 子命令 | `core::{keymap, paths}` | 严格对齐 [CLI 源码审计](../cli-source-audit.md) J3/J15：① 组级无参输出帮助到 stderr 并 **`exit 2`**，`keys help`/`-h` 输出 stdout + `exit 0`；② `keys list [--json]`（默认表格，`--json` 输出 JSONL 到 stdout），解析错误含 `-h` 走 `ErrUsage` → **`exit 2`**；③ `keys actions [--json]`（`--json` 输出 JSON 数组到 stdout），同 `ErrUsage` → **`exit 2`**；④ `keys check [path]` **无叶子帮助分支**（非 `-` 开头首个参数作路径，否则默认 `~/.arbitrate/keybindings.toml`，`-h` 等被忽略并执行真实校验），发现错误输出 stderr 并返回 `ErrUsage` → **`exit 2`** |
 | `internal/rpc/registry.go` | 155 | 189 | `arbitrate-surfaces::rpc::registry` | 传输无关 JSON-RPC 2.0 `Registry`、信封与错误码模型 | `serde`, `serde_json` | 标准码 `-32700`（ParseError）、`-32600`（InvalidRequest）、`-32601`（MethodNotFound）、`-32602`（InvalidParams）、`-32603`（InternalError）；冻结应用码 `-32001`（SessionNotFound）、`-32002`（MemoryNotFound）、`-32003`（ProjectNotFound）、`-32004`（PermissionDenied 预留）、`-32005`（RateLimited）；`id` 保留 `RawValue` 原样回显（string/number/null），无 `id` 视为 notification；启动期注册、运行期只读并发分发 |
 | `internal/rpc/server.go` | 371 | 257 | `arbitrate-surfaces::rpc::stdio` + `src/cli/rpc.rs` | `arbitrate -rpc` Stdio JSON-RPC 2.0 驱动服务 | `agent`, `state::session`, `core::{cache, pricing}` | **冻结 3 方法集合（不接资产面 Registry）**：`agent/prompt`（驱动 `Agent::prompt`，通过 `agent/event` notification 流式发射 `turn_start`/`text_delta`/`reasoning_delta`/`tool_start`/`tool_end`/`turn_end`/`error`，结束后持久化会话与锁定成本并返回结果）、`agent/info`（返回模型/yolo/session/turns/usage/locked cost）、`session/list`；按行 NDJSON 读写（4 MiB 行缓冲上限），写端加锁防通知与响应交错；启动提示打 stderr（`arbitrate rpc: listening on stdin (JSON-RPC 2.0)`），stdout 纯协议流 |
-| `internal/rpc/methods/session.go` | 347 | 520 | `arbitrate-surfaces::rpc::methods::session` | 资产面会话只读方法（3 项） | `state::session`, `core::types` | 注册 `session/list`（返回 `{sessions: [{sid, title, last_at, turns, model, ...}]}`，标题取首条 user 消息单行截断，时间按 RFC3339 格式化供冻结前端 `new Date(...)` 解析）、`session/get`（校验 `sid` 非空且合法，缺失返 `-32001`，返回 `{header, turns, cumulative_usage, ...}`）、`session/messages`（复用 `Store::read_messages_page`，默认页大小 50、上限约束，返回 `{messages, next_cursor}`，消息投影符合前端 `appendMsg` 所需 `{role, content, tool_calls, tool_call_id}` 字段形状） |
+| `internal/rpc/methods/session.go` | 347 | 520 | `arbitrate-surfaces::rpc::methods::session` | 资产面会话只读方法（3 项） | `state::session`, `core::types` | 注册 `session/list`（返回 `{sessions: [{sid, title, last_at, turns, model, ...}]}`，空列表输出 `[]`，标题取首条 user 消息单行截断，时间按 RFC3339 格式化供冻结前端 `new Date(...)` 解析）、`session/get`（校验 `sid` 非空且合法，缺失返 `-32001`，返回 `{header, turns, cumulative_usage, ...}`）、`session/messages`（复用 `Store::read_messages_page`，默认页大小 50、上限约束，返回 `{messages, next_cursor}`，将 Rust 磁盘扁平 `DiskToolCall` 投影为前端 `appendMsg` 所需 `{role, content, tool_calls?: [{function: {name, arguments}}], tool_call_id?}` 嵌套形状） |
 | `internal/rpc/methods/memory.go` | 251 | 371 | `arbitrate-surfaces::rpc::methods::memory` | 资产面记忆只读方法（3 项） | `state::memory`, `core::paths` | 注册 `memory/projects`（扫描 `~/.arbitrate/projects/` 按 `last_active_at` 新→旧排序返回 `{projects: [{project_id, memories, last_active_at, ...}]}`，零写盘副作用）、`memory/list`（校验 16-hex `project_id`，缺失项目返 `-32003`，返回 `{memories: [{name, tagline, pinned, stale, updated_at, ...}]}`）、`memory/get`（缺失条目返 `-32002`，返回 `{name, tagline, content, tags, created_at, updated_at, recall_count, pinned, stale, auto_sourced}`）；时间戳输出 RFC3339 |
 | `internal/rpc/methods/project.go` | 186 | 178 | `arbitrate-surfaces::rpc::methods::project` | 资产面项目只读方法（2 项） | `state::{memory, session}`, `core::{paths, projectmd}` | 注册 `project/list`（聚合项目记忆、会话计数与路径信息）、`project/get`（按 `project_id` 返回项目详情与可用的项目指引、钩子配置路径，缺失返 `-32003`） |
 | `internal/rpc/methods/hooks.go` | 278 | 381 | `arbitrate-surfaces::rpc::methods::hooks` | 资产面钩子与审计只读方法（2 项） | `agent::hooksconfig`, `state::session`, `core::paths` | 注册 `hooks/list`（只读展示合并后的配置，不触发信任交互、Shell 检查或执行，不改变实际运行钩子的信任门禁）、`hooks/audit/tail`（按 `from_ts`/`project_id`/`limit` 查询审计记录，拒绝 `follow=true`，只读不触发信任弹窗） |
@@ -258,7 +258,7 @@
 
 | 维度 | 客户端发送 / 期望契约 | 服务端实现要求 |
 |---|---|---|
-| 凭证形态 | ① URL Query `?token=<tok>`（首跳与未换票兜底）；② Cookie `seek_web_token`（首跳 303 写入，后续 `fetch`/`EventSource` 同源自动携带）；③ `Authorization: Bearer <tok>`（脚本面） | 优先级 `?token=` > `Bearer` > Cookie；非空凭据错误不降级；全分支 `subtle` 恒定时间比较；根页面可匿名加载，受保护的数据端点未鉴权时返回 `401` JSON `{"error": ...}` |
+| 凭证形态 | ① URL Query `?token=<tok>`（首跳与未换票兜底；303 后页面仍会附带空值 `?token=`）；② Cookie `seek_web_token`（首跳 303 写入，后续 `fetch`/`EventSource` 同源自动携带）；③ `Authorization: Bearer <tok>`（脚本面） | 优先级 `?token=` > `Bearer` > Cookie；空值 `?token=` 须穿透到后续凭据，非空凭据错误不降级；全分支 `subtle` 恒定时间比较；根页面可匿名加载，受保护的数据端点未鉴权时返回 `401` JSON `{"error": ...}` |
 | 首跳换票 | `GET /?token=<valid>` | `Set-Cookie: seek_web_token=<tok>; Path=/; HttpOnly; SameSite=Lax`（TLS 时加 `Secure`） + `303 See Other` → `Location: /`（清洗 URL） |
 | 写面 CSRF 闸 | 浏览器 `POST /msg`、`POST /voice` 走 Cookie 时自动带 `Origin`；非浏览器客户端可带 `X-Seek-Token` | Cookie 鉴权写请求优先校验非空 `X-Seek-Token`，错误即 `403`。未提供时要求同源 `Origin` |
 | 会话身份 | `X-Seek-Conversation: <uuid>`（`fetch`）或 `?conv=<uuid>`（`EventSource`），正则 `^[A-Za-z0-9._-]{1,64}$`；缺省回退 `web:default` | 先取非空会话头，再取 `conv` 查询参数，均缺省时使用 `web:default`。非法 conv 返 `400`；按 `ConvID("web", native)` 严格隔离绑定与 SSE 订阅 |
@@ -273,7 +273,7 @@
 | `POST /msg` | 需鉴权 + Cookie 过 `write_gate`，会话按 A 解析；JSON `{"text": string}`（≤ 64 KiB） | `202` `{"ok": true}`；支持普通文本与 `/bind`/`/projects`/`/switch`/`/new`/`/cancel` 透传 |
 | `GET /events` | 需鉴权，会话按 A 解析，可选 `topic=subagents` | 非法 topic 或 topic 模式下 conv 未绑定 → `400` JSON；成功 → `200 text/event-stream`（`Cache-Control: no-cache`, `X-Accel-Buffering: no`, 首帧 `retry: 3000\n\n`, 15s `: ping\n\n`） |
 | `POST /rpc` | 需鉴权；页面发送 `Content-Type: application/json`；单条 JSON-RPC 2.0 对象（≤ 1 MiB） | 非 POST `405`；超 1 MiB `413`；合法通知不分发，返 `204`（显式 `id:null` 仍属调用）；其余（含解析/方法/业务错）`200` 标准 JSON-RPC 2.0 响应 |
-| `GET /subagents` | 需鉴权，会话按 A 解析（必须已绑定项目，否则 `400`）；可选 `?parent=<sid>` 或 `?sub=<sub_sid>`（`sub` 优先） | 列表模式：`200` `Subagent[]`（前端关注的字段，部分可省略：`sub_sid`, `parent_sid`, `type`, `description`, `status` ∈ `active\|completed\|failed\|killed\|orphaned\|promoted`, `background`, `notified`, `started_at` RFC3339, `tokens: {prompt, completion, cache_hit}`）；详情模式：`200` `{"sub": Subagent, "last_assistant": string}`（缺失 `404`） |
+| `GET /subagents` | 需鉴权，会话按 A 解析（必须已绑定项目，否则 `400`）；可选 `?parent=<sid>` 或 `?sub=<sub_sid>`（`sub` 优先） | 列表模式：`200` `Subagent[]`（空列表输出 `[]`；前端关注字段：`sub_sid`, `parent_sid`, `type`, `description`, `status` ∈ `active\|completed\|failed\|killed\|orphaned\|promoted`, `background`, `notified`, `started_at` RFC3339, `tokens: {prompt, completion, cache_hit}` 其中 `tokens` 内三项数字不可省略）；详情模式：`200` `{"sub": Subagent, "last_assistant": string}`（缺失 `404`） |
 | `POST /voice` | 仅语音启用时挂载。鉴权与写闸同 `/msg`，会话按 A 解析。设备头 `X-Seek-Device`、事件头 `X-Seek-Voice-Event` 必填。页面发送 WAV，服务端接受 PCM16 WAV 与 Ogg Opus | 超过 8 MiB 返 `413`，队列满返 `503`，入队返 `202` 和 `{ok, event}`。通过对应 Web 会话的 SSE 回传 `voice` / `voice-error` 和回复 |
 
 #### C. SSE 事件族清单（`GET /events`）
@@ -333,7 +333,7 @@
 
 | 风险 | 等级 | 对策 |
 |---|---|---|
-| **冻结前端 DTO 细微字段/时间格式偏差**（如 Rust 磁盘存 `i64` Unix 秒而前端直接调用 `new Date(s.last_at)` / `new Date(s.started_at)`） | 高 | 所有返回给冻结前端的接口 DTO（`session/list`、`memory/list`、`memory/get`、`GET /subagents`、`/events?topic=subagents`）统一将 `i64` 秒格式化为标准 RFC3339 字符串（纯 `std`），并写专项反序列化与 JS 兼容格式断言 |
+| **冻结前端 DTO 细微字段/时间格式偏差**（如 Rust 磁盘存 `i64` Unix 秒而前端直接调用 `new Date(s.last_at)` / `new Date(s.started_at)` / `new Date(p.last_active_at)`，或空列表输出 `null`、`tokens` 内字段省略导致 `"undefined"`） | 高 | 所有返回给冻结前端的接口 DTO（`session/list`、`memory/projects`、`memory/list`、`memory/get`、`GET /subagents`、`/events?topic=subagents`）统一将 `i64` 秒格式化为标准 RFC3339 字符串（纯 `std`），空数组一律输出 `[]`，`Subagent.tokens` 三项整数字段无条件输出，并写专项反序列化与 JS 兼容格式断言 |
 | **SSE 缓冲、慢客户端阻塞或断线泄漏 `Follower`** | 高 | `/events` 显式绕过 gzip 并逐帧刷新；conv 通道固定 16 缓冲满即丢、topic 通道固定 256 采用 drop-oldest；`topicFollow` 按引用计数自动停止后台轮询，单元测试验证客户端断连后轮询任务归零 |
 | **Web 访问控制与内容安全** | 高 | 以 §3.1 A 的规则交叉核对所有入口，包括匿名根页面、错误凭据、Cookie 写请求及语音挂载，确保 Web 和语音共用同一套保护。 |
 | **`Executor` 跨平台子进程泄漏与信号排空死锁** | 中高 | 复用 M2 `bgjob` 已验证的 Unix 进程组 `killpg` 与 Windows Job Object 机制；`Serve` 三阶段超时预算严格受限（测试注入短超时验证 `DrainWait`/`HandlerGrace` 及 `ExitCode` 0/1/2） |
@@ -378,11 +378,16 @@
 
 ## Review Status
 
-- **状态**　已通过，冻结范围仅为 M5 阶段拆分。可编写 Plan 1，各执行计划仍须单独评审、冻结并按授权实施。
-- **计划基线**　正文第 1–377 行，含末行 LF，排除本节及前置空行。SHA-256 `759082bfffa383c30be41cd36efd4c86d9c383d09d5288ddcd8f2df03810a664`。
-- **评审基线**　Rust `main @ a0e6649`，文档分支 `7bd1da5`。本地 Seek `cb27b90d2979f5f840526100b28ade586d034df9`，依据总纲、D01–D21、CLI 审计、M4 归档与冻结页面核对。
-- **评审过程**　完整评审 2 轮（范围与接口、修正后复核），增量评审 1 轮（M4 接入及协议差异），按要求定向分析根因 1 次，再次增量评审 1 轮（交接、验收与文档一致性）。各轮均为静态核对。
-- **根因与修正**　旧基线把未合入时的假设带入当前拆分，且工作分解、协议清单和波次表重复规定接线时点。现由 §1 标明既有能力，§2 指定交付方和消费方，§3 持有跨计划契约，§7 统一规定依赖与汇合条件。
-- **已解决 P1**　M5-R01 更新 M4 基线及三处接口。R02 明确真实 CLI 接线、占位断言迁移与分发优先级。R03 补齐 Router、Web、语音及调度回调边界。R04 隔离 Benchmark 可写现场。R08 明确 ACP 会话与父子守卫的装配。R09 纠正只读 RPC、语音降级、鉴权和多来源筛选的契约偏差。
-- **覆盖与复核**　§2 对照 `cmd/seek`、`internal/{keyscli,rpc,acp,memory,controlplane,servecli}` 源码与相关同包测试。§3.1 核对冻结页面与服务端，覆盖 7 个 HTTP 端点、默认消息及 6 类命名 SSE 事件、页面直接调用的 7 项与其余 5 项只读 RPC。R06 并行合入和 R07 分级验证已在 §7 对齐。
-- **未解决 P0/P1**　无。**延后 P2**　R05 的 M5 报告契约已在 §3.2 校正，[M6 草案](m6-acceptance-release.md)中的旧字段和归档元数据归属留待 M6 评审同步。
+- **状态**：已通过（已冻结，冻结范围仅为 M5 阶段拆分）。可推进编写 Plan 1 执行计划；各执行计划仍须单独评审、冻结并按授权实施。
+- **计划基线**：正文第 1–377 行（含末行 LF，排除本节及前置空行），SHA-256 为 `6cdea3d55e424382bced89a32a15625050d1789cfd3276aafcecd1502799c7d2`（前序首评基线为 `a5d099b` / `759082bfffa383c30be41cd36efd4c86d9c383d09d5288ddcd8f2df03810a664`）。
+- **本次阶段**：独立全量复评（基于 `a5d099b` 首评版本与最新工作流 V1.4）
+- **轮次**：正式完整评审 2/3、增量评审 1/2、根因分析 1/1、再次增量评审 1/2（首评已记录于 `a5d099b`）；独立全量复评 2/3（起点 `a5d099b` `759082b`，第 1 轮核对 `assets/webfrontend.html`、Rust 工作区/`Cargo.lock` 与锁定上游发现 2 项 P1 `M5-R10`/`M5-R11` 及 3 处 DTO 精度缺口并修正，第 2 轮复核修正后全文、全部 31 处相对链接/4 处锚点及新基线无遗漏与冲突）。
+- **评审基线**：Rust `main @ a0e6649`、分支 `docs/m5-m6-plans @ 5eb8552`；本地 Seek 锁定提交 `cb27b90d2979f5f840526100b28ade586d034df9`；对照总纲 Global Constraints 1–14、`DECISIONS.md`（`D01`–`D21`）、`cli-source-audit.md`、`tests/dependency_graph.rs`、`Cargo.toml`/`Cargo.lock`、`assets/webfrontend.html`、`src/cli/{mod,headless,help}.rs`、`tests/cli_scaffold.rs` 及 M4 归档静态核对。
+- **功能覆盖**：§2 完整覆盖 `internal/{keyscli,rpc,acp,controlplane,servecli}`、`internal/memory/dream.go`、`cmd/seek/{main,dream,benchmark}.go` 与相关部署样例，粒度划分为 8 份子计划（6%–18%/份）；§3.1 对照冻结 `assets/webfrontend.html`（1,267 行）核实全部 7 条 HTTP 端点、7 类 SSE 事件、7 项页面调用 RPC + 5 项完整资产面 RPC、请求头与安全边界零遗漏；M6 范围与 M6 后协议演进按 §1 与 `docs/deferred.md` 边界清晰隔离。
+- **完整评审覆盖及复核**：已完成。
+- **已解决 P0/P1**：
+  - 首评已解决：`M5-R01`（M4 基线与三处移交接口）、`R02`（真实 CLI 接线与占位迁移）、`R03`（Router/Web/语音/调度回调边界）、`R04`（Benchmark 隔离）、`R06`/`R07`（并行合入与分级验证）、`R08`（ACP 会话与父子守卫）、`R09`（只读 RPC/语音降级/鉴权/多来源筛选）。
+  - 本次独立复评新增解决：`M5-R10`（§1 约束 1、§2 Plan 1：更正 `Cargo.lock` 依赖边界——明确 `hyper` 当前仅解析 `client`，Plan 1 启用 `hyper` `server+http1` 将向 `Cargo.lock` 引入纯 Rust `httpdate` 并避免拉入 `h2`，同时一次性启用 `tokio/{net,io-std}` 与 `serde_json/raw_value` 防 Wave 1 争改清单）；`M5-R11`（§2 Plan 1：纠正“保留分发顺序”表述，明确 Plan 1 须重构当前反向的 `src/cli/mod.rs` 分流顺序为 `-dream → autopilot → benchmark → RPC → ACP → goal`、将 `acp` 位置识别改为 `flags.positional.first()` 并在 `src/cli/subcommands/mod.rs` 补齐 `keys`/`serve` 所需的退出码与零重复打印通道）；顺手收紧 §2 Plan 2 / §3.1 / §5 的冻结前端 DTO 细节（空 `?token=` 穿透、`DiskToolCall` 扁平转嵌套、空数组 `[]`、`Subagent.tokens` 三项整数字段不省略、`memory/projects` 纳入 RFC3339 风险项）。
+- **未解决 P0/P1**：无。
+- **延后 P2**：R05 的 M5 报告契约已在 §3.2 校正，[M6 草案](m6-acceptance-release.md)中的旧字段与归档元数据归属留待 M6 评审同步；`docs/MIGRATION.md` 中 M5 状态行由 `占位概要` 更新为阶段拆分入口留待合入同步。
+- **结论**：**通过（已冻结）**。具备编写 Plan 1 执行计划的前置条件；实施须待各执行计划完成评审冻结并获用户授权。

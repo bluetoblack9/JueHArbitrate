@@ -9,9 +9,14 @@ license = "MIT"
 
 [workspace.dependencies]
 reqwest = { version = "0.12.24", default-features = false, features = ["rustls-tls", "json", "stream"] }
-tokio = { version = "1", features = ["macros", "sync", "time", "rt", "process", "io-util", "fs", "signal"] }
+tokio = { version = "1", features = ["macros", "sync", "time", "rt", "process", "io-util", "io-std", "fs", "signal", "net"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["server", "http1", "tokio"] }
+http = "1"
+http-body-util = "0.1"
+subtle = "2"
 sha2 = "0.10"
 regex = "1"
 regex-syntax = { version = "0.8.12", default-features = false, features = ["unicode-case"] }
