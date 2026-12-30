@@ -240,3 +240,60 @@ fn top_level_help_lists_agents_as_available() {
     assert_eq!(agents_line, "  agents       manage typed-agent definitions");
     assert!(!agents_line.contains("(planned)"));
 }
+
+#[test]
+fn m5_lane_and_flag_dispatch_priority_matches_upstream() {
+    for (args, expected_stub) in [
+        (&["-dream", "-rpc"][..], "-dream"),
+        (&["-dream", "autopilot"][..], "-dream"),
+        (&["-benchmark=sample", "-rpc"][..], "-benchmark"),
+        (&["-benchmark=sample", "goal"][..], "-benchmark"),
+        (&["-rpc", "acp"][..], "-rpc"),
+        (&["-rpc", "goal"][..], "-rpc"),
+        (&["-provider=deepseek", "acp"][..], "acp"),
+    ] {
+        assert_stub(args, expected_stub);
+    }
+
+    // autopilot wins over -benchmark (enters autopilot validation rather than -benchmark stub).
+    let root = TempRoot::new("cli-autopilot-over-benchmark");
+    let out = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+        .env_clear()
+        .env("SEEK_HOME", root.path.join("home"))
+        .env("DEEPSEEK_API_KEY", "test-key")
+        .current_dir(&root.path)
+        .args(["-benchmark=sample", "autopilot"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        !stderr.contains("-benchmark: not yet implemented"),
+        "autopilot must win over -benchmark; stderr={stderr:?}"
+    );
+    assert!(
+        stderr.contains(r#"usage: arbitrate autopilot run "<goal>""#),
+        "expected autopilot usage error; stderr={stderr:?}"
+    );
+}
+
+#[test]
+fn non_interactive_m5_entries_never_enter_tui_or_path_prompt() {
+    for raw in [
+        &["-provider=deepseek", "acp"][..],
+        &["-rpc"][..],
+        &["-dream"][..],
+        &["-benchmark=sample"][..],
+    ] {
+        let args: Vec<String> = raw.iter().map(|s| (*s).to_owned()).collect();
+        assert!(
+            !arbitrate::cli::is_interactive_invocation(&args, true),
+            "is_interactive_invocation must be false for {raw:?}"
+        );
+        let parsed = arbitrate::cli::args::Flags::parse(&args).unwrap();
+        assert!(
+            !arbitrate::cli::pathprompt::will_use_tui(&parsed, true),
+            "will_use_tui must be false for {raw:?}"
+        );
+    }
+}

@@ -323,6 +323,22 @@ impl Paths {
         self.root.join("serve")
     }
 
+    pub fn serve_bindings(&self) -> PathBuf {
+        self.serve_dir().join("bindings.json")
+    }
+
+    pub fn serve_web_token(&self) -> PathBuf {
+        self.serve_dir().join("web.token")
+    }
+
+    pub fn serve_voice_usage(&self) -> PathBuf {
+        self.serve_dir().join("voice-usage.jsonl")
+    }
+
+    pub fn serve_voice_dir(&self) -> PathBuf {
+        self.serve_dir().join("voice")
+    }
+
     pub fn user_keybindings(&self) -> PathBuf {
         self.root.join("keybindings.toml")
     }

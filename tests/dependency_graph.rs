@@ -205,6 +205,8 @@ fn synthetic_direct_violations() {
         ("arbitrate-state", "arbitrate-deepseek"),
         ("arbitrate-state", "arbitrate-llm"),
         ("arbitrate-tools", "arbitrate-agent"),
+        ("arbitrate-surfaces", "arbitrate-tui"),
+        ("arbitrate-tui", "arbitrate-surfaces"),
     ] {
         let v = check_edges(&[(s(f), s(t))], &allow);
         assert!(
@@ -464,6 +466,98 @@ fn real_workspace_core_and_state_have_no_forbidden_external_deps_or_preserve_ord
         assert!(
             !serde_json_has_preserve_order(&meta),
             "workspace 禁止启用 serde_json/preserve_order ({extra:?})"
+        );
+    }
+}
+
+fn resolved_features(meta: &serde_json::Value, pkg_name: &str) -> BTreeSet<String> {
+    let id_to_name: BTreeMap<&str, &str> = meta["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["id"].as_str().unwrap(), p["name"].as_str().unwrap()))
+        .collect();
+    meta["resolve"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| id_to_name.get(n["id"].as_str().unwrap()) == Some(&pkg_name))
+        .flat_map(|n| n["features"].as_array().unwrap().iter())
+        .map(|f| f.as_str().unwrap().to_string())
+        .collect()
+}
+
+fn declared_features(meta: &serde_json::Value, pkg_name: &str) -> BTreeSet<String> {
+    meta["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"].as_str() == Some(pkg_name))
+        .and_then(|p| p["features"].as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+fn is_reachable(edges: &[(String, String)], src: &str, dst: &str) -> bool {
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (f, t) in edges {
+        adj.entry(f.as_str()).or_default().push(t.as_str());
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut q: VecDeque<&str> = VecDeque::new();
+    q.push_back(src);
+    while let Some(cur) = q.pop_front() {
+        for &next in adj.get(cur).into_iter().flatten() {
+            if next == dst {
+                return true;
+            }
+            if seen.insert(next) {
+                q.push_back(next);
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn real_workspace_surfaces_isolation_feishu_default_off_and_no_h2() {
+    for extra in [&[][..], &["--all-features"][..]] {
+        let mut cmd = Command::new(env!("CARGO"));
+        cmd.args(["metadata", "--locked", "--format-version", "1"])
+            .args(extra);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "cargo metadata {extra:?} failed");
+        let meta: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+
+        let declared = declared_features(&meta, "arbitrate-surfaces");
+        assert!(
+            declared.contains("feishu"),
+            "arbitrate-surfaces must declare optional feature `feishu`"
+        );
+        if extra.is_empty() {
+            for pkg in ["arbitrate-surfaces", "arbitrate"] {
+                let active = resolved_features(&meta, pkg);
+                assert!(
+                    !active.contains("feishu"),
+                    "{pkg} must NOT enable `feishu` in default build: {active:?}"
+                );
+            }
+        }
+
+        let h2_hits = resolved_c_sys_hits(&meta, &["h2"]);
+        assert!(
+            h2_hits.is_empty(),
+            "workspace must not pull `h2` ({extra:?}): {h2_hits:?}"
+        );
+
+        let edges = local_edges(&meta);
+        assert!(
+            !is_reachable(&edges, "arbitrate-surfaces", "arbitrate-tui"),
+            "arbitrate-surfaces must not reach arbitrate-tui"
+        );
+        assert!(
+            !is_reachable(&edges, "arbitrate-tui", "arbitrate-surfaces"),
+            "arbitrate-tui must not reach arbitrate-surfaces"
         );
     }
 }

@@ -352,3 +352,36 @@ fn canonical_project_root_resolves_real_directory_and_symlinks() {
         assert_eq!(project_id(&resolved_link), project_id(&first));
     }
 }
+
+#[test]
+fn serve_paths_anchor_under_serve_dir_and_stay_lazy() {
+    let base =
+        std::env::temp_dir().join(format!("arbitrate-serve-paths-lazy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let custom_root = home_from(
+        Some(base.to_str().expect("utf8 temp dir")),
+        Some(Path::new("/ignored/home")),
+    )
+    .unwrap();
+    let paths = Paths::from_root(custom_root.clone());
+
+    assert_eq!(paths.serve_dir(), custom_root.join("serve"));
+    assert_eq!(
+        paths.serve_bindings(),
+        custom_root.join("serve").join("bindings.json")
+    );
+    assert_eq!(
+        paths.serve_web_token(),
+        custom_root.join("serve").join("web.token")
+    );
+    assert_eq!(
+        paths.serve_voice_usage(),
+        custom_root.join("serve").join("voice-usage.jsonl")
+    );
+    assert_eq!(
+        paths.serve_voice_dir(),
+        custom_root.join("serve").join("voice")
+    );
+    assert!(!base.exists());
+    assert!(!paths.serve_dir().to_string_lossy().contains(".seek"));
+}

@@ -9,6 +9,29 @@ mod session;
 mod skill;
 mod worktree;
 
+pub(crate) enum SubcommandExit {
+    Ok,
+    Fail(String),
+    Exit(i32),
+}
+
+impl SubcommandExit {
+    fn from_result(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self::Ok,
+            Err(error) => Self::Fail(error),
+        }
+    }
+
+    fn into_code_with(self, on_fail: impl FnOnce(String) -> i32) -> i32 {
+        match self {
+            Self::Ok => 0,
+            Self::Fail(error) => on_fail(error),
+            Self::Exit(code) => code,
+        }
+    }
+}
+
 pub async fn run(verb: &str, args: &[String]) -> i32 {
     run_with_cron_options(verb, args, None).await
 }
@@ -18,38 +41,42 @@ pub(crate) async fn run_with_cron_options(
     args: &[String],
     options: Option<TickOptions>,
 ) -> i32 {
-    let result = match verb {
+    let outcome = match verb {
         "agents" => {
             let args = args.to_vec();
-            tokio::task::spawn_blocking(move || {
-                agents::run(
-                    &args,
-                    &mut std::io::stdout().lock(),
-                    &mut std::io::stderr().lock(),
-                )
-            })
-            .await
-            .map_err(|error| format!("subcommand task failed: {error}"))
-            .and_then(|result| result)
+            SubcommandExit::from_result(
+                tokio::task::spawn_blocking(move || {
+                    agents::run(
+                        &args,
+                        &mut std::io::stdout().lock(),
+                        &mut std::io::stderr().lock(),
+                    )
+                })
+                .await
+                .map_err(|error| format!("subcommand task failed: {error}"))
+                .and_then(|result| result),
+            )
         }
-        "skill" => skill::run(args),
-        "cron" => {
+        "skill" => SubcommandExit::from_result(skill::run(args)),
+        "cron" => SubcommandExit::from_result(
             cron::run(
                 args,
                 &mut std::io::stdout(),
                 &mut std::io::stderr(),
                 options,
             )
-            .await
-        }
-        "hooks" => hooks::run(args).await,
-        "worktree" => worktree::run(args, &mut std::io::stdout(), &mut std::io::stderr()).await,
-        "session" => session::run(args),
-        "memory" => memory::run(args),
-        "checkpoint" | "undo" | "redo" => checkpoint::run(verb, args),
-        _ => return super::stub(verb),
+            .await,
+        ),
+        "hooks" => SubcommandExit::from_result(hooks::run(args).await),
+        "worktree" => SubcommandExit::from_result(
+            worktree::run(args, &mut std::io::stdout(), &mut std::io::stderr()).await,
+        ),
+        "session" => SubcommandExit::from_result(session::run(args)),
+        "memory" => SubcommandExit::from_result(memory::run(args)),
+        "checkpoint" | "undo" | "redo" => SubcommandExit::from_result(checkpoint::run(verb, args)),
+        _ => SubcommandExit::Exit(super::stub(verb)),
     };
-    result.map_or_else(super::fail, |()| 0)
+    outcome.into_code_with(super::fail)
 }
 
 pub async fn run_captured(verb: &str, args: &[String]) -> (String, String, Option<String>) {
@@ -244,4 +271,29 @@ fn exact_durations_keep_subsecond_resolution_and_signed_bounds() {
     assert!(duration_nanos("9223372036854775808ns").is_err());
     assert!(duration_nanos("-9223372036854775809ns").is_err());
     assert!(duration_nanos("7d").is_err());
+}
+
+#[test]
+fn subcommand_exit_preserves_direct_codes_without_reprinting() {
+    let mut printed = Vec::new();
+    let code_ok = SubcommandExit::Ok.into_code_with(|msg| {
+        printed.push(msg);
+        1
+    });
+    assert_eq!(code_ok, 0);
+    assert!(printed.is_empty());
+
+    let code_direct = SubcommandExit::Exit(2).into_code_with(|msg| {
+        printed.push(msg);
+        1
+    });
+    assert_eq!(code_direct, 2);
+    assert!(printed.is_empty());
+
+    let code_fail = SubcommandExit::Fail("boom".to_owned()).into_code_with(|msg| {
+        printed.push(msg);
+        1
+    });
+    assert_eq!(code_fail, 1);
+    assert_eq!(printed, vec!["boom"]);
 }

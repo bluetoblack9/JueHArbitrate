@@ -113,6 +113,10 @@ enum FlagRoute {
     Run,
 }
 
+fn is_acp_lane(flags: &Flags) -> bool {
+    flags.positional.first().is_some_and(|arg| arg == "acp")
+}
+
 fn flag_route(flags: &Flags) -> FlagRoute {
     if !matches!(
         flags.theme.to_ascii_lowercase().as_str(),
@@ -121,27 +125,25 @@ fn flag_route(flags: &Flags) -> FlagRoute {
         FlagRoute::InvalidTheme
     } else if flags.list {
         FlagRoute::List
-    } else if flags.rpc {
-        FlagRoute::Stub("-rpc")
-    } else if !flags.benchmark.is_empty() {
-        FlagRoute::Stub("-benchmark")
     } else if flags.dream {
         FlagRoute::Stub("-dream")
+    } else if unattended::Command::from_flags(flags) == Some(unattended::Command::Autopilot) {
+        FlagRoute::Run
+    } else if !flags.benchmark.is_empty() {
+        FlagRoute::Stub("-benchmark")
+    } else if flags.rpc {
+        FlagRoute::Stub("-rpc")
+    } else if is_acp_lane(flags) {
+        FlagRoute::Stub("acp")
     } else {
         FlagRoute::Run
     }
 }
 
-fn positional_entry(args: &[String]) -> Option<&str> {
-    args.first().map(String::as_str).filter(|arg| *arg == "acp")
-}
-
 /// Reports whether the invocation will enter the interactive TUI.
 pub fn is_interactive_invocation(args: &[String], stdin_is_terminal: bool) -> bool {
     match entry(args) {
-        Entry::Flags(Ok(flags)) if positional_entry(args).is_none() => {
-            pathprompt::will_use_tui(&flags, stdin_is_terminal)
-        }
+        Entry::Flags(Ok(flags)) => pathprompt::will_use_tui(&flags, stdin_is_terminal),
         _ => false,
     }
 }
@@ -200,23 +202,18 @@ fn dispatch(args: &[String]) -> Dispatch<'_> {
             Ok(()) => 0,
             Err(error) => fail(error),
         },
-        route @ (FlagRoute::Stub(_) | FlagRoute::Run) => {
-            if let Some(verb) = positional_entry(args) {
-                stub(verb)
-            } else if unattended::Command::from_flags(&flags).is_some() {
-                return Dispatch::Headless(flags);
-            } else if let FlagRoute::Stub(verb) = route {
-                stub(verb)
-            } else {
-                return Dispatch::Headless(flags);
-            }
-        }
+        FlagRoute::Stub(verb) => stub(verb),
+        FlagRoute::Run => return Dispatch::Headless(flags),
     };
     Dispatch::Exit(code)
 }
 
 pub(super) fn uses_headless(flags: &Flags, stdin_is_terminal: bool) -> bool {
     unattended::Command::from_flags(flags).is_some()
+        || is_acp_lane(flags)
+        || flags.rpc
+        || flags.dream
+        || !flags.benchmark.is_empty()
         || flags.json
         || !flags.prompt.is_empty()
         || !stdin_is_terminal

@@ -24,16 +24,16 @@
 4. **序列化键序不变量**：
    - Workspace 严禁开启 `serde_json/preserve_order`，保证 `serde_json::Value` 基于 `BTreeMap` 的确定性键序，防止前缀缓存键序漂移。
 5. **版本策略（`schema_version: u32 = 1`）与异常处理优先级**：
-   - 全部 JSON 与 JSONL 格式独立从 `schema_version: u32 = 1` 起步（`soul.md` 与 `.arbitrate/project-id` 的独立版本形式见 §3 与 §7）。
+   - 全部 JSON 与 JSONL 格式独立从 `schema_version: u32 = 1` 起步（`soul.md`、`.arbitrate/project-id` 与 `serve/web.token` 的独立版本/纯文本例外形式见 §3、§7 与 §13）。
    - **Session JSONL 与按行独立 JSONL 的版本位置区分**：
      - **Session JSONL（`<id>.jsonl`）**：`schema_version: 1` **仅存在于 Line 1 Header**；Lines 2..N 消息行继承首行版本，**不重复携带 `schema_version`**。
-     - **其余按行独立 schema 的 JSONL**（`memory.jsonl`、`archived.jsonl`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.stats.jsonl`、`hooks-audit.jsonl`）：**每行各自携带 `schema_version: 1`**。
+     - **其余按行独立 schema 的 JSONL**（`memory.jsonl`、`archived.jsonl`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.stats.jsonl`、`hooks-audit.jsonl`、`voice-usage.jsonl`）：**每行各自携带 `schema_version: 1`**。
    - **异常处理优先级（通用硬报错 vs 显式域特例）**：
      1. **默认强一致域（hard error）**：强一致文件遇到版本、语法或结构异常一律明确报错。Session 未提交尾段及其余显式特例遵循各自读取规则：
         - **Session JSONL（`<id>.jsonl`）**：`schema_version` **仅在 Line 1 Header 校验**（缺省或非 `1`、JSON 损坏或 `committed_message_count` 越界均 hard error）；**已提交消息行（`0..committed_message_count`）不校验 `schema_version`**，只校验 JSON 语法、消息内容与 DTO 结构合法性（损坏或结构非法均 hard error）；**未提交尾段（`committed_message_count` 之后的完整行或 EOF 截断半行/坏行）**不适用此条统一硬报错，严格按 §2.6 四类读取/恢复行为矩阵差异化处理（例如 `load` 对残尾硬报错、`load_committed_prefix_readonly` 告警越过残尾只读已提交前缀、`open_for_resume` 告警并原子截断重写至已提交前缀、`read_messages_page` 仅跳过 EOF 未完行）。
-        - **其余强一致文件**（`manifest.json`、`memory.jsonl`、`archived.jsonl`、`observe-stats.json`、`dream-state.json`、`soul.md`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.install.json`、`hooks-audit.jsonl`）：缺省 `schema_version`、非 `1` 的版本或损坏 JSON/结构一律 hard error。
+        - **其余强一致文件**（`manifest.json`、`memory.jsonl`、`archived.jsonl`、`observe-stats.json`、`dream-state.json`、`soul.md`、`checkpoints.jsonl`、`checkpoints/index.jsonl`、`.install.json`、`hooks-audit.jsonl`、`bindings.json`）：缺省 `schema_version`、非 `1` 的版本或损坏 JSON/结构一律 hard error。
         - **恢复意图**（`.archive-txn.json`、`git-checkpoint-pending.json`、`restore-pending.json`、`.<name>.install-pending.json`）：直接从原始 JSON 读取。每个字段均写出且必填，包括允许值为 `null` 的字段。缺键、重复键、额外字段、错误类型、未知版本或不符合业务约束均使恢复失败，保留现场。此规则也适用于 `restore-pending.json` 内的文件状态对象。嵌套的常规 Git 或 File CAS 记录沿用 §4 的记录字段契约。
-     2. **遥测统计特例 `.stats.jsonl`（§5.2）**：JSON 损坏、`schema_version` 缺失或版本未知、`skill` 缺失或为空均按坏行处理。每行跳过、计数并报告一次，继续读取其余合法记录。
+     2. **遥测统计特例 `.stats.jsonl`（§5.2）与 `voice-usage.jsonl`（§13）**：按行独立携带 `schema_version = 1`；JSON 损坏、`schema_version` 缺失或版本未知、或必填键缺失/为空均按坏行处理。每行跳过、计数并报告一次，继续读取其余合法记录。
      3. **安全信任库特例 `trusted-projects.json`（§6.1，fail-closed 优先）**：文件缺失/未知 `schema_version`（非 `1`）与 JSON 损坏 **同等触发 fail-closed 降级**——明确告警并将项目信任集合降级为**空集合**（绝不隐式信任任何项目，也不阻塞启动或用户级配置；且仅在用户显式执行 `approve`/`reset` 等写命令时才按 `schema_version = 1` 原子重写，不静默覆写未知版本文件）。
      4. **草稿旁路特例 `.distill.json`（§5.3）**：读取或列出草稿时，缺失、损坏或未知版本的旁路元数据降级为默认展示状态。强化草稿时返回明确错误。
 
@@ -549,3 +549,21 @@ Git 引用查询匹配完整引用名并拒绝符号引用。`git update-ref` �
   - `cron/env`：opt-in dotenv 覆盖文件（缺失非致命、语法/权限错误致命），与宿主环境经跨平台去重 `merge_env`（Unix 精确键、Windows ASCII 大小写不敏感）合并后直接注入受控子 `arbitrate` 进程（有意不经 `childenv` 清洗），所有默认子进程参数均显式前置/携带 `--no-cron-tick` 防递归。
 - **`schedule_wakeup` 工具策略边界**：实现为非只读工具（`is_read_only() == false`），`plan_analyze_check` 与 `execute` 均在 `Workflow::PlanAnalyze` 返回 `PermissionDenied`（零写盘）；延迟限定 `60..=86400` 秒、提示上限 `32 KiB`，成功后以 `max_runs = 1` 写入 `jobs.jsonl` 并返回 `[schedule: waking at <RFC3339>] (job wakeup-...)`。Plan 6 在有盘会话且调度 Store 可用时通过 `DynamicSessionSlots.wakeup` 注册。装配只检查路径及状态文件，无需预建目录或锁。`--no-save` 或 Store 不可用时该工具缺席。子会话须同时满足子级有盘、父级已开放及有效工具交集。四个保留名守卫继续按 [D15](DECISIONS.md) 生效。
 - **推送配置**：复用 Rust `config.json` 的 `push_webhooks`（普通目标使用 `url`，`format` 和 `events` 可省略，模板和飞书应用字段按格式选择）及 `session_notify_seconds`（缺省 60，非正数关闭交互通知）。飞书 token 仅在进程内缓存。配置写入与敏感字段权限沿用现有配置契约。
+
+## §13 远程控制面存储（M5）
+
+`Paths::serve_dir` 指向 `~/.arbitrate/serve/`（受 `SEEK_HOME` 覆盖），目录权限按 §1 懒建为 `0700`，绝不发现、读取或迁移 `~/.seek/serve/`。
+
+- **`bindings.json`**（`Paths::serve_bindings()`，归入 §1.5 第 1 类强一致文件）：
+  - 单个 JSON 对象：`{ "schema_version": 1, "bindings": [ { "conv_id": "<frontend>:<native>", "project_abs_path": "...", "session_id"?: "...", "yolo"?: bool, "updated_at": i64 } ] }`。
+  - `updated_at` 为 UTC Unix 秒 `i64`；`session_id` 默认 `""`（序列化省略空串）；`yolo` 默认 `false`（序列化省略 `false`）。
+  - 进程内互斥锁保护，变更通过原子写 `0600`（`tmp + sync + rename`）提交；文件缺失视为空表（零建目录、零写盘）。
+  - `schema_version` 缺失或非 `1`、损坏 JSON、空 `project_abs_path`、非法或重复 `conv_id` 一律 hard error（`D09`），禁止静默覆写丢绑定。
+- **`voice-usage.jsonl`**（`Paths::serve_voice_usage()`，归入 §1.5 第 2 类遥测统计特例）：
+  - 每行独立 JSON 对象：`{ "schema_version": 1, "ts": i64, "conv": "<frontend>:<native>", "billable_chars": u64, "cost_usd": f64, "outcome": "played" | "wav_fallback" }`。
+  - 以 `0600` 追加写，写入失败 best-effort 告警 stderr 且不阻断已发送文本回复；读取侧按 §1.5 遥测特例跳过坏行并计数告警。
+- **`web.token`**（`Paths::serve_web_token()`，§1.5 纯文本密钥显式例外，不加 `schema_version`）：
+  - 权限 `0600` 原子创建；仅当文件缺失（`NotFound`）时使用 24 字节 OS CSPRNG 生成 48 位小写十六进制令牌并原子落盘。
+  - 文件已存在但不可读，或去除首尾空白后长度 `< 16` 字符时明确报错，绝不静默覆盖重生成。
+- **`voice/*.wav`**（`Paths::serve_voice_dir()`）：
+  - 临时合成音频目录与文件权限为 `0700`/`0600`；播放成功后删除临时 WAV，无播放器或播放失败时保留在磁盘并记录路径作为降级交付。
