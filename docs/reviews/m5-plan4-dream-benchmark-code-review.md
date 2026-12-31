@@ -41,7 +41,8 @@ macOS 26.6 arm64，Rust 1.90.0，默认 feature。Cargo 编译、Clippy 和测�
 - 第 1/2 轮，P4-CR-03。首个实现提交 `b13c151` 的[推送 CI 52974700790](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/52974700790) 中，Linux 和 macOS 通过，Windows 在 [cli_benchmark](../../tests/cli_benchmark.rs) 的 `no_save_resume_starts_fresh_and_validates_before_task_lookup` 失败。测试在持有会话排他写锁时抓取目录快照，Windows 拒绝读取被锁定的 `.lock` 文件，返回系统错误 33。
 - 修复仅调整该测试的写锁生命周期。创建会话后释放写锁，取得基准快照后通过 `open_for_resume` 重新持锁，两个 CLI 子进程退出后再释放，比较包含锁文件的完整目录。保留无盘续作的只读、消息及用量断言。已核查 Dream 的同类快照在取样前释放写锁，无需修改产品或共享测试工具。
 - 修复后 20 个 Rust 文件按上文算法计算的摘要为 `9d41c3da456d72ac723b4453ba27402d7b4ee009e7ea6d5c85ad143dc67fc28e`。在相同 macOS 环境下，单例精确复测 1/1 通过，重新执行上列全部本地门禁，全工作区 2,245 通过、0 失败、9 忽略。
+- 原生复验通过，P4-CR-03 已关闭。实现提交 `afdf129bdfcf05e5223f219a89e1f103ae8b35d0` 的 [Windows 日志](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/52977826726/job/164029342286) 确认上述用例与独立的 `native_release_roundtrip` 均通过。
 
 ## 结论
 
-正式评审、独立全量复评及修复后的本地增量评审通过。P4-CR-03 待 Windows 原生复验。修复版三平台 CI、PR、合并、阶段签收和真实模型手测未执行。
+正式评审、独立全量复评及修复后的本地增量评审通过。未解决 P0/P1、延后 P2 和未完成修复均无。[三平台原生推送 CI 与归档](../archive/m5-plan4-dream-benchmark/README.md)已完成。PR 集成与合并单独跟踪，阶段汇合和真实模型评测分别由 Plan 8 和 M6 执行。

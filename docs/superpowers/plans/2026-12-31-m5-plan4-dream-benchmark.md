@@ -81,7 +81,7 @@
 ### T7　汇合与交付
 
 - [x] 迁移 `tests/cli_scaffold.rs` 两个旧 flag 占位及四组组合断言，保留真实 ACP、RPC、autopilot、修饰参数、serve、帮助与非交互检查。在 `tests/cli_contract.rs` 补真实产品契约，不能只删除旧断言。检查共享入口、help、测试清单及新分支是否仍有相关 stub。
-- [ ] 按 §3 补实际用例、结果与偏差归属。向 Plan 8 交付入口回归，向 M6 交付报告契约和测试读法。推送前比较最新 main，若并行计划已合入，复核共享调用链和已有入口，实质变化后补跑所需门禁。依据[代码评审](../../workflows/code-review.md)及[集成流程](../../../AGENTS.md)记录本地结果、实现 SHA、三平台 CI 及归档。只更新本计划状态，不代签其他计划。
+- [x] 按 §3 补实际用例、结果与偏差归属。向 Plan 8 交付入口回归，向 M6 交付报告契约和测试读法。推送前比较最新 main，若并行计划已合入，复核共享调用链和已有入口，实质变化后补跑所需门禁。依据[代码评审](../../workflows/code-review.md)及[集成流程](../../../AGENTS.md)记录本地结果、实现 SHA、三平台 CI 及归档。只更新本计划状态，不代签其他计划。
 
 ## 3. 行为覆盖与验收矩阵
 
@@ -152,4 +152,4 @@ git diff --check
 - `cargo fmt --check --all`、`cargo clippy --workspace --locked -- -D warnings`、`git diff --check` 通过。Clippy 和测试均复用仓库内独立 target，使用 `--config build.incremental=false`。未修改依赖、锁文件或冻结资产。
 - 首轮 `cargo test --workspace --locked --no-fail-fast -- -q` 有 1 项失败。[cli_tui](../../../tests/cli_tui.rs) 的 `interactive_distill_dry_run_extracts_skills_without_writing` 对比两次可保存会话的目录，唯一差异为独立的 Dream 会话计数从 1 增到 2。仅在 DistillFixture 子进程设置 `SEEK_AUTO_DREAM=0`，保留整树快照比较和产品默认开关。该用例单独复测通过。
 - 修正后再次执行同一全工作区命令，退出 0。测试摘要合计 2,244 通过、0 失败、9 忽略。其中 cli_dream 8、cli_benchmark 10、cli_benchmark_isolation 4、cli_tui 19、session_runtime 42 均通过。未放宽超时。
-- 本地开发验收通过。T7 剩余正式代码评审、独立复评、推送前 main 差异核对、实现提交、三平台原生 CI 与归档尚未执行。真实模型评测和基线采集由 M6 执行。
+- T7 已完成。正式评审、独立全量复评和 Windows 测试修复后的增量评审均通过。推送前核对 `main` 仍为 `58cc119`。最终实现 `afdf129` 的本地工作区测试 2,245 通过、0 失败、9 忽略，三平台原生推送 CI 通过。详见[评审及复测](../../reviews/m5-plan4-dream-benchmark-code-review.md)与[归档](../../archive/m5-plan4-dream-benchmark/README.md)。阶段汇合由 Plan 8 验收，真实模型评测和基线采集由 M6 执行。
