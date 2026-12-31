@@ -5,7 +5,7 @@ use super::{
     fetchers::{GitSubprocessFetcher, HttpTarballFetcher},
     json_out,
     provider::{self, BuiltProvider},
-    resume, setup, trust, vision,
+    resume, rpc, setup, trust, vision,
 };
 use arbitrate_agent::{
     AgentConfig, Event, Lane,
@@ -431,9 +431,13 @@ pub async fn run_with(mut flags: Flags, host: Host, source: &CancelSource) -> i3
         Ok(b) => b,
         Err(e) => return super::fail(e),
     };
-    let request = match unattended::Request::validate(&flags, &built.lane, cancel).await {
-        Ok(request) => request,
-        Err(error) => return super::fail(error),
+    let request = if rpc::selected(&flags) {
+        None
+    } else {
+        match unattended::Request::validate(&flags, &built.lane, cancel).await {
+            Ok(request) => request,
+            Err(error) => return super::fail(error),
+        }
     };
     let refresh = Refresh::start(
         &paths,
@@ -480,8 +484,13 @@ fn storage(flags: &mut Flags, default: &str, cwd: &Path) -> Result<(Storage, Str
         }
         flags.yolo |= loaded.yolo;
         flags.plan |= loaded.plan;
-        effort.clone_from(&loaded.effort);
-        Some(storage)
+        if flags.no_save && rpc::selected(flags) {
+            // This lane inherits the selected settings, but starts a fresh transcript.
+            Some(Storage::Memory(None))
+        } else {
+            effort.clone_from(&loaded.effort);
+            Some(storage)
+        }
     } else {
         None
     };
@@ -634,17 +643,19 @@ async fn execute(
         .await;
     }
     let interactive = !super::uses_headless(&flags, tty);
-    if request.is_none() && flags.prompt.is_empty() && !tty {
+    let is_rpc = rpc::selected(&flags);
+    let ordinary = !is_rpc && request.is_none();
+    if ordinary && flags.prompt.is_empty() && !tty {
         flags.prompt = trust::input(cancel, false).map_err(describe)?
     }
-    if request.is_none() && !interactive && flags.prompt.is_empty() {
+    if ordinary && !interactive && flags.prompt.is_empty() {
         return Err("empty prompt (pass -p or pipe text on stdin)".into());
     }
     let cwd =
         canonical_project_root(&std::env::current_dir().map_err(describe)?).map_err(describe)?;
     let explicit_plan = flags.plan;
     let (storage, effort) = storage(&mut flags, built.model, &cwd)?;
-    let suggest = request.is_none()
+    let suggest = ordinary
         && !flags.no_suggest
         && cfg.suggest_reply_enabled()
         && matches!(built.lane, Lane::DeepSeek(_));
@@ -693,6 +704,7 @@ async fn execute(
         builder.executor = executor;
     }
     builder.explicit_plan = explicit_plan;
+    builder.defer_rpc_commits = is_rpc;
     if !flags.no_save {
         builder.routes = provider::subagent_routes(
             &flags,
@@ -703,7 +715,7 @@ async fn execute(
         );
     }
     builder.options.whitelist = &flags.tools;
-    if request.is_none() && tty && !flags.json && !flags.no_save {
+    if ordinary && tty && !flags.json && !flags.no_save {
         builder.approve = Some(&mut approve)
     }
     attach_context(&mut builder, &cwd, &flags, &cfg);
@@ -788,8 +800,11 @@ async fn execute(
     let startup = enabled
         .then(|| super::cron_host::Startup::start(paths, cancel, host.cron_options, push.as_ref()));
     let result = async {
-        if cancel.is_cancelled() || request.is_some() {
+        if cancel.is_cancelled() || request.is_some() || is_rpc {
             let result = match request {
+                None if is_rpc && !cancel.is_cancelled() => {
+                    rpc::run(&runtime, &flags, cancel).await
+                }
                 Some(request) if !cancel.is_cancelled() => {
                     request.run(&runtime, cancel, notifier).await
                 }

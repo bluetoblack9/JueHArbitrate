@@ -117,6 +117,45 @@ const SIMPLE: &str = r#"{"tools":[{"name":"raw","inputSchema":{"type":"object"},
 const EMPTY: &str = r#"{"tools":[]}"#;
 
 #[tokio::test]
+async fn discovery_allows_cold_start_but_honors_explicit_deadlines() {
+    let defaults = DiscoveryOptions::default();
+    assert_eq!(defaults.discovery_timeout, Duration::from_secs(45));
+    assert_eq!(defaults.call_timeout, Duration::from_secs(60));
+
+    let fixture = Fixture::new();
+    let assembly = fixture.assembly(
+        r#"{"mcpServers":{"slow":{"command":"fixture"}}}"#,
+        "{}",
+        |_, _, _| Authorization::Approved,
+    );
+    let (_source, cancel) = CancelSource::new();
+    let mut registry = Registry::new();
+    let discovery = tokio::time::timeout(
+        Duration::from_secs(2),
+        load_servers(
+            &mut registry,
+            &assembly,
+            &cancel,
+            DiscoveryOptions {
+                discovery_timeout: Duration::from_millis(25),
+                ..defaults
+            },
+            |_, _| pending(),
+        ),
+    )
+    .await
+    .expect("custom discovery deadline was ignored")
+    .unwrap();
+    assert!(discovery.servers.is_empty());
+    assert_eq!(discovery.diagnostics.len(), 1);
+    assert!(
+        discovery.diagnostics[0]
+            .to_string()
+            .contains("connection deadline exceeded")
+    );
+}
+
+#[tokio::test]
 async fn child_projects_only_authorized_mcp_handles_and_does_not_close_them() {
     use arbitrate_state::skill::SkillSet;
     use arbitrate_tools::{

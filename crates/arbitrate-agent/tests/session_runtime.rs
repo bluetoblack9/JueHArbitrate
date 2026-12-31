@@ -8,6 +8,165 @@ use arbitrate_core::paths::Paths;
 use arbitrate_tools::{cancel::CancelSource, permission::Preference};
 use support::*;
 use tools::Dir;
+
+#[tokio::test]
+async fn rpc_defers_first_publish_and_does_not_charge_a_truncated_turn() {
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("user"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let (_source, cancel) = CancelSource::new();
+    let script = Script::new(vec![
+        vec![
+            arbitrate_llm::Event::TextDelta("partial".into()),
+            done("length"),
+        ],
+        answer("complete"),
+        answer("again"),
+    ]);
+    let mut builder =
+        SessionBuilder::new(&paths, &dir.0, script.config(), Preference::Deny, "date").unwrap();
+    builder.defer_rpc_commits = true;
+    let session = Session::new("model", "", "", false, false).unwrap();
+    let id = session.id.clone();
+    let rt = builder
+        .start(
+            Storage::Create {
+                store: store.clone(),
+                session,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(rt.is_saving());
+    assert!(store.list().unwrap().0.is_empty());
+    let events = run(&rt.agent, "first").await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, arbitrate_agent::Event::ErrorEvent { .. }))
+    );
+    assert!(store.list().unwrap().0.is_empty());
+    assert_eq!(rt.tracker.cumulative().total_tokens, 0);
+    run(&rt.agent, "second").await;
+    let saved = store.load(&id).unwrap().session;
+    assert_eq!(saved.turns, 1);
+    assert!(saved.messages.iter().any(|m| m.content == "partial"));
+    assert_eq!(saved.usage.total_tokens, 7);
+    run(&rt.agent, "third").await;
+    let saved = store.load(&id).unwrap().session;
+    assert_eq!(saved.turns, 2);
+    assert_eq!(saved.usage.total_tokens, 14);
+    assert_eq!(
+        saved
+            .messages
+            .iter()
+            .filter(|m| m.content == "partial")
+            .count(),
+        1
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn rpc_first_publish_cannot_replace_a_session_created_after_startup() {
+    use arbitrate_core::paths::{canonical_project_root, project_id};
+    use arbitrate_state::checkpoint::{CheckpointConfig, CheckpointManager};
+
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("user"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let (_source, cancel) = CancelSource::new();
+    let script = Script::new(vec![answer("ignored")]);
+    let mut builder =
+        SessionBuilder::new(&paths, &dir.0, script.config(), Preference::Deny, "date").unwrap();
+    builder.defer_rpc_commits = true;
+    let session = Session::new("model", "", "", false, false).unwrap();
+    let cwd = canonical_project_root(&dir.0).unwrap();
+    builder.config.checkpoint = Some(std::sync::Arc::new(CheckpointManager::new(
+        CheckpointConfig {
+            root: paths.root().to_owned(),
+            session_id: session.id.clone(),
+            project_abs: cwd.clone(),
+            cwd: cwd.clone(),
+            keep_on_exit: false,
+            sink: None,
+            git: None,
+            clock: None,
+        },
+    )));
+    let rt = builder
+        .start(
+            Storage::Create {
+                store: store.clone(),
+                session: session.clone(),
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    drop(store.create(session).unwrap());
+    let project = paths.projects().join(project_id(&cwd));
+    let checkpoints = project.join("sessions").join(&rt.id).join("checkpoints");
+    std::fs::create_dir_all(&checkpoints).unwrap();
+    let sentinel = checkpoints.join("keep.txt");
+    std::fs::write(&sentinel, "other session").unwrap();
+    let events = run(&rt.agent, "first").await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, arbitrate_agent::Event::ErrorEvent { .. }))
+    );
+    assert!(store.load(&rt.id).unwrap().session.messages.is_empty());
+    rt.shutdown().await;
+    assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "other session");
+    assert!(!project.join(".checkpoint.lock").exists());
+}
+
+#[tokio::test]
+async fn rpc_detects_a_claimed_id_before_dispatching_first_turn_tools() {
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("user"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let (_source, cancel) = CancelSource::new();
+    let script = Script::new(vec![vec![
+        call(
+            "write-1",
+            "write",
+            r#"{"path":"marker","content":"unexpected"}"#,
+        ),
+        done("tool_calls"),
+    ]]);
+    let mut builder =
+        SessionBuilder::new(&paths, &dir.0, script.config(), Preference::Yolo, "date").unwrap();
+    builder.defer_rpc_commits = true;
+    let session = Session::new("model", "", "", true, false).unwrap();
+    let rt = builder
+        .start(
+            Storage::Create {
+                store: store.clone(),
+                session: session.clone(),
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    drop(store.create(session).unwrap());
+    let events = run(&rt.agent, "first").await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, arbitrate_agent::Event::ErrorEvent { .. }))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, arbitrate_agent::Event::ToolExecStart { .. }))
+    );
+    assert!(!dir.0.join("marker").exists());
+    rt.shutdown().await;
+}
+
 #[tokio::test]
 async fn no_save_exercises_read_paths_without_writes() {
     let dir = Dir::new();

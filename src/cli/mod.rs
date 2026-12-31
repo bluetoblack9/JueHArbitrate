@@ -11,6 +11,7 @@ mod json_out;
 pub mod pathprompt;
 pub mod provider;
 pub mod resume;
+mod rpc;
 mod setup;
 mod tui_distill;
 mod tui_host;
@@ -79,8 +80,8 @@ enum Entry<'a> {
 fn entry(args: &[String]) -> Entry<'_> {
     match args.first().map_or("", String::as_str) {
         verb @ ("skill" | "memory" | "session" | "checkpoint" | "undo" | "redo" | "hooks"
-        | "worktree" | "agents" | "cron") => Entry::Subcommand(verb),
-        verb @ ("keys" | "serve") => Entry::Stub(verb),
+        | "worktree" | "agents" | "cron" | "keys") => Entry::Subcommand(verb),
+        verb @ "serve" => Entry::Stub(verb),
         _ if help::help_requested(args) => Entry::Help,
         _ => Entry::Flags(Flags::parse(args).map(Box::new)),
     }
@@ -115,7 +116,8 @@ enum FlagRoute {
 }
 
 pub(super) fn is_acp_lane(flags: &Flags) -> bool {
-    flags.positional.first().is_some_and(|arg| arg == "acp")
+    // Keep ACP defaults and dispatch out of an explicit RPC invocation.
+    flags.positional.first().is_some_and(|arg| arg == "acp") && !rpc::selected(flags)
 }
 
 fn flag_route(flags: &Flags) -> FlagRoute {
@@ -132,11 +134,8 @@ fn flag_route(flags: &Flags) -> FlagRoute {
         FlagRoute::Run
     } else if !flags.benchmark.is_empty() {
         FlagRoute::Stub("-benchmark")
-    } else if flags.rpc {
-        FlagRoute::Stub("-rpc")
     } else {
-        // Includes `arbitrate acp` (classified headless via `uses_headless`),
-        // `goal`, `-p`, and interactive TUI runs.
+        // RPC, ACP, goal, -p and interactive runs share startup.
         FlagRoute::Run
     }
 }

@@ -55,10 +55,14 @@ fn version_and_short_circuit_priority() {
 }
 
 #[test]
-fn pre_parse_stub_verbs_own_help() {
-    for verb in ["keys", "serve"] {
-        assert_stub(&[verb, "-h"], verb);
-    }
+fn pre_parse_verbs_own_help() {
+    assert_stub(&["serve", "-h"], "serve");
+    let help = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+        .args(["keys", "-h"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    assert!(help.stdout.starts_with(b"arbitrate keys"));
 }
 
 #[test]
@@ -77,11 +81,7 @@ fn cron_is_available_in_root_help() {
 
 #[test]
 fn positional_and_flag_stubs_exit_before_provider_lookup() {
-    for (arg, label) in [
-        ("-rpc", "-rpc"),
-        ("-benchmark=sample", "-benchmark"),
-        ("-dream", "-dream"),
-    ] {
+    for (arg, label) in [("-benchmark=sample", "-benchmark"), ("-dream", "-dream")] {
         assert_stub(&[arg], label);
     }
 
@@ -288,8 +288,6 @@ fn m5_lane_and_flag_dispatch_priority_matches_upstream() {
         (&["-dream", "autopilot"][..], "-dream"),
         (&["-benchmark=sample", "-rpc"][..], "-benchmark"),
         (&["-benchmark=sample", "goal"][..], "-benchmark"),
-        (&["-rpc", "acp"][..], "-rpc"),
-        (&["-rpc", "goal"][..], "-rpc"),
     ] {
         assert_stub(args, expected_stub);
     }

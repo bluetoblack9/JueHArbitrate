@@ -23,7 +23,10 @@ use arbitrate_state::{
     assets,
     checkpoint::CheckpointManager,
     memory::ProjectMemory,
-    session::{SCHEMA_VERSION, Session, SessionWriter, Store, generate_id, generate_id_at},
+    session::{
+        SCHEMA_VERSION, Session, SessionError, SessionLockProbe, SessionWriter, Store, generate_id,
+        generate_id_at,
+    },
     skill::{self as state_skill, SkillSet},
     skillmgr::DraftStore,
     skillstats::StatsWriter,
@@ -109,6 +112,8 @@ pub struct SessionBuilder<'a> {
     pub autopilot: bool,
     /// Keep transient unattended permissions out of saved sessions.
     pub persisted_yolo: Option<bool>,
+    /// Publish new RPC sessions at their first successful turn and skip truncated turns.
+    pub defer_rpc_commits: bool,
     pub parent_command_guard: Option<bash::CommandGuard>,
     pub on_subagent_diagnostic: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_subagent_wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -263,6 +268,7 @@ impl SessionRuntime {
 }
 
 struct Ledger {
+    defer_rpc_commits: bool,
     goal: RwLock<String>,
     goal_active: AtomicBool,
     persisted_yolo: Option<bool>,
@@ -276,10 +282,12 @@ impl Ledger {
     }
 
     fn has_writer(&self) -> bool {
-        self.state.lock().unwrap().writer.is_some()
+        let state = self.state.lock().unwrap();
+        state.writer.is_some() || state.pending.is_some()
     }
 }
 struct CommitState {
+    pending: Option<(Store, Session)>,
     session_id: Option<String>,
     writer: Option<SessionWriter>,
     turns: usize,
@@ -287,6 +295,36 @@ struct CommitState {
     failed: bool,
 }
 impl TurnSink for Ledger {
+    fn check_tool_dispatch(&self) -> Result<(), String> {
+        if !self.defer_rpc_commits {
+            return Ok(());
+        }
+        let mut state = self.state.lock().unwrap();
+        let Some((store, session)) = &state.pending else {
+            return Ok(());
+        };
+        // Preflight only. create_committed_at still checks under the exclusive
+        // lock before publishing, including conflicts that arise during a tool.
+        let id = &session.id;
+        let error = match store.probe_session_lock(id) {
+            SessionLockProbe::Alive => SessionError::Locked { id: id.clone() }.to_string(),
+            SessionLockProbe::Error(err) => err.to_string(),
+            SessionLockProbe::Inactive => {
+                match store.dir().join(format!("{id}.jsonl")).try_exists() {
+                    Ok(false) => return Ok(()),
+                    Ok(true) => SessionError::AlreadyExists { id: id.clone() }.to_string(),
+                    Err(err) => err.to_string(),
+                }
+            }
+        };
+        state.failed = true;
+        Err(error)
+    }
+
+    fn skip_truncated(&self) -> bool {
+        self.defer_rpc_commits
+    }
+
     fn goal_active(&self) -> bool {
         self.goal_active.load(Ordering::Acquire)
     }
@@ -299,14 +337,30 @@ impl TurnSink for Ledger {
         // Even a partial append requires reopening the last committed prefix.
         state.failed = true;
         let now = (self.clock)();
-        if let Some(w) = &mut state.writer {
+        let mut pending = state.pending.take();
+        if let Some((_, session)) = &mut pending {
+            session.messages = turn.messages;
+        } else if let Some(w) = &mut state.writer {
             for msg in turn.messages {
                 w.append_message(msg).map_err(|e| e.to_string())?;
             }
         }
         self.tracker
             .record(turn.usage, &turn.model, current_tier(now));
-        if let Some(w) = &mut state.writer {
+        if let Some((store, mut session)) = pending {
+            session.model = turn.model;
+            session.effort = turn.effort;
+            session.turns += 1;
+            session.tool_calls += turn.tool_calls as u64;
+            (session.usage, session.cumulative_cost_usd) = self.tracker.cumulative_with_cost();
+            session.plan = turn.plan;
+            session.yolo = self.persisted_yolo.unwrap_or(turn.yolo);
+            state.writer = Some(
+                store
+                    .create_committed_at(session, now)
+                    .map_err(|e| e.to_string())?,
+            );
+        } else if let Some(w) = &mut state.writer {
             let (usage, cost) = self.tracker.cumulative_with_cost();
             w.update_metadata(|m| {
                 *m.model = turn.model;
@@ -387,6 +441,7 @@ impl<'a> SessionBuilder<'a> {
             max_subagents: 3,
             autopilot: false,
             persisted_yolo: None,
+            defer_rpc_commits: false,
             parent_command_guard: None,
             on_subagent_diagnostic: None,
             on_subagent_wake: None,
@@ -825,10 +880,12 @@ impl<'a> SessionBuilder<'a> {
             });
         }
         let ledger = Arc::new(Ledger {
+            defer_rpc_commits: self.defer_rpc_commits,
             goal: RwLock::new(initial_goal),
             goal_active: AtomicBool::new(false),
             persisted_yolo: self.persisted_yolo,
             state: Mutex::new(CommitState {
+                pending: None,
                 session_id: Some(id.clone()),
                 writer,
                 turns: 0,
@@ -902,7 +959,9 @@ impl<'a> SessionBuilder<'a> {
             return Err(SessionStartError::Cancelled);
         }
         // Session-start hooks can observe cancellation. Publish only once startup succeeds.
-        if let Some((store, new_session)) = create {
+        if self.defer_rpc_commits {
+            session.ledger.state.lock().unwrap().pending = create;
+        } else if let Some((store, new_session)) = create {
             match store.create(new_session) {
                 Ok(writer) => session.ledger.state.lock().unwrap().writer = Some(writer),
                 Err(error) => {
@@ -968,13 +1027,17 @@ impl SessionRuntime {
     }
 
     pub fn created_at(&self) -> Option<i64> {
-        self.ledger
-            .state
-            .lock()
-            .unwrap()
+        let state = self.ledger.state.lock().unwrap();
+        state
             .writer
             .as_ref()
             .map(|w| w.session().created_at)
+            .or_else(|| {
+                state
+                    .pending
+                    .as_ref()
+                    .map(|(_, session)| session.created_at)
+            })
     }
 
     pub async fn sync_settings(&self) -> Result<(), String> {
@@ -1680,6 +1743,7 @@ impl SessionRuntime {
     ) -> Option<SessionWriter> {
         let mut state = self.ledger.state.lock().unwrap();
         let old_writer = state.writer.take();
+        state.pending = None;
         state.session_id = Some(new_id.clone());
         *self.ledger.goal.write().unwrap() = new_writer
             .as_ref()
@@ -1722,17 +1786,18 @@ impl SessionRuntime {
             sub.shutdown().await;
         }
         let mut warnings = self.tools.shutdown().await;
-        let event = {
+        let (event, owns_session) = {
             let state = self.ledger.state.lock().unwrap();
             if state.failed {
                 warnings.push("session commit failed".into());
             }
-            hooks::SessionEndEvent {
+            let event = hooks::SessionEndEvent {
                 id: self.id,
                 turns: state.turns,
                 tool_calls: state.calls,
                 usage: self.tracker.cumulative(),
-            }
+            };
+            (event, state.writer.is_some())
         };
         warnings.extend(
             self.agent
@@ -1751,7 +1816,10 @@ impl SessionRuntime {
             warnings.extend(manager.take_warnings());
         }
         let active_cp = self.checkpoint_slot.read().unwrap().clone();
-        if let Some(checkpoint) = active_cp
+        // A deferred ID may already belong to another session. Its checkpoints
+        // must survive a query-only exit or a failed first publication.
+        if owns_session
+            && let Some(checkpoint) = active_cp
             && let Err(error) =
                 tokio::task::spawn_blocking(move || checkpoint.on_session_end()).await
         {
@@ -1761,6 +1829,7 @@ impl SessionRuntime {
         // another thread is still dropping an Arc<Ledger> clone from Run::drop.
         let mut state = self.ledger.state.lock().unwrap();
         state.session_id = None;
+        state.pending = None;
         drop(state.writer.take());
         warnings
     }

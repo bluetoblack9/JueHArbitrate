@@ -110,7 +110,8 @@ pub struct DiscoveryOptions {
 impl Default for DiscoveryOptions {
     fn default() -> Self {
         Self {
-            discovery_timeout: Duration::from_secs(15),
+            // One budget per server for cold process launch, initialize and tools/list.
+            discovery_timeout: Duration::from_secs(45),
             call_timeout: Duration::from_secs(60),
         }
     }

@@ -38,8 +38,8 @@ fn install_mock(directory: &Path) {
     fs::copy(mock_path(), target).unwrap();
 }
 
-fn test_deadline() -> Instant {
-    Instant::now() + Duration::from_secs(8)
+fn initialization_deadline() -> Instant {
+    Instant::now() + DiscoveryOptions::default().discovery_timeout
 }
 
 fn script(stall_call: bool, reverse: bool) -> Value {
@@ -353,7 +353,10 @@ async fn stalled_server_is_killed_and_reaped() {
     )
     .unwrap();
     let pid = client.pid().unwrap();
-    client.initialize(test_deadline(), None).await.unwrap();
+    client
+        .initialize(initialization_deadline(), None)
+        .await
+        .unwrap();
     assert!(process_exists(pid));
     let stalled = client
         .call_tool(
@@ -508,7 +511,10 @@ async fn bare_program_search_uses_only_absolute_host_path_directories() {
     };
     assert!(Client::start_server(&entry, &cwd, &relative_search, Limits::default()).is_err());
     let client = Client::start_server(&entry, &cwd, &[bin], Limits::default()).unwrap();
-    client.initialize(test_deadline(), None).await.unwrap();
+    client
+        .initialize(initialization_deadline(), None)
+        .await
+        .unwrap();
     client.close().await.unwrap();
 }
 
@@ -567,7 +573,7 @@ exec "$@""#.into(),
                 ..ServerEntry::default()
             };
             let client = Client::start_server(&entry, &dir, &[], Limits::default()).unwrap();
-            client.initialize(test_deadline(), None).await.unwrap();
+            client.initialize(initialization_deadline(), None).await.unwrap();
             client.close().await.unwrap();
         });
         return;

@@ -31,7 +31,7 @@ Commands:
   worktree     manage Git worktrees
   cron         schedule prompts
   agents       manage typed-agent definitions
-  keys         manage key bindings (planned)
+  keys         manage key bindings
   serve        run the remote control plane (planned)
   acp          run the Agent Client Protocol over stdio
   goal         run an unattended agent loop
