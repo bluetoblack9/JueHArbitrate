@@ -128,8 +128,11 @@ fn no_save_resume_starts_fresh_and_validates_before_task_lookup() {
     prior.usage.total_tokens = 250;
     let directory = root.path.join("sessions");
     let store = Store::at(directory.clone()).unwrap();
-    let _writer = store.create_committed_at(prior, 1_800_000_000).unwrap();
+    store.create_committed_at(prior, 1_800_000_000).unwrap();
+    // Windows denies reads of a locked .lock file. Keep the writer active
+    // during both CLI calls, but release it for each full directory snapshot.
     let before = support::snapshot_tree(&directory);
+    let writer = store.open_for_resume(&id).unwrap().writer;
     let bad = compatible(&root, &server, "not-a-task")
         .args(["-resume", "absent"])
         .output()
@@ -144,6 +147,7 @@ fn no_save_resume_starts_fresh_and_validates_before_task_lookup() {
         .unwrap();
     assert_exit(&out, 0);
     assert_eq!(report(&out.stdout)["prompt_tokens"], 100);
+    drop(writer);
     assert_eq!(support::snapshot_tree(&directory), before);
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
