@@ -33,7 +33,7 @@ Commands:
   agents       manage typed-agent definitions
   keys         manage key bindings (planned)
   serve        run the remote control plane (planned)
-  acp          run the Agent Client Protocol over stdio (planned)
+  acp          run the Agent Client Protocol over stdio
   goal         run an unattended agent loop
   autopilot    orchestrate unattended agents
 

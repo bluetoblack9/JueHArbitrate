@@ -11,6 +11,7 @@ use reqwest::Url;
 use std::sync::Arc;
 
 pub struct BuiltProvider {
+    pub name: &'static str,
     pub lane: Lane,
     pub label: String,
     pub model: &'static str,
@@ -22,7 +23,7 @@ const GLM: &str = "https://open.bigmodel.cn/api/paas/v4/chat/completions";
 const OPENCODE: &str = "https://opencode.ai/inference/go/openai/v1/chat/completions";
 
 struct Route<'a> {
-    name: &'a str,
+    name: &'static str,
     key: String,
     url: String,
     model: &'static str,
@@ -52,30 +53,43 @@ fn resolve_named<'a>(
     env: EnvLookup<'_>,
 ) -> Result<Route<'a>, String> {
     let key_for = |name| config::key_for_with(cfg, name, env);
-    let (label, model, default) = match name {
-        "deepseek" => ("", MODEL_V41_FLASH, arbitrate_deepseek::DEFAULT_BASE_URL),
+    let (canonical, label, model, default) = match name {
+        "deepseek" => (
+            "deepseek",
+            "",
+            MODEL_V41_FLASH,
+            arbitrate_deepseek::DEFAULT_BASE_URL,
+        ),
         "anthropic" => (
+            "anthropic",
             "Anthropic",
             "claude-sonnet-4-20250514",
             arbitrate_llm::DEFAULT_ANTHROPIC_BASE_URL,
         ),
         "openai" => (
+            "openai",
             "OpenAI",
             "gpt-4o",
             "https://api.openai.com/v1/chat/completions",
         ),
         "gemini" => (
+            "gemini",
             "Gemini",
             "gemini-2.0-flash",
             arbitrate_llm::DEFAULT_GEMINI_BASE_URL,
         ),
-        "glm" => ("GLM", MODEL_GLM_53, GLM),
-        "opencode" => ("OpenCode", MODEL_OPENCODE_V41_FLASH, OPENCODE),
+        "glm" => ("glm", "GLM", MODEL_GLM_53, GLM),
+        "opencode" => ("opencode", "OpenCode", MODEL_OPENCODE_V41_FLASH, OPENCODE),
         "compatible" => {
             if flags.base_url.is_empty() {
                 return Err("--base-url is required for --provider=compatible".into());
             }
-            (flags.provider_name.as_str(), "", flags.base_url.as_str())
+            (
+                "compatible",
+                flags.provider_name.as_str(),
+                "",
+                flags.base_url.as_str(),
+            )
         }
         _ => {
             return Err(format!(
@@ -83,24 +97,24 @@ fn resolve_named<'a>(
             ));
         }
     };
-    let key = if name == "compatible" {
+    let key = if canonical == "compatible" {
         ["OPENAI_API_KEY", "DEEPSEEK_API_KEY"]
             .into_iter()
             .filter_map(env)
             .find(|k| !k.is_empty())
             .unwrap_or_else(|| key_for(label))
     } else {
-        key_for(name)
+        key_for(canonical)
     };
-    if name != "compatible" && key.is_empty() {
+    if canonical != "compatible" && key.is_empty() {
         let brand = if label.is_empty() { "DeepSeek" } else { label };
         return Err(format!(
             "no {brand} API key — set {} or run arbitrate once to use the setup wizard",
-            config::env_var_for(name).unwrap()
+            config::env_var_for(canonical).unwrap()
         ));
     }
-    let url = if matches!(name, "glm" | "opencode") {
-        let configured = config::base_url_for_with(cfg, name, env);
+    let url = if matches!(canonical, "glm" | "opencode") {
+        let configured = config::base_url_for_with(cfg, canonical, env);
         [configured.as_str(), flags.base_url.as_str(), default]
             .into_iter()
             .find(|s| !s.is_empty())
@@ -110,7 +124,7 @@ fn resolve_named<'a>(
         default.to_owned()
     };
     Ok(Route {
-        name,
+        name: canonical,
         key,
         url,
         model,
@@ -206,6 +220,7 @@ fn build_route(route: Route<'_>, endpoint: Option<Url>) -> Result<BuiltProvider,
         }
     };
     Ok(BuiltProvider {
+        name,
         lane,
         label: label.into(),
         model,

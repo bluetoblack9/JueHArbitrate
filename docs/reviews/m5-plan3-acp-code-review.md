@@ -1,0 +1,53 @@
+# Code Review Status
+
+- **状态**：已通过（正式评审与独立全量复评均已通过）
+- **目标计划及冻结基线**：[docs/superpowers/plans/2026-12-30-m5-plan3-acp.md](../superpowers/plans/2026-12-30-m5-plan3-acp.md)，正文第 1–246 行冻结基线 SHA-256 为 `612b8e2a724f90eff53cf9b32c4e17bd42f0a6ff918855f775e13cd8f0741289`（评审入口门禁核验一致：`matches_frozen: True`）。
+- **实施前基线及当前代码基线**：
+  - 实施前基线（本地 `HEAD`）：`38a542aab78c138c754602d570de5d39cff09506`（`feat/m5-plan3-acp` 基于 `main @ 38a542a` 创建）。
+  - 正式评审起点代码基线（全部 18 个改动/新增代码与测试文件按路径顺序拼接的内容 SHA-256）：`6f9c20a031255083d72473902ec21677cfed97de5429ec895ab49a389c3079f4`。
+  - 正式评审通过基线（亦为独立全量复评起点）：`55c0bafee0d473d54b16d5c7588f77b43a013ddee7993170e7afff1a464932e6`。
+  - 最终交付代码基线（独立全量复评第 3 轮修复 `IR-P1-1` 后）：`837d394ee86d934dc724b3a0b61ddf628ce1ceace419c56b5c751acb15c58c1d`（覆盖 8 个已修改 tracked 文件：`crates/arbitrate-surfaces/src/lib.rs`、`crates/arbitrate-agent/src/session.rs`、`src/cli/{provider,vision,mod,headless,help}.rs`、`tests/cli_scaffold.rs` 与 10 个未跟踪代码/测试文件：`crates/arbitrate-surfaces/src/acp/{mod,headless,session,server}.rs`、`crates/arbitrate-surfaces/tests/{acp_headless,acp_session,acp_server}.rs`、`crates/arbitrate-agent/tests/session_lane.rs`、`src/cli/acp.rs`、`tests/cli_acp.rs`；本评审记录与计划文档不纳入代码基线）。
+- **本次阶段**：正式评审 + 独立全量复评
+- **轮次**：
+  - 正式评审（完整评审 2/3）：第 1 轮由 3 名只读审计员并行覆盖 T1–T3 / T4–T5 / T6 与红线（主评同步逐行核对本地 Seek 锁定提交 `cb27b90d` 源码），检出并集中修复 3 项 P1（`F-P1-1`、`F-P1-2`、`F-P1-3`）及 5 项低成本 P2 补强；第 2 轮独立复核员全维度复核全部修复与 5 维度，确认 0 新增 P0/P1，进入「正式评审通过（待独立复评）」。
+  - 独立全量复评（完整评审 3/3，起点基线 `55c0bafe...`）：第 1 轮由未参与正式评审的 2 名独立只读评审员并行核查全量实现与测试（均判定 0 P0/P1）；第 2 轮由独立复核员跨维度交叉复核（0 P0/P1）；在同步执行的最终 T7 全量验证中捕获并归档 1 项并行测试 `cwd` 竞态 P1（`IR-P1-1`），集中修复后由第 3 轮定向复核员核实零回归并补齐 `arbitrate --lib --tests` 最终门禁全绿。
+- **完整评审覆盖及复核**：已完成（正式评审 2 轮 + 未参与正式评审的独立全量复评 3 轮全部闭环）。
+- **任务与验收覆盖**：
+  - 本地 Seek 锁定提交 `cb27b90d2979f5f840526100b28ade586d034df9`（`/Users/finalSee/workspace/openC/seek`，仅静态只读对照）→ 冻结计划 T1–T7 及 §3 全部 36 项上游单测（`headless_test.go` 3、`session_test.go` 3、`server_test.go` 13、`cmd/seek/acp_test.go` 17，并追溯 `cmd/seek/main_test.go` `TestCronAutoTickEnabled` / `TestACPMenu_OpenCodeCatalogue`）+ 4 项 M5/Rust 强化契约 → Rust 全部落实并逐项回写覆盖记录于 [2026-12-30-m5-plan3-acp.md §3](../superpowers/plans/2026-12-30-m5-plan3-acp.md#3-行为覆盖记录)。
+  - 偏差依据：`acp_tool_title` 对超 80 字节非 ASCII 文本按 UTF-8 字符边界安全截断（消除 Go 字节切片潜在乱码/Rust panic，ASCII 行为逐字节一致）；`M5-R08` 延迟 `SessionRuntime` 构建至 `session/new`（防止非项目启动目录状态泄漏）。
+  - 延后归属：真实 Zed 编辑器客户端人工联调归 [M5 Plan 8](../plans/m5-surfaces.md#m56-阶段验收plan-8--wave-3-串行收口)；ACP `session/request_permission` 交互审批等 M6 后协议演进留置 [docs/deferred.md](../deferred.md)。
+- **重写边界**：
+  - 零 Go 依赖：全改动范围与依赖图无 Go 源码、模块、编译产物、工具链或子进程调用；本地全部构建与测试均在纯 Rust / Cargo 环境下独立完成。
+  - 旧数据隔离：零发现、读取、回退或兼容 `~/.seek` / `.seek`；仅使用 `~/.arbitrate`（含 `SEEK_HOME` / `SEEK_SESSIONS_DIR` 显式覆盖）与项目 `.arbitrate`，保留协议线字段名及 `SEEK_ACP_*` 环境变量契约；产品日志与帮助统一使用 `arbitrate`。
+  - 资产与并行边界守恒：`Cargo.toml`、`Cargo.lock`、`crates/arbitrate-surfaces/Cargo.toml`、`assets/{webfrontend.html,LICENSE,NOTICE}`、`tests/fixtures/*`、`crates/arbitrate-surfaces/src/{rpc,controlplane,sessionexport}/`、`src/cli/subcommands/` 均零改动；`crates/arbitrate-surfaces/tests/` 零引入 `tempfile`；`tests/dependency_graph.rs`（10/10）与 `tests/assets.rs`（5/5）通过。
+  - CLI 契约：分发优先级严格保持 `-dream > autopilot > -benchmark > -rpc > acp > goal > print/TUI`；`src/cli/help.rs` 仅移除 `acp` 行 `(planned)`；ACP 车道屏蔽 TUI、首次向导、Windows PATH 提示与启动 cron auto-tick；stdout 仅输出 JSON-RPC 2.0 帧，所有诊断与警告定向 stderr。
+- **已解决 P0/P1**：
+  - `F-P1-1`（正式评审第 1 轮）：`run_io` 内 `lane_for` 调用 `config::load_from` 在磁盘无 `config.json` 时返回 `Ok(Config::default())` 而静默丢弃传入的内存 `cfg`，导致 `session/set_config_option` 无法切到已宣告的提供商。修复于 [src/cli/acp.rs](../../src/cli/acp.rs)（`lane_for` 直接复用 `&cfg_owned` + `host.endpoint`），并在 [tests/cli_acp.rs](../../tests/cli_acp.rs) 补充无 `config.json` 内存 `Config` 换道回归；验证通过。
+  - `F-P1-2`（正式评审第 1 轮）：`preload_resume` 与 `start_acp_runtime` 硬编码 `Store::at(paths.sessions())`，忽略 `SEEK_SESSIONS_DIR` 覆盖（偏离 [docs/m2-state-schema.md](../m2-state-schema.md) 与冻结计划 T5 `Store::resolve()`）。修复于 [src/cli/headless.rs](../../src/cli/headless.rs)（新增 `resolve_acp_store` 统一识别非空 `ENV_SESSIONS_DIR`），并在 [tests/cli_acp.rs](../../tests/cli_acp.rs) 补充子进程 `SEEK_SESSIONS_DIR` 新建与 `-resume` 端到端回归；验证通过。
+  - `F-P1-3`（正式评审第 1 轮）：`seek_acp_yolo_mounts_command_guard_on_both_parent_and_subagent_bash` 绕过生产 `start_acp_runtime` 且未验本地命令放行与 `loaded.yolo == false`，且非 ACP `-p` 隔离用例提前死于缺 key 未验运行期 `SEEK_ACP_YOLO=1` 隔离。修复于 [src/cli/headless.rs](../../src/cli/headless.rs)（公开 `start_acp_runtime`/`PendingResume`/`Warnings`）与 [tests/cli_acp.rs](../../tests/cli_acp.rs)（改走生产 `start_acp_runtime(..., acp_yolo = true, ...)` + 本地 `echo acp-local-ok` 放行 + `loaded.yolo == false` + `-provider=glm -no-save -p` 在 `SEEK_ACP_YOLO=1` 下 `bash` 返回 `tool error: permission denied:` 且哨兵文件未创建）；验证通过。
+  - `IR-P1-1`（独立全量复评 T7 实测暴露）：`src/cli/acp.rs::tests` 中跨目录 `set_current_dir` 与同进程并行的 `cli::tui_review::tests` 争用进程 `cwd`，导致后者调用 `rustc` 偶发 `Current directory is invalid: No such file or directory`。修复于 [src/cli/acp.rs](../../src/cli/acp.rs)（单元测试全程以空 `cwd` 保持既有稳定进程目录，移除 `CWD_LOCK`）与 [tests/cli_acp.rs](../../tests/cli_acp.rs)（将跨目录重锚与二次 `session/new` 失败清态断言迁至独立集成测试进程 `acp_run_io_failed_second_new_session_clears_active_and_restores_cwd`）；经独立第 3 轮定向复核与 `cargo test --package arbitrate --locked --lib --tests -- -q`（366 passed / 0 failed）验证闭环。
+- **未解决 P0/P1**：无。
+- **延后 P2**：
+  - `R2-P2-1` / `R2-P2-2`：进程内测试（`tests/cli_acp.rs::acp_run_io_*`、`seek_acp_yolo_*`）若在手动预设了 `SEEK_SESSIONS_DIR`/`SEEK_ACP_YOLO`/provider key 的宿主 shell 中运行可能受进程环境变量干扰（所有子进程 E2E 与脚手架测试均已用 `isolated_command` 彻底隔离，标准本地开发与三平台 CI 不受影响，延后至后续 `Host` 显式注入改造）。
+  - `IR-P2-1`：不可写 `SEEK_ACP_LOG` 路径静默降级及 `ChannelReader` 小缓冲分片目前由静态审查与正常管道 E2E 覆盖，缺少单独故障注入单测（实现极简自明，不影响正确性）。
+  - `IR-P2-2`：`tests/cli_acp.rs` 与 `crates/arbitrate-surfaces/tests/acp_session.rs` 中异步测试跨 `.await` 持有 `CWD_LOCK`（各 `#[tokio::test]` 独立 `current_thread` OS 线程运行且不触发 `--workspace --locked -- -D warnings`，无死锁风险；`src/cli/acp.rs` 中已随 `IR-P1-1` 一并移除）。
+- **本次未完成改动与清理情况（如适用）**：无（全部变更已验证有效且无临时调试残留）。
+- **验证结果**（执行平台：macOS arm64 / `rustc 1.90.0 (1159e78c4 2025-09-14)`，工具链固定于 `rust-toolchain.toml`）：
+  - `cargo fmt --check --all`：通过（exit 0，最终基线 `837d394e...`，`task-1318`）。
+  - `cargo clippy --workspace --locked -- -D warnings`：通过（exit 0，0 warning，最终基线 `837d394e...`，`task-1318`）。
+  - `cargo test -p arbitrate-surfaces --locked -- -q`：通过（40 passed / 0 failed / 0 ignored：`acp_headless` 3、`acp_server` 14、`acp_session` 5、`contracts` 7、`sessionexport` 11；基线 `55c0bafe...`，`task-1284`；`IR-P1-1` 未触及 `arbitrate-surfaces` 源码/测试/依赖，输入完全一致故按 §7.1 复用有效）。
+  - `cargo test -p arbitrate-surfaces --locked --all-features -- -q`：通过（40 passed / 0 failed / 0 ignored；基线 `55c0bafe...`，`task-1284`；同上输入完全一致复用有效）。
+  - `cargo test -p arbitrate-agent --locked -- -q`：通过（252 passed / 0 failed / 0 ignored，全部 29 个测试目标含 `session_lane` 2/2、`session_runtime` 37/37、`fileroute` 7/7、`subagent` 24/24 等；基线 `55c0bafe...`，`task-1303`；`IR-P1-1` 未触及 `arbitrate-agent` 源码/测试/依赖，输入完全一致复用有效）。
+  - `cargo test --package arbitrate --locked --lib --tests -- -q`：通过（366 passed / 0 failed / 5 ignored；其中 `--lib` 95 passed / 2 ignored 含 `cli::acp::tests` 2/2、`cli::vision` 4/4、`cli::tui_review::tests` 全绿；集成测试含 `cli_acp` 9/9、`cli_scaffold` 12/12、`cli_contract` 9/9、`cli_pathprompt` 8/8、`dependency_graph` 10/10、`assets` 5/5 等全绿；5 项忽略均为既有显式 `#[ignore]` 基准/释放验证用例；最终基线 `837d394e...`，`task-1318`）。
+  - `git diff --check`：通过（exit 0，零空白/换行格式问题）。
+  - 异常与监控记录（按 §7.4）：
+    - 正式评审第 1 轮 `task-1199` 中沙箱内 `clippy-driver` 0% CPU 挂起超 5 分钟，终止清理后切出沙箱重跑（`task-1217`/`task-1318`）通过。
+    - 独立复评期间 `task-1251` 中 `arbitrate_surfaces`（0 用例）在宿主机 macOS `syspolicyd`（PID 473，25% CPU）排队校验 Mach-O 阶段停留于 `_dyld_start + 0` 超过 11 分钟，按 §7.4 清理并拆分门禁重跑 `task-1284`（40/40 通过）。
+    - `task-1303` 中 `arbitrate-agent` 全量（252/252）通过，随后在 `arbitrate --lib` 暴露真实并行竞态缺陷 `IR-P1-1`（`cli::tui_review::tests::github_auth_probe_only_runs_auth_and_degrades_on_failure` 失败），修复后经 `task-1318` 完整重跑 `arbitrate --lib --tests`（366/366）通过。
+- **结论**：
+  - **正式评审**：通过（2/3 轮，3 项 P1 全部闭环修复）。
+  - **独立全量复评**：通过（3/3 轮，暴露并闭环修复 1 项并行测试竞态 P1 `IR-P1-1`）。
+  - **本地代码评审总结果**：**已通过**（满足 `docs/workflows/code-review.md` V1.4 第 8 节全部统一验收门禁）。
+  - **三平台 CI**：待执行（待用户授权提交并推送实现分支 `feat/m5-plan3-acp` 后核对 Linux / macOS / Windows 原生 CI）。
+  - **PR 集成与合并**：待执行（三平台 CI 全绿、归档 `docs/archive/m5-plan3-acp/README.md` 与回写 `docs/MIGRATION.md` 后发 PR 合并）。
+  - **阶段签收与手测**：待执行（真实 Zed 客户端手测与 M5 阶段总收口归 M5 Plan 8）。

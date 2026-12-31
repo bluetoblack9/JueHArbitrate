@@ -1,5 +1,6 @@
 //! CLI entry points.
 
+pub mod acp;
 pub mod args;
 mod catalog;
 mod cron_host;
@@ -113,7 +114,7 @@ enum FlagRoute {
     Run,
 }
 
-fn is_acp_lane(flags: &Flags) -> bool {
+pub(super) fn is_acp_lane(flags: &Flags) -> bool {
     flags.positional.first().is_some_and(|arg| arg == "acp")
 }
 
@@ -133,9 +134,9 @@ fn flag_route(flags: &Flags) -> FlagRoute {
         FlagRoute::Stub("-benchmark")
     } else if flags.rpc {
         FlagRoute::Stub("-rpc")
-    } else if is_acp_lane(flags) {
-        FlagRoute::Stub("acp")
     } else {
+        // Includes `arbitrate acp` (classified headless via `uses_headless`),
+        // `goal`, `-p`, and interactive TUI runs.
         FlagRoute::Run
     }
 }

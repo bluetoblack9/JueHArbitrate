@@ -921,6 +921,39 @@ impl SessionRuntime {
         &self.policy
     }
 
+    /// Switches the active provider lane and model while idle, refreshing the
+    /// document router and send-time file resolver so DeepSeek uploads, cost
+    /// tracking (`TrackerCostSink`), `--no-save` isolation, and the injected
+    /// clock remain aligned with the new lane.
+    pub fn set_lane_with_assets(
+        &mut self,
+        lane: Lane,
+        model: &str,
+        paths: &Paths,
+    ) -> Result<(), String> {
+        self.agent.set_lane(lane, model)?;
+        let uploader = match &self.agent.cfg.lane {
+            Lane::DeepSeek(client) => Some(client.clone() as Arc<dyn FileUploader>),
+            Lane::Provider(_) => None,
+        };
+        let cost = Arc::new(TrackerCostSink(self.tracker.clone()));
+        self.router = Router::new(
+            self.cwd.clone(),
+            self.is_saving().then_some(paths),
+            uploader.clone(),
+            Some(cost),
+        );
+        let dir = paths.project_assets(&self.cwd);
+        self.agent.cfg.file_resolver = Some(Arc::new(OwnedFileResolver::new(
+            Some(Arc::new(move |name| {
+                assets::load_doc_bytes(&dir, name).map_err(|e| e.to_string())
+            })),
+            uploader,
+            Some(self.ledger.clock.clone()),
+        )));
+        Ok(())
+    }
+
     pub fn store(&self) -> Option<&Store> {
         self.store.as_ref()
     }

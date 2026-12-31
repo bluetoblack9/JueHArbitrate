@@ -77,7 +77,6 @@ fn cron_is_available_in_root_help() {
 
 #[test]
 fn positional_and_flag_stubs_exit_before_provider_lookup() {
-    assert_stub(&["acp", "-version"], "acp");
     for (arg, label) in [
         ("-rpc", "-rpc"),
         ("-benchmark=sample", "-benchmark"),
@@ -85,6 +84,28 @@ fn positional_and_flag_stubs_exit_before_provider_lookup() {
     ] {
         assert_stub(&[arg], label);
     }
+
+    // Trailing flags after the `acp` positional verb (such as `-version`) are
+    // ignored: `arbitrate acp -version` enters the real ACP lane (failing on
+    // missing provider key under a clean env rather than printing version or stub).
+    let root = TempRoot::new("cli-acp-trailing-version");
+    let out = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+        .env("SEEK_HOME", root.path.join("home"))
+        .current_dir(&root.path)
+        .args(["acp", "-version"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("no DeepSeek API key"),
+        "expected provider error from real ACP lane; stderr={stderr:?}"
+    );
+    assert!(
+        !stderr.contains("not yet implemented"),
+        "acp must no longer hit stub; stderr={stderr:?}"
+    );
 }
 
 #[test]
@@ -242,6 +263,25 @@ fn top_level_help_lists_agents_as_available() {
 }
 
 #[test]
+fn top_level_help_lists_acp_as_available() {
+    let output = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    let acp_line = help
+        .lines()
+        .find(|line| line.trim_start().starts_with("acp "))
+        .expect("acp line in --help");
+    assert_eq!(
+        acp_line,
+        "  acp          run the Agent Client Protocol over stdio"
+    );
+    assert!(!acp_line.contains("(planned)"));
+}
+
+#[test]
 fn m5_lane_and_flag_dispatch_priority_matches_upstream() {
     for (args, expected_stub) in [
         (&["-dream", "-rpc"][..], "-dream"),
@@ -250,10 +290,29 @@ fn m5_lane_and_flag_dispatch_priority_matches_upstream() {
         (&["-benchmark=sample", "goal"][..], "-benchmark"),
         (&["-rpc", "acp"][..], "-rpc"),
         (&["-rpc", "goal"][..], "-rpc"),
-        (&["-provider=deepseek", "acp"][..], "acp"),
     ] {
         assert_stub(args, expected_stub);
     }
+
+    // Preceding top-level flag + `acp` enters the real ACP lane (not a stub).
+    let acp_root = TempRoot::new("cli-provider-acp");
+    let acp_out = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+        .env("SEEK_HOME", acp_root.path.join("home"))
+        .current_dir(&acp_root.path)
+        .args(["-provider=deepseek", "acp"])
+        .output()
+        .unwrap();
+    assert_eq!(acp_out.status.code(), Some(1));
+    assert!(acp_out.stdout.is_empty());
+    let acp_stderr = String::from_utf8(acp_out.stderr).unwrap();
+    assert!(
+        acp_stderr.contains("no DeepSeek API key"),
+        "expected provider error from real ACP lane; stderr={acp_stderr:?}"
+    );
+    assert!(
+        !acp_stderr.contains("not yet implemented"),
+        "acp must no longer hit stub; stderr={acp_stderr:?}"
+    );
 
     // autopilot wins over -benchmark (enters autopilot validation rather than -benchmark stub).
     let root = TempRoot::new("cli-autopilot-over-benchmark");
