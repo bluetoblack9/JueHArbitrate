@@ -692,3 +692,25 @@ command = 'two'
         loaded.diagnostics
     );
 }
+
+#[test]
+fn audit_browse_skips_corrupt_rows_but_rejects_unsupported_schema() {
+    let data = Directory::new();
+    let paths = Paths::from_root(data.path());
+    let log = AuditLog::with_clock(&paths, || 100);
+    let row = r#"{"schema_version":1,"ts":2,"session_id":"sid","event":"pre_tool","hook":"gate","exit_code":0,"denied":false,"duration_ms":1}"#;
+    fs::write(paths.hooks_audit_log(), format!("{row}\n\n{{\n{row}")).unwrap();
+
+    let mut ts = Vec::new();
+    log.browse(|row| ts.push(row.ts)).unwrap();
+    assert_eq!(ts, [2, 2]);
+    assert!(log.read().is_err());
+
+    for invalid in [r#"{"schema_version":2}"#, r#"{"ts":2}"#] {
+        fs::write(paths.hooks_audit_log(), format!("{row}\n{invalid}")).unwrap();
+        assert_eq!(
+            log.browse(|_| {}).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+}

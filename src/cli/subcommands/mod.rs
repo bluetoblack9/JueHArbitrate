@@ -4,6 +4,7 @@ mod agents;
 mod checkpoint;
 mod cron;
 mod hooks;
+mod keys;
 mod memory;
 mod session;
 mod skill;
@@ -42,6 +43,11 @@ pub(crate) async fn run_with_cron_options(
     options: Option<TickOptions>,
 ) -> i32 {
     let outcome = match verb {
+        "keys" => keys::run(
+            args,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr().lock(),
+        ),
         "agents" => {
             let args = args.to_vec();
             SubcommandExit::from_result(

@@ -1167,3 +1167,26 @@ fn observe_stats_add_atomically_across_handles_and_preserve_invalid_files() {
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
+
+#[test]
+fn browse_skips_corrupt_and_recovery_required_projects() {
+    let fixture = Fixture::new();
+    let good = fixture.open(10).unwrap();
+    let root = fixture.paths.projects();
+    let bad = root.join("aaaaaaaaaaaaaaaa").join("memory");
+    let recovering = root.join("bbbbbbbbbbbbbbbb").join("memory");
+    fs::create_dir_all(&bad).unwrap();
+    fs::create_dir_all(&recovering).unwrap();
+    fs::write(bad.join(MANIFEST), br#"{"schema_version":2}"#).unwrap();
+    fs::write(recovering.join(INTENT), b"pending").unwrap();
+
+    let browsed = ProjectMemory::browse_projects(&fixture.paths).unwrap();
+    assert_eq!(
+        browsed.iter().map(ProjectMemory::id).collect::<Vec<_>>(),
+        [good.id()]
+    );
+    assert!(ProjectMemory::list_projects(&fixture.paths).is_err());
+    assert_eq!(fs::read(recovering.join(INTENT)).unwrap(), b"pending");
+    assert!(!recovering.join(WRITE_LOCK).exists());
+    assert!(!bad.join(WRITE_LOCK).exists());
+}

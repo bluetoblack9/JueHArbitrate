@@ -42,6 +42,14 @@ pub struct Turn {
     pub tool_calls: usize,
 }
 pub trait TurnSink: Send + Sync {
+    /// Reject a known session conflict before tools can create side effects.
+    fn check_tool_dispatch(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Some transports treat a truncated answer as an uncommitted request.
+    fn skip_truncated(&self) -> bool {
+        false
+    }
     fn goal_active(&self) -> bool {
         false
     }
@@ -688,8 +696,26 @@ impl Run {
             .await;
             if turn.finish == "length" {
                 self.send(Event::ErrorEvent{err:format!("agent: response truncated (finish_reason=length, max_tokens={}) — use /compact to free context or ask me to continue",self.cfg.token_limit())}).await;
+                if self
+                    .cfg
+                    .sink
+                    .as_ref()
+                    .is_some_and(|sink| sink.skip_truncated())
+                {
+                    // Keep the partial answer in context until a later successful commit.
+                    stop.finish = turn.finish;
+                    break;
+                }
             }
             if count > 0 {
+                if let Some(sink) = &self.cfg.sink
+                    && let Err(error) = sink.check_tool_dispatch()
+                {
+                    self.shared
+                        .commit_failed
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    return Err(error);
+                }
                 self.dispatch(&turn.message.tool_calls).await;
             }
             let (messages, next_committed) = {

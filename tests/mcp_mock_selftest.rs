@@ -6,6 +6,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// Includes launching a fresh mcp-mock binary. Stall tests set their own deadline.
+const PEER_BUDGET: Duration = Duration::from_secs(60);
+
 struct OwnedChild {
     child: Child,
     reaped: bool,
@@ -143,7 +146,7 @@ where
 fn scripted_initialize_and_tools_list() {
     run_peer(
         &support::load_fixture("mcp-script.json"),
-        Duration::from_secs(5),
+        PEER_BUDGET,
         |io| {
             io.send(
                 serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{}}),
@@ -164,7 +167,7 @@ fn scripted_initialize_and_tools_list() {
 
 #[test]
 fn unmatched_request_returns_method_not_found() {
-    run_peer("[]", Duration::from_secs(5), |io| {
+    run_peer("[]", PEER_BUDGET, |io| {
         io.send(serde_json::json!({"jsonrpc":"2.0", "id":7, "method":"missing"}))?;
         let v = io.recv()?;
         assert_eq!(v["id"], 7);
@@ -209,7 +212,7 @@ fn scripted_tools_call_dispatches_by_tool_name() {
     ])
     .to_string();
 
-    run_peer(&script, Duration::from_secs(5), |io| {
+    run_peer(&script, PEER_BUDGET, |io| {
         io.send(serde_json::json!({
             "jsonrpc": "2.0",
             "id": 10,
@@ -251,7 +254,7 @@ fn reordered_tools_list_scripts_preserve_script_order() {
         (script_ab, ["alpha", "beta"]),
         (script_ba, ["beta", "alpha"]),
     ] {
-        run_peer(&script, Duration::from_secs(5), move |io| {
+        run_peer(&script, PEER_BUDGET, move |io| {
             io.send(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))?;
             let resp = io.recv()?;
             let names: Vec<&str> = resp["result"]["tools"]
@@ -275,7 +278,7 @@ fn malformed_json_returns_parse_error_and_keeps_peer_alive() {
     }])
     .to_string();
 
-    run_peer(&script, Duration::from_secs(5), |io| {
+    run_peer(&script, PEER_BUDGET, |io| {
         writeln!(io.input, "{{not-valid-json").map_err(|e| e.to_string())?;
         let err = io.recv()?;
         assert!(err["id"].is_null());

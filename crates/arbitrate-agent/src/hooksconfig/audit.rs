@@ -13,6 +13,7 @@ use super::Event;
 use super::private::{ensure_parent, open_private};
 
 const VERSION: u32 = 1;
+const BROWSE_LINE_LIMIT: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
@@ -96,13 +97,9 @@ impl AuditLog {
     }
 
     pub fn read(&self) -> io::Result<Vec<AuditRow>> {
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(err),
+        let Some(mut reader) = self.open_reader()? else {
+            return Ok(Vec::new());
         };
-        file.lock_shared()?;
-        let mut reader = BufReader::new(file);
         let mut bytes = Vec::new();
         let mut rows = Vec::new();
         while reader.read_until(b'\n', &mut bytes)? != 0 {
@@ -124,6 +121,45 @@ impl AuditLog {
             bytes.clear();
         }
         Ok(rows)
+    }
+
+    /// Visits browsable rows in file order with the shared audit file lock held.
+    /// Corrupt or partial rows are skipped. Invalid schema versions and
+    /// overlong lines fail the scan.
+    pub fn browse(&self, mut visit: impl FnMut(AuditRow)) -> io::Result<()> {
+        let Some(mut reader) = self.open_reader()? else {
+            return Ok(());
+        };
+        let mut bytes = Vec::new();
+        let mut number = 0;
+        while reader
+            .by_ref()
+            .take(BROWSE_LINE_LIMIT as u64)
+            .read_until(b'\n', &mut bytes)?
+            != 0
+        {
+            number += 1;
+            if bytes.len() == BROWSE_LINE_LIMIT && bytes.last() != Some(&b'\n') {
+                return Err(invalid_audit(format!(
+                    "audit line {number}: exceeds {BROWSE_LINE_LIMIT}-byte scanner buffer"
+                )));
+            }
+            if let Some(row) = browse_row(&bytes, number)? {
+                visit(row);
+            }
+            bytes.clear();
+        }
+        Ok(())
+    }
+
+    fn open_reader(&self) -> io::Result<Option<BufReader<File>>> {
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        file.lock_shared()?;
+        Ok(Some(BufReader::new(file)))
     }
 
     pub fn query(&self, query: AuditQuery<'_>) -> io::Result<Vec<AuditRow>> {
@@ -160,6 +196,32 @@ impl AuditLog {
             .into_iter()
             .map(|(hook, (duration, count))| (hook, duration as f64 / count as f64))
             .collect())
+    }
+}
+
+fn browse_row(bytes: &[u8], number: usize) -> io::Result<Option<AuditRow>> {
+    match serde_json::from_slice::<AuditRow>(bytes) {
+        Ok(row) if row.schema_version == VERSION => Ok(Some(row)),
+        Ok(row) => Err(invalid_audit(format!(
+            "audit line {number}: unsupported version {}",
+            row.schema_version
+        ))),
+        Err(_) => {
+            // Check the schema independently of required payload fields. A
+            // recognized row with a damaged payload may still be skipped.
+            if let Ok(fields) =
+                serde_json::from_slice::<BTreeMap<String, Box<serde_json::value::RawValue>>>(bytes)
+                && fields
+                    .get("schema_version")
+                    .and_then(|raw| serde_json::from_str::<u32>(raw.get()).ok())
+                    != Some(VERSION)
+            {
+                return Err(invalid_audit(format!(
+                    "audit line {number}: missing or unsupported schema_version"
+                )));
+            }
+            Ok(None)
+        }
     }
 }
 

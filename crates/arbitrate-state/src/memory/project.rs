@@ -91,6 +91,18 @@ impl ProjectMemory {
     }
 
     pub fn list_projects(paths: &Paths) -> Result<Vec<Self>, MemoryError> {
+        Self::enumerate_projects(paths, false)
+    }
+
+    /// Lists readable projects, skipping damaged or unavailable project data.
+    pub fn browse_projects(paths: &Paths) -> Result<Vec<Self>, MemoryError> {
+        Self::enumerate_projects(paths, true)
+    }
+
+    fn enumerate_projects(
+        paths: &Paths,
+        skip_bad_projects: bool,
+    ) -> Result<Vec<Self>, MemoryError> {
         let root = paths.projects();
         let dirs = match fs::read_dir(&root) {
             Ok(dirs) => dirs,
@@ -107,13 +119,21 @@ impl ProjectMemory {
                 continue;
             }
             let entry_path = entry.path();
-            let file_type = entry
+            let project = entry
                 .file_type()
-                .map_err(|source| MemoryError::io(&entry_path, source))?;
-            if file_type.is_dir()
-                && let Some(project) = Self::read_project(id, entry_path.join("memory"))?
-            {
-                projects.push(project);
+                .map_err(|source| MemoryError::io(&entry_path, source))
+                .and_then(|file_type| {
+                    if file_type.is_dir() {
+                        Self::read_project(id, entry_path.join("memory"))
+                    } else {
+                        Ok(None)
+                    }
+                });
+            match project {
+                Ok(Some(project)) => projects.push(project),
+                Ok(None) => {}
+                Err(error) if !skip_bad_projects => return Err(error),
+                Err(_) => {}
             }
         }
         projects.sort_unstable_by(|a, b| a.id.cmp(&b.id));

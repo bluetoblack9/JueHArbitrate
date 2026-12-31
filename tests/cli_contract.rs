@@ -1,5 +1,27 @@
 mod support;
 
+#[test]
+fn keys_dispatch_precedes_root_help_and_uses_usage_exit() {
+    let root = support::TempRoot::new("keys-contract");
+    for (args, code) in [
+        (&["keys", "-h"][..], 0),
+        (&["keys"], 2),
+        (&["keys", "list", "--help"], 2),
+        (&["keys", "actions", "-h"], 2),
+        (&["keys", "check", "-h"], 0),
+    ] {
+        let out = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+            .env("SEEK_HOME", root.path.join("missing"))
+            .current_dir(&root.path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        assert_eq!(out.stderr.is_empty(), code == 0);
+        assert_eq!(out.stdout.is_empty(), code != 0);
+    }
+}
+
 const EXPECTED_FLAGS: [&str; 32] = [
     "p",
     "model",
