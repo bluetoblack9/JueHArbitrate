@@ -308,9 +308,11 @@ impl Executor {
     where
         F: FnMut(RunEvent) + Send,
     {
-        let first = self
-            .attempt(cancel, req, !req.session_id.is_empty(), emit.as_deref_mut())
-            .await;
+        // Box each `attempt` future on the heap so debug builds on Windows's 1 MiB
+        // thread stack do not stack-allocate two full copies of `attempt` (plus pipe buffers).
+        let first =
+            Box::pin(self.attempt(cancel, req, !req.session_id.is_empty(), emit.as_deref_mut()))
+                .await;
         match first {
             AttemptResult::Success { reply, session_id } => Ok(ExecResult {
                 reply,
@@ -322,7 +324,7 @@ impl Executor {
             AttemptResult::Retryable(_) => {
                 // Single self-heal rerun as a first turn (drop `-resume`).
                 let context_reset = !req.session_id.is_empty();
-                match self.attempt(cancel, req, false, emit).await {
+                match Box::pin(self.attempt(cancel, req, false, emit)).await {
                     AttemptResult::Success { reply, session_id } => Ok(ExecResult {
                         reply,
                         session_id,

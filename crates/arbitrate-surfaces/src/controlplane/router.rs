@@ -136,7 +136,9 @@ impl Router {
             self.handle_command(cancel, &msg, cmd, rest).await;
             return;
         }
-        self.handle_prompt(cancel, msg).await;
+        // Box the prompt execution branch so `Router::handle` keeps a tiny stack frame
+        // even in unoptimized debug builds on Windows's 1 MiB main thread.
+        Box::pin(self.handle_prompt(cancel, msg)).await;
     }
 
     async fn handle_command(&self, cancel: CancelSignal, msg: &Inbound, cmd: &str, rest: &str) {

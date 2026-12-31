@@ -420,7 +420,15 @@ pub fn run_harness(cases: &[TestCase]) -> ExitCode {
     let mut passed = 0usize;
     let mut failed = 0usize;
     for (name, func) in selected {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(func));
+        let func = *func;
+        // Run each test on a dedicated thread with an 8 MiB stack (matching libtest worker
+        // isolation instead of Windows's 1 MiB default main-thread stack).
+        let res = thread::Builder::new()
+            .name((*name).to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(func)
+            .expect("spawn test thread")
+            .join();
         match res {
             Ok(()) => {
                 passed += 1;
