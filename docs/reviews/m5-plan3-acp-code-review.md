@@ -48,6 +48,6 @@
   - **正式评审**：通过（2/3 轮，3 项 P1 全部闭环修复）。
   - **独立全量复评**：通过（3/3 轮，暴露并闭环修复 1 项并行测试竞态 P1 `IR-P1-1`）。
   - **本地代码评审总结果**：**已通过**（满足 `docs/workflows/code-review.md` V1.4 第 8 节全部统一验收门禁）。
-  - **三平台 CI**：待执行（待用户授权提交并推送实现分支 `feat/m5-plan3-acp` 后核对 Linux / macOS / Windows 原生 CI）。
-  - **PR 集成与合并**：待执行（三平台 CI 全绿、归档 `docs/archive/m5-plan3-acp/README.md` 与回写 `docs/MIGRATION.md` 后发 PR 合并）。
+  - **三平台 CI**：已通过（实现提交 `d0f1b0ef7df877f184b4debf559c0a22e323ce9a`，GitHub Actions Run [`52896962992`](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/52896962992)：Linux Job `163762317458` 6m25s、macOS Job `163762317793` 8m30s、Windows Job `163762317684` 16m17s 均一次通过；已归档于 [docs/archive/m5-plan3-acp/README.md](../archive/m5-plan3-acp/README.md)）。
+  - **PR 集成与合并**：待合并（准备提交归档文档并创建目标为 `main` 的 PR）。
   - **阶段签收与手测**：待执行（真实 Zed 客户端手测与 M5 阶段总收口归 M5 Plan 8）。
