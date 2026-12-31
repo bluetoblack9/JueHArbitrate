@@ -44,4 +44,4 @@
   - 正式评审：**通过（2/3）**；
   - 独立全量复评：**通过（2/3）**；
   - 本地代码评审总结果：**已通过**；
-  - 三平台原生 CI（Linux / macOS / Windows）：待推送后执行；PR 合并与阶段签收：待执行；手测：不适用（本计划无独立 UI/外部服务入口，端到端 Web/Voice 验收归 Plan 6/7/8）。
+  - 三平台原生 CI（Linux / macOS / Windows）：**已通过**（实现 SHA `a7f6604a8539273c8693e3053b119d4ee84588ae`，GitHub Actions Run [`53005742591`](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/53005742591)：Linux `164131698350` 8m11s、macOS `164131695779` 9m00s、Windows `164131697597` 16m44s；含针对首轮 Windows 1 MiB 栈溢出的 `Box::pin` + 8 MiB 测试线程修复提交 `a7f6604`）；PR 合并与阶段签收：待执行；手测：不适用（本计划无独立 UI/外部服务入口，端到端 Web/Voice 验收归 Plan 6/7/8）。
