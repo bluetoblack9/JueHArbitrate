@@ -35,7 +35,7 @@ impl PipeReader {
         };
     }
 
-    pub(crate) async fn consume(self, mut capture: impl FnMut(&[u8])) -> io::Result<()> {
+    pub async fn consume(self, mut capture: impl FnMut(&[u8])) -> io::Result<()> {
         set_nonblock(self.fd.as_raw_fd())?;
         // SAFETY: the exclusively owned FD remains valid while registered.
         let async_fd = unsafe { AsyncFd::register(self.fd) }?;
@@ -137,7 +137,7 @@ impl ProcessTree {
         Self::spawn_with_overrides_guarded(spec, &[], authorize)
     }
 
-    pub(super) fn spawn_with_overrides(
+    pub fn spawn_with_overrides(
         spec: &SpawnSpec,
         env_overrides: &[(String, String)],
     ) -> Result<Self, SpawnError> {

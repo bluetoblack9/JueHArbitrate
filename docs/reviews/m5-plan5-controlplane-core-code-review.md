@@ -1,0 +1,47 @@
+# Code Review Status — M5 Plan 5 (`controlplane` 核心引擎)
+
+- **状态**：已通过（正式评审与独立全量复评均通过，本地验收基线已核实；待三平台 CI、PR 合并与阶段签收）
+- **目标计划及冻结基线**：[docs/superpowers/plans/2026-12-31-m5-plan5-controlplane-core.md](../superpowers/plans/2026-12-31-m5-plan5-controlplane-core.md)（已冻结，正文第 1–376 行基线 SHA-256：`bdf1231a5215816cd4f8a144d746252bdf5e6792069e58ddda1aa3d6b22689de`）
+- **实施前基线及当前代码基线**：
+  - 实施前提交：`HEAD = 58cc119`（`main`，分支 `feat/m5-plan5-controlplane-core`）
+  - 当前未提交改动校验值（16 个修改与新增代码/测试/配置清单文件的 SHA-256 列表再散列，排除本评审记录与计划进度文档）：`2cee265655130b32995d61795fa0d16c7714f3b6b5ff2ac2f2e1cb69b9b21fad`
+  - 涉及文件：修改 `crates/arbitrate-tools/src/bgjob/proc_{unix,windows,other}.rs`、`crates/arbitrate-surfaces/src/controlplane/mod.rs`、`crates/arbitrate-surfaces/Cargo.toml`；新增 `crates/arbitrate-surfaces/src/controlplane/{fake,bindings,executor,router,serve}.rs`、`crates/arbitrate-surfaces/tests/cp_stub/mod.rs`、`crates/arbitrate-surfaces/tests/controlplane_{fake,bindings,executor,router,serve}.rs`。
+- **本次阶段**：独立全量复评
+- **轮次**：
+  - 正式完整评审 **2/3**（第 1 轮由 2 名只读评审者并行检出 0 P0 / 1 P1 `A-P1-1` / 5 P2，修复 `A-P1-1` 并顺手加固 4 项 P2 后重验通过；第 2 轮静态复核全维度 0 P0/P1）；
+  - 独立全量复评 **2/3**（起点基线 `2cee2656...`，第 1 轮由 2 名未参与首评的独立只读评审者全量核查：审计员 1 0 P0/0 P1 + 2 P2；审计员 2 代码与测试 0 P0/0 P1 + 2 P2，检出 1 项验证证据严谨性 P1 `IND2-P1-1`；在最终基线 `2cee2656...` 上完整重跑两条全量 `arbitrate-surfaces` 测试命令全部通过后，第 2 轮复核确认全部闭环且 0 剩余 P0/P1）。
+- **完整评审覆盖及复核**：已完成（正式评审 2 轮与未参与首评的独立全量复评 2 轮均覆盖全部维度）。
+- **任务与验收覆盖**：
+  - 参照锁定上游 Seek `cb27b90d2979f5f840526100b28ade586d034df9` 全部 75 项单测（`frontend_test.go` 4、`bindings_test.go` 14、`executor_test.go` 23、`router_test.go` 25、`serve_test.go` 9）与下游 `speaker.go`/`webfrontend*.go`/`servecli.go` 接口，映射明细与实测结果见计划 §3 行为覆盖记录。
+  - 已批准偏差与延后归属：`DEFAULT_EXEC_MAX_PARALLEL = 4` 对齐上游 `executor.go:34`；`bindings.json` 遵循 `docs/m2-state-schema.md §13` 与 `D09`（`schema_version = 1` + `i64` UTC + 损坏硬报错不覆写）；`TestBindingStore_NilStoreErrors` 由 Rust 非空 `&self` 编译期静态消除；`cp_stub` 孙进程存活哨兵采用纯 `std` OS 独占文件锁 `File::lock`/`try_lock`（零网络、零 `unsafe`、兼容沙箱与三平台）；`WebFrontend` 归 Plan 6，`VoiceFrontend`/`Speaker`/`servecli` 归 Plan 7。
+- **重写边界**：
+  - 零 Go 依赖：全部实现与测试均为纯 Rust（edition 2024 / rustc 1.90.0），无新增依赖（根 `Cargo.toml`、`Cargo.lock` 零改动，`crates/arbitrate-surfaces/Cargo.toml` 仅追加 2 段 `[[test]] harness = false`），`dependency_graph` 10/10 通过；
+  - 零 `unsafe`：`arbitrate-surfaces` 全部源码与测试零 `unsafe`；
+  - 旧数据隔离与品牌规范：`BindingStore::open()` 仅读写 `~/.arbitrate/serve/bindings.json`（含 `SEEK_HOME` 覆盖），隔离测试验证预埋 `~/.seek/serve/bindings.json` 零读取零触碰；执行器默认二进制为 `"arbitrate"`；`assets/*` 与 `src/cli/*` 零改动。
+- **已解决 P0/P1**：
+  - 正式评审已解决：
+    - `A-P1-1`（`crates/arbitrate-surfaces/tests/controlplane_executor.rs:436-525`）：消除 `executor_timeout_kills_tree` 中并发 `wait_sentinels_live`（`try_lock().is_err()`）与 `ex.run` 超时杀进程树的 TOCTOU 竞态，并将超时余量由 `1200ms` 提升至 `2000ms`（对齐冻结计划 T3），拆分 `wait_sentinels_ready` 供超时测试使用、保留 `wait_sentinels_live` 供取消测试使用；同期顺手加固 `A-P2-1`（`cp_stub/mod.rs` `append_line` 单次 `write_all`）、`A-P2-2`（`executor.rs` `LineAccumulator::push_chunk` 增量扫描消除 O(N²)）、`B-P2-2`（`controlplane_serve.rs` 显式等待 `wait_bad` + `wait_good`）与 `B-P2-3`（`controlplane_router.rs` 全链路闭环补充 `/cancel`）。验证：最终基线 `2cee2656...` 全套 `arbitrate-surfaces` 默认与 `--all-features` 测试全通过，第 2 轮静态复核确认闭环。
+  - 独立全量复评已解决：
+    - `IND2-P1-1`（本评审记录验证证据）：消除对修改 `executor.rs` 后的测试记录拼接问题，在最终基线 `2cee2656...` 上完整重跑 `cargo test -p arbitrate-surfaces --locked -- -q` 与 `cargo test -p arbitrate-surfaces --locked --all-features -- -q` 两项 T7 完整门禁命令（全部 8 项库单测 + 12 套集成测试目标全绿）。
+- **未解决 P0/P1**：无。
+- **延后 P2**：
+  - `B-P2-1`：`crates/arbitrate-surfaces/tests/controlplane_router.rs:578` 中 `router_cancel_queued_and_cross_conv_isolation` 在向 `conv1` 派发排队任务后采用 80ms 缓冲再经 `conv2` 的 `/cancel` 切出等待；不影响正确性，延后按需优化。
+  - `IND1-P2-1`：`crates/arbitrate-surfaces/tests/cp_stub/mod.rs:378` 中 `run_harness` 仅跳过了 `--skip=<pat>` 未处理双参数 `--skip <pat>`（CI 与标准命令不使用该形式），延后按需补充。
+  - `IND1-P2-2`：`crates/arbitrate-surfaces/tests/controlplane_executor.rs:789-794` 中 `run_stream_emit_sequence_liveness` 已验证首事件实时早于 400ms 停顿结束到达（`>= 200ms`），未额外重复断言 `tool_start`/`turn_end` 字段值（字段契约已由 `contracts.rs:215-259` 覆盖），延后按需补充。
+  - `IND2-P2-1`：`crates/arbitrate-surfaces/tests/controlplane_router.rs:1433,1449` 全链路测试在 `current_thread` 下先等 `sent().len()` 再推 `/cancel` 确定性安全；未来如改为多线程测试运行时可补等 `spk_log.len()`，延后按需优化。
+  - `IND2-P2-2`：`crates/arbitrate-surfaces/tests/controlplane_router.rs:460` 中 `wait_stub_started` 上限为 5s（上游为 10s），当前实测远低于 1s；延后按 CI 实测按需放宽。
+- **本次未完成改动与清理情况**：不适用（无失败或未验证残留）。
+- **验证结果**（平台：macOS arm64 / rustc 1.90.0，均带 `--locked`，全部对应最终基线 `2cee2656...`）：
+  - `cargo fmt --check --all`：**通过**（最终基线实测）
+  - `cargo clippy --workspace --locked -- -D warnings`：**通过（0 告警）**（最终基线实测）
+  - `cargo clippy -p arbitrate-surfaces --locked --all-features --lib --test contracts --test controlplane_fake --test controlplane_bindings --test controlplane_executor --test controlplane_router --test controlplane_serve -- -D warnings`：**通过（0 告警）**（最终基线实测；注：宽口径 `--all-targets` 仅报出 Plan 3 既有且未被本计划修改的 `tests/acp_headless.rs:83` 与 `tests/acp_session.rs:140,221,258` 的 4 条既有 lint，按 `code-review.md §7.3` 记录基线证据且不触碰 Plan 3 禁碰文件）
+  - `cargo test -p arbitrate-surfaces --locked -- -q`：**通过**（最终基线 `2cee2656...` 完整实测：`--lib` 8/8、`acp_headless` 3/3、`acp_server` 14/14、`acp_session` 5/5、`contracts` 7/7、`controlplane_bindings` 9/9、`controlplane_executor` 24/24、`controlplane_fake` 5/5、`controlplane_router` 28/28、`controlplane_serve` 11/11、`rpc_assets` 19/19、`rpc_stdio` 9/9、`sessionexport` 11/11）
+  - `cargo test -p arbitrate-surfaces --locked --all-features -- -q`：**通过**（最终基线 `2cee2656...` 完整实测：同上全部 8 项库单测 + 12 套集成测试全绿）
+  - `cargo test -p arbitrate-tools --locked -- -q`：**通过**（67 库单测 + 36 套集成测试全绿；`arbitrate-tools` 与其全部依赖自该次通过后输入未变，按 `code-review.md §7.1` 有效复用）
+  - `cargo test --package arbitrate --locked --test dependency_graph -- -q`：**通过（10/10）**（`Cargo.toml`/`Cargo.lock` 依赖图输入未变，按 `code-review.md §7.1` 有效复用）
+  - `git diff --check`：**通过**
+- **结论**：
+  - 正式评审：**通过（2/3）**；
+  - 独立全量复评：**通过（2/3）**；
+  - 本地代码评审总结果：**已通过**；
+  - 三平台原生 CI（Linux / macOS / Windows）：**已通过**（实现 SHA `a7f6604a8539273c8693e3053b119d4ee84588ae`，GitHub Actions Run [`53005742591`](https://github.com/bluetoblack9/JueHArbitrate/actions/runs/53005742591)：Linux `164131698350` 8m11s、macOS `164131695779` 9m00s、Windows `164131697597` 16m44s；含针对首轮 Windows 1 MiB 栈溢出的 `Box::pin` + 8 MiB 测试线程修复提交 `a7f6604`）；PR 合并与阶段签收：待执行；手测：不适用（本计划无独立 UI/外部服务入口，端到端 Web/Voice 验收归 Plan 6/7/8）。
