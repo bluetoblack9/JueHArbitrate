@@ -62,11 +62,196 @@ fn describe(err: impl std::fmt::Display) -> String {
 }
 
 #[derive(Default)]
-struct Warnings(Mutex<Vec<String>>);
+pub struct Warnings(Mutex<Vec<String>>);
+impl Warnings {
+    pub fn drain(&self) -> Vec<String> {
+        self.0.lock().unwrap().drain(..).collect()
+    }
+}
 impl CheckpointSink for Warnings {
     fn warn(&self, msg: &str) {
         self.0.lock().unwrap().push(msg.into())
     }
+}
+
+pub struct PendingResume {
+    pub storage: Storage,
+    pub model: String,
+    pub yolo: bool,
+    pub plan: bool,
+    pub effort: String,
+}
+
+fn resolve_acp_store(paths: &Paths) -> Result<Store, String> {
+    if let Ok(dir) = std::env::var(arbitrate_state::session::ENV_SESSIONS_DIR)
+        && !dir.is_empty()
+    {
+        return Store::at(dir).map_err(describe);
+    }
+    Store::at(paths.sessions()).map_err(describe)
+}
+
+pub(super) fn preload_resume(
+    flags: &Flags,
+    paths: &Paths,
+) -> Result<Option<PendingResume>, String> {
+    let store = resolve_acp_store(paths)?;
+    let id = if !flags.resume.is_empty() {
+        flags.resume.clone()
+    } else if flags.cont {
+        store
+            .latest_id()
+            .map_err(describe)?
+            .ok_or_else(|| format!("continue: no saved sessions in {}", store.dir().display()))?
+    } else {
+        return Ok(None);
+    };
+    let (storage, warnings) =
+        resume::resume(&store, &id, !flags.no_save).map_err(|e| format!("resume {id}: {e}"))?;
+    for warning in warnings {
+        eprintln!("{warning}");
+    }
+    let loaded = match &storage {
+        Storage::Save(w) => w.session(),
+        Storage::Memory(Some(s)) => s,
+        _ => return Err("missing resumed session".into()),
+    };
+    Ok(Some(PendingResume {
+        model: loaded.model.clone(),
+        yolo: loaded.yolo,
+        plan: loaded.plan,
+        effort: loaded.effort.clone(),
+        storage,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_acp_runtime(
+    base_flags: &Flags,
+    paths: &Paths,
+    cfg: &Config,
+    cwd: &Path,
+    lane: Lane,
+    label: String,
+    model: &str,
+    acp_yolo: bool,
+    pending_resume: Option<PendingResume>,
+    host: &Host,
+    cancel: &CancelSignal,
+) -> Result<(arbitrate_agent::session::SessionRuntime, Arc<Warnings>), String> {
+    let mut flags = base_flags.clone();
+    let explicit_plan = base_flags.plan;
+    let (storage, effort) = if let Some(resumed) = pending_resume {
+        flags.yolo |= resumed.yolo;
+        flags.plan |= resumed.plan;
+        (resumed.storage, resumed.effort)
+    } else if flags.no_save {
+        (Storage::Memory(None), String::from("max"))
+    } else {
+        let store = resolve_acp_store(paths)?;
+        let mut session = Session::new(model, &cwd.to_string_lossy(), "", flags.yolo, flags.plan)
+            .map_err(describe)?;
+        session.effort = String::from("max");
+        (Storage::Create { store, session }, String::from("max"))
+    };
+    let mut config = AgentConfig::new(lane, model);
+    config.effort = effort;
+    config.suggest = false;
+    config.max_turns = flags.max_turns;
+    config.max_tokens = flags.max_tokens;
+    config.auto_continue = flags.auto_continue;
+    config.safety_level = cfg.safety_check_level().into();
+    let pref = if flags.yolo || acp_yolo {
+        Preference::Yolo
+    } else {
+        Preference::Deny
+    };
+    let warnings = Arc::new(Warnings::default());
+    let mut builder = SessionBuilder::new(
+        paths,
+        cwd,
+        config,
+        pref,
+        &format_rfc3339_utc(unix_now_secs())[..10],
+    )?;
+    if acp_yolo {
+        builder.persisted_yolo = Some(flags.yolo);
+        builder.bash.command_guard = Some(arbitrate_agent::autopilot::guard::command_guard());
+    }
+    if flags.plan {
+        builder.policy.set_workflow(Workflow::PlanAnalyze);
+    }
+    if let Some(executor) = &host.hook_executor {
+        builder.executor = Arc::clone(executor);
+    }
+    builder.explicit_plan = explicit_plan;
+    if !flags.no_save {
+        builder.routes = provider::subagent_routes(
+            &flags,
+            cfg,
+            &env,
+            &builder.config.lane,
+            host.endpoint.clone(),
+        );
+    }
+    builder.options.whitelist = &flags.tools;
+    // Unconditionally keep builder.approve = None so ACP never steals stdin even in a TTY.
+    builder.approve = None;
+    attach_context(&mut builder, cwd, &flags, cfg);
+    attach_writers(
+        &mut builder,
+        &storage,
+        cwd,
+        flags.keep_checkpoints,
+        label,
+        Arc::clone(&warnings),
+    );
+    builder.on_subagent_diagnostic = Some(Arc::new(|message| eprintln!("{message}")));
+    let runtime = builder
+        .start_detailed(storage, cancel)
+        .await
+        .map_err(|e| e.to_string())?;
+    for message in &runtime.diagnostics {
+        eprintln!("{message}");
+    }
+    if !flags.no_save
+        && let Some(manager) = &runtime.worktrees
+    {
+        for warning in worktree_startup_gc(
+            manager,
+            cancel,
+            host.worktree_gc_timeout.unwrap_or(Duration::from_secs(5)),
+        )
+        .await
+        {
+            eprintln!("{warning}");
+        }
+    }
+    if !cancel.is_cancelled()
+        && !flags.no_save
+        && let Some(subagents) = &runtime.subagents
+    {
+        if let Some(store) = runtime.store() {
+            match subagents.reconcile_orphans(store).await {
+                Ok(outcome) => {
+                    for diag in outcome.diagnostics {
+                        eprintln!("subagent: orphan recover: {diag}");
+                    }
+                }
+                Err(err) => eprintln!("subagent: orphan recover: {err}"),
+            }
+        }
+        match subagents.recover_notices().await {
+            Ok(n) if n > 0 => {
+                eprintln!(
+                    "subagent: {n} background notice(s) from a prior session — delivered on your next message"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => eprintln!("subagent: notice recover: {err}"),
+        }
+    }
+    Ok((runtime, warnings))
 }
 
 pub type Notifier = Arc<
@@ -191,13 +376,23 @@ pub(super) async fn signal_scope<T, F: Future<Output = T>>(
     }
 }
 
-pub async fn run_with(flags: Flags, host: Host, source: &CancelSource) -> i32 {
+pub async fn run_with(mut flags: Flags, host: Host, source: &CancelSource) -> i32 {
     let cancel = &source.signal();
     let tty = host.terminal.unwrap_or_else(|| io::stdin().is_terminal());
     let paths = match Paths::resolve() {
         Ok(p) => p,
         Err(e) => return super::fail(e),
     };
+    if super::is_acp_lane(&flags) {
+        let (env_provider, env_model) =
+            arbitrate_surfaces::acp::headless::provider_model_from_env(env);
+        if flags.provider.is_empty() && !env_provider.is_empty() {
+            flags.provider = env_provider;
+        }
+        if flags.model.is_empty() && !env_model.is_empty() {
+            flags.model = env_model;
+        }
+    }
     let path = paths.root().join(config::FILENAME);
     let mut cfg = config::load_from(&path);
     if !super::uses_headless(&flags, tty) {
@@ -422,6 +617,22 @@ async fn execute(
     host: Host,
 ) -> Result<i32, String> {
     let cancel = &source.signal();
+    if super::is_acp_lane(&flags) {
+        let open_code_rows = built
+            .catalog_key
+            .as_ref()
+            .map(|_| arbitrate_llm::opencatalog::Catalogue::new().rows());
+        return super::acp::run(
+            flags,
+            paths,
+            &cfg,
+            built,
+            open_code_rows.as_deref(),
+            host,
+            cancel,
+        )
+        .await;
+    }
     let interactive = !super::uses_headless(&flags, tty);
     if request.is_none() && flags.prompt.is_empty() && !tty {
         flags.prompt = trust::input(cancel, false).map_err(describe)?

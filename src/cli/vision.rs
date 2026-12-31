@@ -37,6 +37,89 @@ pub fn route(
     (routed, parts)
 }
 
+fn supported_image_mime(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("png") {
+        Some("image/png")
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some("image/jpeg")
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some("image/webp")
+    } else if ext.eq_ignore_ascii_case("gif") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+/// Routes in-memory image bytes (ACP `ContentBlock` paste path) using the same
+/// vision-model capability check, 5-extension whitelist, size cap, and marker
+/// format as file-path routing. Never fails with an error.
+pub(super) fn route_bytes(
+    assets_dir: Option<&Path>,
+    model: &str,
+    display: &str,
+    data: &[u8],
+    ext: &str,
+) -> (String, Option<ImagePart>) {
+    if !arbitrate_deepseek::is_vision_model(model) {
+        return (
+            format!("[image: {display} — 当前模型不支持图片输入，/model deepseek-flash 切换]"),
+            None,
+        );
+    }
+    if data.len() > assets::DEFAULT_MAX_IMAGE_BYTES {
+        return (
+            format!(
+                "[image: {display} — 超过单图 {} MiB 上限]",
+                assets::DEFAULT_MAX_IMAGE_BYTES >> 20
+            ),
+            None,
+        );
+    }
+    let store_name = if Path::new(display).extension().is_none() && !ext.is_empty() {
+        format!("{display}{ext}")
+    } else {
+        display.to_owned()
+    };
+    let Some(mime) = supported_image_mime(Path::new(&store_name)) else {
+        let bad_ext = Path::new(&store_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_default();
+        return (
+            format!("[image: {display} — 入库失败: unsupported image extension: {bad_ext:?}]"),
+            None,
+        );
+    };
+    let part = if let Some(dir) = assets_dir {
+        match assets::store_image(dir, &store_name, data) {
+            Ok(asset) => ImagePart {
+                asset,
+                url: String::new(),
+            },
+            Err(err) => {
+                return (format!("[image: {display} — 入库失败: {err}]"), None);
+            }
+        }
+    } else {
+        ImagePart {
+            asset: String::new(),
+            url: format!("data:{mime};base64,{}", STANDARD.encode(data)),
+        }
+    };
+    let dims = dimensions(data)
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .map(|(w, h)| format!(" · {w}x{h}"))
+        .unwrap_or_default();
+    let size = human_bytes(data.len());
+    (
+        format!("[image: {display} — attached natively{dims} · {size}]"),
+        Some(part),
+    )
+}
+
 fn attach(
     source: &Path,
     name: &str,
@@ -237,4 +320,72 @@ fn pasted_image_ranges_preserve_multibyte_text_and_do_not_duplicate_typed_paths(
     assert!(route(input).is_err());
     stop.cancel();
     assert!(route(Default::default()).is_err());
+}
+
+#[test]
+fn route_bytes_covers_store_inline_non_vision_unsupported_ext_and_oversize() {
+    let dir = tempfile::tempdir().unwrap();
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x04\0\0\0\x03";
+
+    // Vision model + assets_dir stores to disk.
+    let (marker, part) = route_bytes(
+        Some(dir.path()),
+        "deepseek-flash",
+        "pasted-image.png",
+        png,
+        ".png",
+    );
+    let part = part.expect("stored part");
+    assert!(part.asset.ends_with(".png"));
+    assert!(part.url.is_empty());
+    assert!(dir.path().join(&part.asset).is_file());
+    assert!(marker.contains("[image: pasted-image.png — attached natively · 4x3 · "));
+
+    // Extensionless display appends ext.
+    let (marker, part) = route_bytes(Some(dir.path()), "deepseek-flash", "clip", png, ".png");
+    assert!(part.expect("ext appended").asset.ends_with(".png"));
+    assert!(marker.contains("[image: clip — attached natively"));
+
+    // No-save (assets_dir = None) inlines supported image as data URL without touching disk.
+    let (marker, part) = route_bytes(None, "deepseek-flash", "pasted-image.png", png, ".png");
+    let part = part.expect("inline part");
+    assert!(part.asset.is_empty());
+    assert!(part.url.starts_with("data:image/png;base64,"));
+    assert!(marker.contains("attached natively"));
+
+    // Non-vision model degrades to switch note without storing.
+    let (marker, part) = route_bytes(
+        Some(dir.path()),
+        "deepseek-v4-pro",
+        "pasted-image.png",
+        png,
+        ".png",
+    );
+    assert!(part.is_none());
+    assert!(marker.contains("当前模型不支持图片输入"));
+
+    // Unsupported extension (.bmp) degrades to in-band note in both save and no-save modes.
+    for assets_dir in [Some(dir.path()), None] {
+        let (marker, part) = route_bytes(
+            assets_dir,
+            "deepseek-flash",
+            "pasted-image.bmp",
+            b"BM12",
+            ".bmp",
+        );
+        assert!(part.is_none());
+        assert!(marker.contains("入库失败"));
+    }
+
+    // Oversize image degrades to in-band note without storing.
+    let huge = vec![0u8; assets::DEFAULT_MAX_IMAGE_BYTES + 1];
+    let (marker, part) = route_bytes(
+        Some(dir.path()),
+        "deepseek-flash",
+        "pasted-image.png",
+        &huge,
+        ".png",
+    );
+    assert!(part.is_none());
+    assert!(marker.contains("超过单图 32 MiB 上限"));
 }
