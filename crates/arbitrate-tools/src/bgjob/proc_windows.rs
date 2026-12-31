@@ -225,7 +225,7 @@ pub struct PipeReader {
 impl PipeReader {
     /// With a single reader, ReadFile never waits after PeekNamedPipe reports
     /// enough available bytes. Dropping this future closes the read handle.
-    pub(crate) async fn consume(self, mut capture: impl FnMut(&[u8])) -> io::Result<()> {
+    pub async fn consume(self, mut capture: impl FnMut(&[u8])) -> io::Result<()> {
         let mut buf = [0u8; 8192];
         loop {
             let mut available = 0;
@@ -343,7 +343,7 @@ impl ProcessTree {
         spawn_inner_guarded(spec, SpawnFault::None, raw_tail, &[], authorize)
     }
 
-    pub(super) fn spawn_with_overrides(
+    pub fn spawn_with_overrides(
         spec: &SpawnSpec,
         env_overrides: &[(String, String)],
     ) -> Result<Self, SpawnError> {

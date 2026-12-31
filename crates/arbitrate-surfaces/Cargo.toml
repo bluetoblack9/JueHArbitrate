@@ -26,3 +26,11 @@ flate2 = { workspace = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }
 subtle = { workspace = true }
+
+[[test]]
+name = "controlplane_executor"
+harness = false
+
+[[test]]
+name = "controlplane_router"
+harness = false

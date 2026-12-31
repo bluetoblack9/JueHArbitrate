@@ -9,7 +9,7 @@ use super::{BgJobError, Job, SpawnError, SpawnSpec};
 pub struct PipeReader;
 
 impl PipeReader {
-    pub(crate) async fn consume(self, _capture: impl FnMut(&[u8])) -> std::io::Result<()> {
+    pub async fn consume(self, _capture: impl FnMut(&[u8])) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -27,7 +27,7 @@ impl ProcessTree {
         })
     }
 
-    pub(super) fn spawn_with_overrides(
+    pub fn spawn_with_overrides(
         spec: &SpawnSpec,
         _env_overrides: &[(String, String)],
     ) -> Result<Self, SpawnError> {
