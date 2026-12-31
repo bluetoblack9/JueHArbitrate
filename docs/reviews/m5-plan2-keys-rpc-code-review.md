@@ -62,3 +62,11 @@ git diff --check
 在 Plan 1 基线上，新增用例先因旧默认值 15 秒失败，修复后确认 45 秒默认值和显式 25 毫秒期限均有效。7 个定向目标共 67 项通过。格式、Check、严格 Clippy、差异检查和上述全工作区命令均通过，205 个测试二进制及 9 个文档测试目标，标准汇总 2,170 项通过、0 项失败、9 项忽略。未发现新增 P0/P1。
 
 本轮 561 个 Rust 与构建输入摘要为 `a94d7f15bb6705c6e60e6375c81d472ebd6bec1b3d5d85a824e80fedd0c7eb35`，36 个改动文件摘要为 `5daec6a28bbaed8b47a86e67688e8e73f64220caefede9a058c23f423d57859a`，冻结正文摘要不变。
+
+## 整合 Plan 3 后的增量复核（2026-12-31）
+
+推送前发现 PR #37 已进入 `main`。基于 `49d92fd` 复核共享会话、帮助、CLI 分发和测试，解决 `src/cli/mod.rs` 与 `tests/cli_scaffold.rs` 的冲突。`is_acp_lane` 在 RPC 胜出时同时排除 ACP 环境默认值和 ACP 执行入口，保留普通 `acp` 的真实启动测试。此轮增量复核通过，交付基线为 `2e734a2acf3817b7d155bdff3b37c40b52efbce8`。
+
+- macOS arm64 上格式、Check、严格 Clippy 及差异检查通过。按上述工作区参数运行 `cli_rpc`、`cli_acp`、`cli_scaffold`、`cli_keys`、`session_lane`、`session_runtime` 六个测试目标，80 项通过。
+- 整合后首次完整回归 2,206 项通过、1 项失败、9 项忽略。`bgjob::foreground_head_tail_preservation_65k_overlap_and_128k_burst` 在 65 KiB 子进程退出后读到空输出。耗时约 6.48 毫秒，记录为 `Exited`、状态 9。Unix 实现只保留 `waitid` 的 `si_status`，无法据此判定具体退出原因。该路径没有触及 10 秒等待期限，未改其代码、断言或并发设置。与开发期相似现象一并保留为偶发风险。
+- `cargo test --locked -p arbitrate-tools --test bgjob --config build.incremental=false --target-dir target/m5p2-check.n1pHsC8N -- -q` 定向复测 10 项通过。按原命令补跑全工作区，原失败的测试二进制也通过。210 个测试二进制和 9 个文档测试目标，标准汇总 2,207 项通过、0 项失败、9 项忽略。验收前后 571 个 Rust 与构建输入摘要均为 `70793b79ab67c9a11d9ffb8dbeda849b590755a1e43045e713415825ccc5e20c`。

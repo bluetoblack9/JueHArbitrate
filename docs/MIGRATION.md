@@ -77,7 +77,7 @@
 | 子计划 | 主要 Rust 落点 | 状态 |
 | --- | --- | --- |
 | [Plan 1 前置契约、依赖与底座准备](superpowers/plans/2026-12-30-m5-plan1-foundation-contracts.md) | 工作区依赖与 `feishu` 特性门禁、`arbitrate-core::paths`、`arbitrate-surfaces::{rpc,controlplane}` 骨架、根 CLI 共享分发与退出码通道、Schema §13 | **CI 已通过（待合并，实现 SHA `ce557c5`）** · [行为覆盖](superpowers/plans/2026-12-30-m5-plan1-foundation-contracts.md#3-行为覆盖记录) · [代码评审](reviews/m5-plan1-foundation-contracts-code-review.md) · [归档](archive/m5-plan1-foundation-contracts/README.md) |
-| Plan 2（M5.1 批 A：`keys` + `-rpc` + 12 只读 RPC） | `arbitrate-surfaces::rpc`、`src/cli/{rpc.rs,subcommands/keys.rs}` | 待开工 |
+| [Plan 2（M5.1 批 A：`keys` + `-rpc` + 12 只读 RPC）](superpowers/plans/2026-12-30-m5-plan2-keys-rpc.md) | `arbitrate-surfaces::rpc`、`src/cli/{rpc.rs,subcommands/keys.rs}` | **CI 已通过（待合并，实现 SHA `2e734a2`）** · [行为覆盖](superpowers/plans/2026-12-30-m5-plan2-keys-rpc.md#3-行为覆盖与验收矩阵) · [代码评审](reviews/m5-plan2-keys-rpc-code-review.md) · [归档](archive/m5-plan2-keys-rpc/README.md) |
 | [Plan 3（M5.2 批 B：ACP 协议与 `arbitrate acp`）](superpowers/plans/2026-12-30-m5-plan3-acp.md) | `arbitrate-surfaces::acp`、`arbitrate-agent::session`、根 CLI `acp` 车道 | **CI 已通过（待合并，实现 SHA `d0f1b0e`）** · [行为覆盖](superpowers/plans/2026-12-30-m5-plan3-acp.md#3-行为覆盖记录) · [代码评审](reviews/m5-plan3-acp-code-review.md) · [归档](archive/m5-plan3-acp/README.md) |
 | Plan 4（M5.3 批 C：`-dream` + `-benchmark`） | `arbitrate-agent::dream`、`src/cli/{dream,benchmark}.rs` | 待开工 |
 | Plan 5（M5.4a 批 D1：`controlplane` 核心引擎） | `arbitrate-surfaces::controlplane::{frontend,fake,bindings,executor,router,serve}` | 待开工 |
