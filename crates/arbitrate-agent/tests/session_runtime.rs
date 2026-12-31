@@ -10,6 +10,92 @@ use support::*;
 use tools::Dir;
 
 #[tokio::test]
+async fn benchmark_failed_commit_keeps_its_last_published_prefix() {
+    use std::{fs, sync::Arc};
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("user"));
+    let store = Store::at(paths.sessions()).unwrap();
+    let script = Script::new(vec![answer("saved"), answer("lost")]);
+    let mut b =
+        SessionBuilder::new(&paths, &dir.0, script.config(), Preference::Yolo, "date").unwrap();
+    b.persisted_yolo = Some(false);
+    b.isolate_benchmark(Arc::new(|_| Some("blocked".into())))
+        .unwrap();
+    let (_source, cancel) = CancelSource::new();
+    let session = Session::new("model", "original", "", false, false).unwrap();
+    let id = session.id.clone();
+    let rt = b
+        .start(
+            Storage::Create {
+                store: store.clone(),
+                session,
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    run(&rt.agent, "first").await;
+    let path = paths.sessions().join(format!("{id}.jsonl"));
+    let backup = path.with_extension("backup");
+    fs::rename(&path, &backup).unwrap();
+    fs::create_dir(&path).unwrap();
+    run(&rt.agent, "second").await;
+    assert!(rt.agent.is_commit_failed());
+    assert_eq!(rt.benchmark_usage().0.total_tokens, 7);
+    rt.shutdown().await;
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&backup, &path).unwrap();
+    let saved = store.open_for_resume(&id).unwrap().writer;
+    assert_eq!(saved.session().turns, 1);
+    assert_eq!(saved.session().cwd, "original");
+    assert!(!saved.session().yolo);
+    assert_eq!(saved.session().usage.total_tokens, 7);
+}
+
+#[tokio::test]
+async fn benchmark_tracks_restored_usage_and_child_totals_at_commit_time() {
+    use arbitrate_core::{cache::Tracker, pricing::Tier, types::Usage};
+    use std::sync::Arc;
+    let dir = Dir::new();
+    let paths = Paths::from_root(dir.0.join("user"));
+    let script = Script::new((0..6).map(|_| answer("ok")).collect());
+    let mut b =
+        SessionBuilder::new(&paths, &dir.0, script.config(), Preference::Yolo, "date").unwrap();
+    b.isolate_benchmark(Arc::new(|_| Some("blocked".into())))
+        .unwrap();
+    let (_source, cancel) = CancelSource::new();
+    let mut prior = Session::new("model", "original", "", false, false).unwrap();
+    prior.usage.total_tokens = 100;
+    prior.turns = 17;
+    let rt = b
+        .start(Storage::Memory(Some(prior)), &cancel)
+        .await
+        .unwrap();
+    let child = Arc::new(Tracker::new());
+    rt.tracker.adopt_child(&child);
+    let record = |n| {
+        child.record(
+            Usage {
+                total_tokens: n,
+                ..Default::default()
+            },
+            "model",
+            Tier::Standard,
+        )
+    };
+    record(3);
+    for _ in 0..5 {
+        run(&rt.agent, "turn").await;
+    }
+    record(11);
+    run(&rt.agent, "last").await;
+    let (total, fifth) = rt.benchmark_usage();
+    assert_eq!(total.total_tokens, 100 + 6 * 7 + 3 + 11);
+    assert_eq!(fifth.unwrap().total_tokens, 100 + 5 * 7 + 3);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn rpc_defers_first_publish_and_does_not_charge_a_truncated_turn() {
     let dir = Dir::new();
     let paths = Paths::from_root(dir.0.join("user"));

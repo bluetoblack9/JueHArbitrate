@@ -1,6 +1,32 @@
 mod support;
 
 #[test]
+fn maintenance_flags_resolve_credentials_after_shortcuts() {
+    let root = support::TempRoot::new("operations-contract");
+    for flag in ["--dream=true", "-benchmark=self-hosting"] {
+        let run = |args: &[&str]| {
+            support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+                .env("SEEK_HOME", root.path.join("home"))
+                .current_dir(&root.path)
+                .arg(flag)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let out = run(&[]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("no DeepSeek API key"),
+            "{out:?}"
+        );
+        assert!(run(&["-version"]).status.success());
+        assert!(run(&["-list"]).status.success());
+        assert_eq!(run(&["-yolo", "-plan"]).status.code(), Some(1));
+    }
+}
+
+#[test]
 fn keys_dispatch_precedes_root_help_and_uses_usage_exit() {
     let root = support::TempRoot::new("keys-contract");
     for (args, code) in [

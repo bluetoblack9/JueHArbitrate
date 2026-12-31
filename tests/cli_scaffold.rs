@@ -80,11 +80,7 @@ fn cron_is_available_in_root_help() {
 }
 
 #[test]
-fn positional_and_flag_stubs_exit_before_provider_lookup() {
-    for (arg, label) in [("-benchmark=sample", "-benchmark"), ("-dream", "-dream")] {
-        assert_stub(&[arg], label);
-    }
-
+fn acp_positional_verb_terminates_flag_parsing() {
     // Trailing flags after the `acp` positional verb (such as `-version`) are
     // ignored: `arbitrate acp -version` enters the real ACP lane (failing on
     // missing provider key under a clean env rather than printing version or stub).
@@ -283,13 +279,41 @@ fn top_level_help_lists_acp_as_available() {
 
 #[test]
 fn m5_lane_and_flag_dispatch_priority_matches_upstream() {
-    for (args, expected_stub) in [
-        (&["-dream", "-rpc"][..], "-dream"),
-        (&["-dream", "autopilot"][..], "-dream"),
-        (&["-benchmark=sample", "-rpc"][..], "-benchmark"),
-        (&["-benchmark=sample", "goal"][..], "-benchmark"),
+    let root = TempRoot::new("maintenance-lanes");
+    for (args, dream) in [
+        (&["-dream", "-rpc"][..], true),
+        (&["-dream", "autopilot"][..], true),
+        (&["-dream", "-benchmark=sample", "acp"][..], true),
+        (&["-benchmark=sample", "-rpc"][..], false),
+        (&["-benchmark=sample", "goal"][..], false),
+        (&["-benchmark=sample", "acp"][..], false),
+        (&["-benchmark=sample", "-p", "unused", "-json"][..], false),
     ] {
-        assert_stub(args, expected_stub);
+        let out = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
+            .current_dir(&root.path)
+            .env("SEEK_HOME", root.path.join("home"))
+            .env("DEEPSEEK_API_KEY", "fixture")
+            .env("SEEK_ACP_PROVIDER", "invalid")
+            .env("SEEK_ACP_LOG", root.path.join("trace"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(if dream { 0 } else { 1 }),
+            "{args:?}: {out:?}"
+        );
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+        let expected = if dream {
+            "no project memory"
+        } else {
+            "unknown benchmark task"
+        };
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(expected),
+            "{args:?}: {out:?}"
+        );
+        assert!(!root.path.join("trace").exists());
     }
 
     // Preceding top-level flag + `acp` enters the real ACP lane (not a stub).
@@ -312,7 +336,7 @@ fn m5_lane_and_flag_dispatch_priority_matches_upstream() {
         "acp must no longer hit stub; stderr={acp_stderr:?}"
     );
 
-    // autopilot wins over -benchmark (enters autopilot validation rather than -benchmark stub).
+    // Autopilot validates its arguments before benchmark task lookup.
     let root = TempRoot::new("cli-autopilot-over-benchmark");
     let out = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
         .env_clear()
@@ -324,10 +348,6 @@ fn m5_lane_and_flag_dispatch_priority_matches_upstream() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        !stderr.contains("-benchmark: not yet implemented"),
-        "autopilot must win over -benchmark; stderr={stderr:?}"
-    );
     assert!(
         stderr.contains(r#"usage: arbitrate autopilot run "<goal>""#),
         "expected autopilot usage error; stderr={stderr:?}"
