@@ -1,6 +1,7 @@
 use super::unattended::{self, Command};
 use super::{
     args::Flags,
+    benchmark::{self, workspace::Workspace},
     catalog::Refresh,
     fetchers::{GitSubprocessFetcher, HttpTarballFetcher},
     json_out,
@@ -431,7 +432,35 @@ pub async fn run_with(mut flags: Flags, host: Host, source: &CancelSource) -> i3
         Ok(b) => b,
         Err(e) => return super::fail(e),
     };
-    let request = if rpc::selected(&flags) {
+    let benchmarking = super::benchmark_selected(&flags);
+    if (flags.dream || benchmarking)
+        && (!flags.resume.is_empty() || flags.cont)
+        && let Err(error) = validate_resume(&mut flags)
+    {
+        return super::fail(error);
+    }
+    if flags.dream {
+        let Lane::DeepSeek(client) = built.lane else {
+            return super::fail("-dream requires a DeepSeek API key");
+        };
+        return match super::dream::run(&paths, client, flags.dream_write, cancel).await {
+            Ok(()) => 0,
+            Err(error) => super::fail(error),
+        };
+    }
+    let workspace = if benchmarking {
+        let caller = match std::env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(e) => return super::fail(e),
+        };
+        match Workspace::prepare(&caller, &flags.benchmark, cancel).await {
+            Ok(ws) => Some(ws),
+            Err(e) => return super::fail(e),
+        }
+    } else {
+        None
+    };
+    let request = if rpc::selected(&flags) || benchmarking {
         None
     } else {
         match unattended::Request::validate(&flags, &built.lane, cancel).await {
@@ -445,9 +474,26 @@ pub async fn run_with(mut flags: Flags, host: Host, source: &CancelSource) -> i3
         !flags.no_save,
         host.catalog.clone(),
     );
-    let result = execute(flags, tty, &paths, cfg, (built, request), source, host).await;
+    let result = execute(
+        flags,
+        tty,
+        &paths,
+        cfg,
+        (built, request, workspace.as_ref()),
+        source,
+        host,
+    )
+    .await;
     if let Some(task) = refresh {
         task.finish().await;
+    }
+    if let Some(ws) = workspace
+        && let Err(error) = ws.close()
+    {
+        return super::fail(match result {
+            Err(cause) => format!("{cause}; {error}"),
+            Ok(_) => error,
+        });
     }
     match result {
         Ok(code) => code,
@@ -455,18 +501,40 @@ pub async fn run_with(mut flags: Flags, host: Host, source: &CancelSource) -> i3
     }
 }
 
+fn resume_id(flags: &Flags, store: &Store) -> Result<Option<String>, String> {
+    Ok(if !flags.resume.is_empty() {
+        Some(flags.resume.clone())
+    } else if flags.cont {
+        Some(
+            store.latest_id().map_err(describe)?.ok_or_else(|| {
+                format!("continue: no saved sessions in {}", store.dir().display())
+            })?,
+        )
+    } else {
+        None
+    })
+}
+
+// Pin -continue before preparing a checkout. The writer still checks the
+// committed prefix under its own exclusive lock at session startup.
+fn validate_resume(flags: &mut Flags) -> Result<(), String> {
+    let store = Store::resolve().map_err(describe)?;
+    if let Some(id) = resume_id(flags, &store)? {
+        let (_, warnings) =
+            resume::resume(&store, &id, false).map_err(|e| format!("resume {id}: {e}"))?;
+        if flags.dream {
+            for warning in warnings {
+                eprintln!("{warning}");
+            }
+        }
+        flags.resume = id;
+    }
+    Ok(())
+}
+
 fn storage(flags: &mut Flags, default: &str, cwd: &Path) -> Result<(Storage, String), String> {
     let store = Store::resolve().map_err(describe)?;
-    let id =
-        if !flags.resume.is_empty() {
-            Some(flags.resume.clone())
-        } else if flags.cont {
-            Some(store.latest_id().map_err(describe)?.ok_or_else(|| {
-                format!("continue: no saved sessions in {}", store.dir().display())
-            })?)
-        } else {
-            None
-        };
+    let id = resume_id(flags, &store)?;
     let mut effort = String::from("max");
     let resumed = if let Some(id) = id {
         let (storage, warnings) =
@@ -484,7 +552,7 @@ fn storage(flags: &mut Flags, default: &str, cwd: &Path) -> Result<(Storage, Str
         }
         flags.yolo |= loaded.yolo;
         flags.plan |= loaded.plan;
-        if flags.no_save && rpc::selected(flags) {
+        if flags.no_save && (rpc::selected(flags) || super::benchmark_selected(flags)) {
             // This lane inherits the selected settings, but starts a fresh transcript.
             Some(Storage::Memory(None))
         } else {
@@ -621,7 +689,11 @@ async fn execute(
     tty: bool,
     paths: &Paths,
     cfg: Config,
-    (built, request): (BuiltProvider, Option<unattended::Request>),
+    (built, request, workspace): (
+        BuiltProvider,
+        Option<unattended::Request>,
+        Option<&Workspace>,
+    ),
     source: &CancelSource,
     host: Host,
 ) -> Result<i32, String> {
@@ -644,7 +716,7 @@ async fn execute(
     }
     let interactive = !super::uses_headless(&flags, tty);
     let is_rpc = rpc::selected(&flags);
-    let ordinary = !is_rpc && request.is_none();
+    let ordinary = !is_rpc && request.is_none() && workspace.is_none();
     if ordinary && flags.prompt.is_empty() && !tty {
         flags.prompt = trust::input(cancel, false).map_err(describe)?
     }
@@ -655,6 +727,8 @@ async fn execute(
         canonical_project_root(&std::env::current_dir().map_err(describe)?).map_err(describe)?;
     let explicit_plan = flags.plan;
     let (storage, effort) = storage(&mut flags, built.model, &cwd)?;
+    let scratch = workspace.map(|ws| Paths::from_root(ws.state_root()));
+    let cwd = workspace.map(|ws| ws.cwd().to_owned()).unwrap_or(cwd);
     let suggest = ordinary
         && !flags.no_suggest
         && cfg.suggest_reply_enabled()
@@ -666,7 +740,7 @@ async fn execute(
     config.max_tokens = flags.max_tokens;
     config.auto_continue = flags.auto_continue;
     config.safety_level = cfg.safety_check_level().into();
-    let pref = if request.is_some() || flags.yolo {
+    let pref = if request.is_some() || workspace.is_some() || flags.yolo {
         Preference::Yolo
     } else if interactive {
         Preference::Ask
@@ -676,7 +750,7 @@ async fn execute(
     let warnings = Arc::new(Warnings::default());
     let mut approve = |preview: TrustPreview<'_>| trust::approve(preview, cancel);
     let mut builder = SessionBuilder::new(
-        paths,
+        scratch.as_ref().unwrap_or(paths),
         &cwd,
         config,
         pref,
@@ -705,7 +779,7 @@ async fn execute(
     }
     builder.explicit_plan = explicit_plan;
     builder.defer_rpc_commits = is_rpc;
-    if !flags.no_save {
+    if !flags.no_save && workspace.is_none() {
         builder.routes = provider::subagent_routes(
             &flags,
             &cfg,
@@ -719,14 +793,19 @@ async fn execute(
         builder.approve = Some(&mut approve)
     }
     attach_context(&mut builder, &cwd, &flags, &cfg);
-    attach_writers(
-        &mut builder,
-        &storage,
-        &cwd,
-        flags.keep_checkpoints,
-        built.label.clone(),
-        warnings.clone(),
-    );
+    if let Some(ws) = workspace {
+        builder.persisted_yolo = Some(flags.yolo);
+        builder.isolate_benchmark(ws.command_guard())?;
+    } else {
+        attach_writers(
+            &mut builder,
+            &storage,
+            &cwd,
+            flags.keep_checkpoints,
+            built.label.clone(),
+            warnings.clone(),
+        );
+    }
     let channels = if interactive {
         Some(super::tui_host::Channels::install(
             &mut builder,
@@ -800,15 +879,19 @@ async fn execute(
     let startup = enabled
         .then(|| super::cron_host::Startup::start(paths, cancel, host.cron_options, push.as_ref()));
     let result = async {
-        if cancel.is_cancelled() || request.is_some() || is_rpc {
-            let result = match request {
-                None if is_rpc && !cancel.is_cancelled() => {
-                    rpc::run(&runtime, &flags, cancel).await
+        if cancel.is_cancelled() || request.is_some() || is_rpc || workspace.is_some() {
+            let result = if let Some(ws) = workspace {
+                benchmark::run(&runtime, ws.preset, &flags.benchmark_out, cancel).await
+            } else {
+                match request {
+                    None if is_rpc && !cancel.is_cancelled() => {
+                        rpc::run(&runtime, &flags, cancel).await
+                    }
+                    Some(request) if !cancel.is_cancelled() => {
+                        request.run(&runtime, cancel, notifier).await
+                    }
+                    _ => Err("session start cancelled".into()),
                 }
-                Some(request) if !cancel.is_cancelled() => {
-                    request.run(&runtime, cancel, notifier).await
-                }
-                _ => Err("session start cancelled".into()),
             };
             for warning in runtime.shutdown().await {
                 eprintln!("{warning}");

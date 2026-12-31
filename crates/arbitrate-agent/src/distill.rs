@@ -315,7 +315,7 @@ fn truncate_chars(text: &str, limit: usize) -> Cow<'_, str> {
     }
 }
 
-fn strip_fence(raw: &str) -> &str {
+pub(crate) fn strip_fence(raw: &str) -> &str {
     if let Some(fenced) = raw.strip_prefix("```")
         && let Some((_, body)) = fenced.split_once('\n')
         && let Some((body, _)) = body.rsplit_once("```")

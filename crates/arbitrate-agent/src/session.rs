@@ -114,6 +114,7 @@ pub struct SessionBuilder<'a> {
     pub persisted_yolo: Option<bool>,
     /// Publish new RPC sessions at their first successful turn and skip truncated turns.
     pub defer_rpc_commits: bool,
+    benchmark: bool,
     pub parent_command_guard: Option<bash::CommandGuard>,
     pub on_subagent_diagnostic: Option<Arc<dyn Fn(String) + Send + Sync>>,
     pub on_subagent_wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -190,6 +191,7 @@ pub struct SessionRuntime {
     pub bridge: Arc<PlanBridge>,
     pub router: Router,
     memory: Arc<MemoryHook>,
+    auto_dream: Option<Arc<crate::dream_auto::AutoDream>>,
     skill_distill: Option<Arc<AutoHook>>,
     manual_memory_distiller: Option<Arc<Distiller>>,
     manual_skill_distill: Option<ManualSkillDistill>,
@@ -286,7 +288,12 @@ impl Ledger {
         state.writer.is_some() || state.pending.is_some()
     }
 }
+struct BenchmarkUsage {
+    last: Usage,
+    fifth: Option<Usage>,
+}
 struct CommitState {
+    benchmark: Option<BenchmarkUsage>,
     pending: Option<(Store, Session)>,
     session_id: Option<String>,
     writer: Option<SessionWriter>,
@@ -375,6 +382,14 @@ impl TurnSink for Ledger {
             w.save_atomic_at(now).map_err(|e| e.to_string())?;
         }
         state.turns += 1;
+        // The event consumer may lag several turns behind the producer.
+        let fifth = state.turns == 5;
+        if let Some(snapshot) = &mut state.benchmark {
+            snapshot.last = self.tracker.cumulative();
+            if fifth {
+                snapshot.fifth = Some(snapshot.last);
+            }
+        }
         state.calls += turn.tool_calls;
         state.failed = false;
         Ok(())
@@ -442,10 +457,71 @@ impl<'a> SessionBuilder<'a> {
             autopilot: false,
             persisted_yolo: None,
             defer_rpc_commits: false,
+            benchmark: false,
             parent_command_guard: None,
             on_subagent_diagnostic: None,
             on_subagent_wake: None,
         })
+    }
+
+    /// Run tools in the disposable checkout provided at construction. Keep the
+    /// session's original project metadata independent of that directory.
+    pub fn isolate_benchmark(&mut self, guard: bash::CommandGuard) -> Result<(), String> {
+        self.policy = Arc::new(
+            self.policy
+                .spawn_confined(&self.cwd, Default::default())
+                .map_err(|e| e.to_string())?,
+        );
+        self.benchmark = true;
+        self.parent_command_guard = Some(guard);
+        self.bash.env_passthrough.clear();
+        // Empty values for GIT_DIR and GIT_INDEX_FILE break Git discovery.
+        // Bind every repository override explicitly to this private clone.
+        let git = self.cwd.join(".git");
+        self.bash.env_overrides = vec![
+            ("GIT_DIR".into(), git.display().to_string()),
+            ("GIT_COMMON_DIR".into(), git.display().to_string()),
+            ("GIT_WORK_TREE".into(), self.cwd.display().to_string()),
+            (
+                "GIT_INDEX_FILE".into(),
+                git.join("index").display().to_string(),
+            ),
+            (
+                "GIT_OBJECT_DIRECTORY".into(),
+                git.join("objects").display().to_string(),
+            ),
+            ("GIT_ALTERNATE_OBJECT_DIRECTORIES".into(), String::new()),
+            ("GIT_CONFIG_COUNT".into(), "0".into()),
+            ("GIT_CONFIG_PARAMETERS".into(), String::new()),
+            ("GIT_ALLOW_PROTOCOL".into(), String::new()),
+            ("BASH_ENV".into(), String::new()),
+            (
+                "CARGO_TARGET_DIR".into(),
+                self.paths
+                    .root()
+                    .join("target")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ("CARGO_NET_OFFLINE".into(), "true".into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            (
+                "GIT_CONFIG_GLOBAL".into(),
+                if cfg!(windows) { "NUL" } else { "/dev/null" }.into(),
+            ),
+            ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ];
+        // Git tracing can append to an arbitrary host file even for "git status".
+        for (key, _) in std::env::vars_os() {
+            let Some(key) = key.to_str() else { continue };
+            let name = key.to_ascii_uppercase();
+            if name.starts_with("GIT_TRACE") || name.starts_with("GIT_REDIRECT_STD") {
+                self.bash.env_overrides.push((key.into(), String::new()));
+            }
+        }
+        self.memory.auto_distill = false;
+        self.options.auto_distill = false;
+        Ok(())
     }
 
     pub async fn start(
@@ -554,21 +630,51 @@ impl<'a> SessionBuilder<'a> {
             Some(clock.clone()),
         )));
 
-        let gate = ProjectGate::new(self.paths, &self.cwd, save);
-        let checker = hooks::BashSyntaxChecker::with_executor(self.executor.clone());
-        if cancel.is_cancelled() {
-            return Err(SessionStartError::Cancelled);
-        }
-        let loaded = gate
-            .load_hooks(self.approve.as_deref_mut(), &checker, Some(cancel))
-            .await;
-        if cancel.is_cancelled() {
-            return Err(SessionStartError::Cancelled);
-        }
-        let project = gate.load_mcp(self.approve);
-        let mut diagnostics = loaded.diagnostics;
-        diagnostics.extend(project.diagnostics);
-        let mcp = mcpconfig::assemble(mcpconfig::load_user(self.paths), project.config);
+        let (shell_config, mut diagnostics, mcp) = if self.benchmark {
+            // Never discover executable project or user extensions for a benchmark.
+            let allowed = if client.is_some() {
+                "read,write,edit,grep,list_dir,bash,monitor,fim_complete"
+            } else {
+                "read,write,edit,grep,list_dir,bash,monitor"
+            };
+            if self.options.whitelist.is_empty() {
+                self.options.whitelist = allowed;
+            } else {
+                let mut requested = self
+                    .options
+                    .whitelist
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .peekable();
+                if requested.peek().is_none()
+                    || requested.any(|name| !allowed.split(',').any(|s| s == name))
+                {
+                    return Err(SessionStartError::UnknownTools(format!(
+                        "-tools: unknown tool(s): {}\navailable tools: {allowed}",
+                        self.options.whitelist
+                    )));
+                }
+            }
+            (Default::default(), vec![], None)
+        } else {
+            let gate = ProjectGate::new(self.paths, &self.cwd, save);
+            let checker = hooks::BashSyntaxChecker::with_executor(self.executor.clone());
+            if cancel.is_cancelled() {
+                return Err(SessionStartError::Cancelled);
+            }
+            let loaded = gate
+                .load_hooks(self.approve.as_deref_mut(), &checker, Some(cancel))
+                .await;
+            if cancel.is_cancelled() {
+                return Err(SessionStartError::Cancelled);
+            }
+            let project = gate.load_mcp(self.approve);
+            let mut diagnostics = loaded.diagnostics;
+            diagnostics.extend(project.diagnostics);
+            let mcp = mcpconfig::assemble(mcpconfig::load_user(self.paths), project.config);
+            (loaded.config, diagnostics, Some(mcp))
+        };
         self.memory.save = save;
         self.memory.auto_distill &= self.options.auto_distill && client.is_some();
         if self.memory.distiller.is_none() {
@@ -581,16 +687,30 @@ impl<'a> SessionBuilder<'a> {
         // parent MemoryHook / ShellRunner or the parent's bgNotifier.
         let child_hooks = cfg.hooks.clone_for_subagent();
         let child_memory = self.memory.clone();
-        let child_shell = loaded.config.clone();
+        let child_shell = shell_config.clone();
         let child_executor = self.executor.clone();
         let memory = Arc::new(MemoryHook::new(self.memory));
         memory.register(&mut cfg.hooks);
+        let live = Arc::new(RwLock::new(crate::subagent::LiveLane::from(&*cfg)));
+        let auto_dream = (save && !self.benchmark && memory_project.is_some()).then(|| {
+            let hook = Arc::new(crate::dream_auto::AutoDream::new(
+                self.paths,
+                live.clone(),
+                clock.clone(),
+            ));
+            cfg.hooks.register_session_start("auto-dream", hook.clone());
+            hook
+        });
         let warnings = Arc::new(Mutex::new(Vec::new()));
-        let worktrees = match arbitrate_tools::worktree::Manager::new(self.paths, &self.cwd) {
-            Ok(manager) => Some(Arc::new(manager)),
-            Err(error) => {
-                diagnostics.push(format!("worktree: {error}"));
-                None
+        let worktrees = if self.benchmark {
+            None
+        } else {
+            match arbitrate_tools::worktree::Manager::new(self.paths, &self.cwd) {
+                Ok(manager) => Some(Arc::new(manager)),
+                Err(error) => {
+                    diagnostics.push(format!("worktree: {error}"));
+                    None
+                }
             }
         };
         let root = Paths::from_root(self.paths.root());
@@ -606,8 +726,7 @@ impl<'a> SessionBuilder<'a> {
         .map_err(|e| SessionStartError::Other(e.to_string()))?;
         diagnostics.extend(stats.errors);
         let templates = arbitrate_tools::spawner::Templates::new(Arc::new(definitions));
-        let live = Arc::new(RwLock::new(crate::subagent::LiveLane::from(&*cfg)));
-        let subagents = save.then(|| {
+        let subagents = (save && !self.benchmark).then(|| {
             let on_diagnostic: Arc<dyn Fn(String) + Send + Sync> =
                 self.on_subagent_diagnostic.unwrap_or_else(|| {
                     let sink = warnings.clone();
@@ -669,7 +788,7 @@ impl<'a> SessionBuilder<'a> {
         }
         let log = warnings.clone();
         let shell = hooks::ShellRunner::new(
-            loaded.config,
+            shell_config,
             hooks::ShellContext {
                 version: env!("CARGO_PKG_VERSION").into(),
                 session_id: id.clone(),
@@ -684,43 +803,44 @@ impl<'a> SessionBuilder<'a> {
         Arc::new(shell).register(&mut cfg.hooks);
         // Register even when currently disabled: a later /new re-reads the switch.
         // A memory-only session has neither a cadence file nor a draft writer.
-        let (skill_distill, manual_skill_distill) = match (save, &client, &store_ref) {
-            (true, Some(client), Some(store)) => {
-                let distiller = skilldistill::Distiller::new(client.clone()).with_model(
-                    std::env::var(skilldistill::ENV_SKILL_DISTILL_MODEL).unwrap_or_default(),
-                );
-                let manual = ManualSkillDistill {
-                    distiller: Arc::new(distiller),
-                    drafts: Arc::new(DraftStore::new(
-                        self.paths.user_skills(),
-                        Some(clock.clone()),
-                    )),
-                };
-                let hook = Arc::new(AutoHook::new(AutoOptions {
-                    project_id: project_id(&self.cwd),
-                    project_dir: self.paths.project_dir(&self.cwd),
-                    distiller: manual.distiller.clone(),
-                    sessions: Arc::new(store.clone()),
-                    drafts: manual.drafts.clone(),
-                    stats: self.skill_stats.as_ref().map(|(writer, _)| writer.clone()),
-                    skills: skills_slot.clone(),
-                    memory: memory_project.clone(),
-                    clock: clock.clone(),
-                    enabled: Arc::new(|| {
-                        skilldistill::auto_enabled_from(
-                            std::env::var(skilldistill::ENV_AUTO_SKILL_DISTILL)
-                                .ok()
-                                .as_deref(),
-                        )
-                    }),
-                    warnings: warnings.clone(),
-                }));
-                cfg.hooks
-                    .register_session_start("skill-distill", hook.clone());
-                (Some(hook), Some(manual))
-            }
-            _ => (None, None),
-        };
+        let (skill_distill, manual_skill_distill) =
+            match (save && !self.benchmark, &client, &store_ref) {
+                (true, Some(client), Some(store)) => {
+                    let distiller = skilldistill::Distiller::new(client.clone()).with_model(
+                        std::env::var(skilldistill::ENV_SKILL_DISTILL_MODEL).unwrap_or_default(),
+                    );
+                    let manual = ManualSkillDistill {
+                        distiller: Arc::new(distiller),
+                        drafts: Arc::new(DraftStore::new(
+                            self.paths.user_skills(),
+                            Some(clock.clone()),
+                        )),
+                    };
+                    let hook = Arc::new(AutoHook::new(AutoOptions {
+                        project_id: project_id(&self.cwd),
+                        project_dir: self.paths.project_dir(&self.cwd),
+                        distiller: manual.distiller.clone(),
+                        sessions: Arc::new(store.clone()),
+                        drafts: manual.drafts.clone(),
+                        stats: self.skill_stats.as_ref().map(|(writer, _)| writer.clone()),
+                        skills: skills_slot.clone(),
+                        memory: memory_project.clone(),
+                        clock: clock.clone(),
+                        enabled: Arc::new(|| {
+                            skilldistill::auto_enabled_from(
+                                std::env::var(skilldistill::ENV_AUTO_SKILL_DISTILL)
+                                    .ok()
+                                    .as_deref(),
+                            )
+                        }),
+                        warnings: warnings.clone(),
+                    }));
+                    cfg.hooks
+                        .register_session_start("skill-distill", hook.clone());
+                    (Some(hook), Some(manual))
+                }
+                _ => (None, None),
+            };
         let settings = cfg.think_settings.clone();
         if let Some(guard) = self.parent_command_guard {
             self.bash.command_guard = Some(guard);
@@ -777,15 +897,15 @@ impl<'a> SessionBuilder<'a> {
                 think_settings: Arc::new(move || settings.read().unwrap().clone()),
             }),
         };
-        let mcp = tools::McpOptions {
-            config: &mcp,
+        let mcp = mcp.as_ref().map(|config| tools::McpOptions {
+            config,
             cwd: &self.cwd,
             path_dirs: &path_dirs,
             process_limits: Default::default(),
             discovery: Default::default(),
-        };
+        });
         let mut wakeup_diagnostic = None;
-        let wakeup = if save {
+        let wakeup = if save && !self.benchmark {
             let path = self.paths.cron_jobs();
             let store = tokio::task::spawn_blocking(move || {
                 let store = RoutineStore::new(path);
@@ -824,7 +944,7 @@ impl<'a> SessionBuilder<'a> {
                 deps,
                 dynamic_slots,
                 self.options,
-                Some(mcp),
+                mcp,
                 cancel,
             )
             .await
@@ -867,7 +987,9 @@ impl<'a> SessionBuilder<'a> {
         }
         let create = create.map(|(store, mut session)| {
             session.system_prompt.clone_from(&cfg.system_prompt);
-            session.cwd.clone_from(&header.cwd);
+            if !self.benchmark {
+                session.cwd.clone_from(&header.cwd);
+            }
             session.tools.clone_from(&names);
             session.plan = self.policy.workflow() != Workflow::None;
             (store, session)
@@ -875,7 +997,9 @@ impl<'a> SessionBuilder<'a> {
         if let Some(w) = &mut writer {
             w.update_metadata(|m| {
                 *m.system_prompt = cfg.system_prompt.clone();
-                *m.cwd = header.cwd.clone();
+                if !self.benchmark {
+                    *m.cwd = header.cwd.clone();
+                }
                 *m.tools = names;
             });
         }
@@ -885,6 +1009,10 @@ impl<'a> SessionBuilder<'a> {
             goal_active: AtomicBool::new(false),
             persisted_yolo: self.persisted_yolo,
             state: Mutex::new(CommitState {
+                benchmark: self.benchmark.then(|| BenchmarkUsage {
+                    last: tracker.cumulative(),
+                    fifth: None,
+                }),
                 pending: None,
                 session_id: Some(id.clone()),
                 writer,
@@ -936,6 +1064,7 @@ impl<'a> SessionBuilder<'a> {
             bridge,
             router,
             memory,
+            auto_dream,
             skill_distill,
             manual_memory_distiller,
             manual_skill_distill,
@@ -1077,6 +1206,20 @@ impl SessionRuntime {
 
     pub fn checkpoint(&self) -> Option<Arc<CheckpointManager>> {
         self.checkpoint_slot.read().unwrap().clone()
+    }
+
+    /// Cumulative totals and this run's fifth successful commit, if observed.
+    pub fn benchmark_usage(&self) -> (Usage, Option<Usage>) {
+        let state = self.ledger.state.lock().unwrap();
+        let Some(snapshot) = &state.benchmark else {
+            return (self.tracker.cumulative(), None);
+        };
+        let total = if state.failed {
+            snapshot.last
+        } else {
+            self.tracker.cumulative()
+        };
+        (total, snapshot.fifth)
     }
 
     pub fn is_saving(&self) -> bool {
@@ -1778,6 +1921,9 @@ impl SessionRuntime {
 
     pub async fn shutdown(self) -> Vec<String> {
         self.agent.disconnect();
+        if let Some(hook) = &self.auto_dream {
+            hook.shutdown().await;
+        }
         if let Some(hook) = &self.skill_distill {
             hook.shutdown().await;
         }
