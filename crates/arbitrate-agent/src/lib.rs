@@ -22,6 +22,8 @@ pub use agent::{Agent, AgentConfig, Lane};
 pub use events::Event;
 
 pub mod distill;
+pub mod dream;
+mod dream_auto;
 pub mod fileroute;
 pub mod friction;
 pub mod hooks;

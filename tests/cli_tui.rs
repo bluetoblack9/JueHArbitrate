@@ -548,6 +548,8 @@ impl DistillFixture {
         )
         .env("DEEPSEEK_API_KEY", "fixture")
         .env("SEEK_AUTO_DISTILL", "0")
+        // Keep independent SessionStart cadence writes out of the /distill snapshot.
+        .env("SEEK_AUTO_DREAM", "0")
         .env("SEEK_SKILL_DISTILL_MODEL", DISTILL_MODEL)
         .env("TEST_TTY", "1")
         .env("TEST_INPUT", script)

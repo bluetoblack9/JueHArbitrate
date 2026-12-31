@@ -2,8 +2,10 @@
 
 pub mod acp;
 pub mod args;
+mod benchmark;
 mod catalog;
 mod cron_host;
+mod dream;
 pub mod fetchers;
 mod help;
 pub mod install;
@@ -111,13 +113,20 @@ fn shortcut(flags: &Flags) -> Option<Shortcut> {
 enum FlagRoute {
     InvalidTheme,
     List,
-    Stub(&'static str),
     Run,
 }
 
 pub(super) fn is_acp_lane(flags: &Flags) -> bool {
-    // Keep ACP defaults and dispatch out of an explicit RPC invocation.
-    flags.positional.first().is_some_and(|arg| arg == "acp") && !rpc::selected(flags)
+    !flags.dream
+        && flags.benchmark.is_empty()
+        && flags.positional.first().is_some_and(|arg| arg == "acp")
+        && !rpc::selected(flags)
+}
+
+fn benchmark_selected(flags: &Flags) -> bool {
+    !flags.dream
+        && !flags.benchmark.is_empty()
+        && unattended::Command::from_flags(flags) != Some(unattended::Command::Autopilot)
 }
 
 fn flag_route(flags: &Flags) -> FlagRoute {
@@ -128,12 +137,6 @@ fn flag_route(flags: &Flags) -> FlagRoute {
         FlagRoute::InvalidTheme
     } else if flags.list {
         FlagRoute::List
-    } else if flags.dream {
-        FlagRoute::Stub("-dream")
-    } else if unattended::Command::from_flags(flags) == Some(unattended::Command::Autopilot) {
-        FlagRoute::Run
-    } else if !flags.benchmark.is_empty() {
-        FlagRoute::Stub("-benchmark")
     } else {
         // RPC, ACP, goal, -p and interactive runs share startup.
         FlagRoute::Run
@@ -202,7 +205,6 @@ fn dispatch(args: &[String]) -> Dispatch<'_> {
             Ok(()) => 0,
             Err(error) => fail(error),
         },
-        FlagRoute::Stub(verb) => stub(verb),
         FlagRoute::Run => return Dispatch::Headless(flags),
     };
     Dispatch::Exit(code)
