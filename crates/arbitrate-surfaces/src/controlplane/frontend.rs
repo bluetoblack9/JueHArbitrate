@@ -193,4 +193,10 @@ pub trait Frontend: Send + Sync {
     fn stream_sender(&self) -> Option<Arc<dyn StreamSender>> {
         None
     }
+
+    /// A request-local view pairing live events with the eventual reply, even
+    /// if the executor admits another prompt before this reply is sent.
+    fn for_run(&self) -> Option<Arc<dyn Frontend>> {
+        None
+    }
 }

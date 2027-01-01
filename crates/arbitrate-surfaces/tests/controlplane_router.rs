@@ -1,4 +1,7 @@
 mod cp_stub;
+#[path = "controlplane_router/web.rs"]
+mod web;
+mod web_support;
 
 use arbitrate_surfaces::controlplane::{
     Binding, BindingStore, BindingStoreError, BoxFuture, ConvID, EXIT_CLEAN, Executor,
@@ -89,6 +92,13 @@ fn main() -> ExitCode {
         (
             "controlplane_full_e2e_loop_with_stream_speaker_and_serve",
             controlplane_full_e2e_loop_with_stream_speaker_and_serve,
+        ),
+        ("web_router_commands_and_resume", web::commands_and_resume),
+        ("web_router_live_multiturn", web::live_multiturn),
+        ("web_router_overlapping_runs", web::overlapping_runs),
+        (
+            "web_router_cancel_and_isolate_conversations",
+            web::cancel_and_isolate_conversations,
         ),
     ])
 }
