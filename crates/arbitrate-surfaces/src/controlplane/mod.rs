@@ -6,6 +6,15 @@ pub mod fake;
 pub mod frontend;
 pub mod router;
 pub mod serve;
+mod web;
+mod web_auth;
+mod web_rpc;
+mod web_static;
+mod web_stream;
+mod web_subagents;
+mod web_topic;
+pub use web::{DEFAULT_WEB_ADDR, WebConfig, WebFrontend};
+pub use web_stream::WebPush;
 
 pub use bindings::{BINDINGS_SCHEMA_VERSION, Binding, BindingStore, BindingStoreError, ClockFn};
 pub use executor::{

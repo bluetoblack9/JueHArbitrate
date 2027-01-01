@@ -371,10 +371,10 @@ impl Router {
             yolo: self.cfg.yolo || binding.yolo,
         };
 
-        let stream_sender = self
-            .fronts
-            .get(msg.conv.frontend_name())
-            .and_then(|fe| fe.stream_sender());
+        let source = self.fronts.get(msg.conv.frontend_name());
+        let scoped = source.and_then(|fe| fe.for_run());
+        let destination = scoped.as_ref().or(source);
+        let stream_sender = destination.and_then(|fe| fe.stream_sender());
 
         let exec_res = if let Some(ss) = stream_sender {
             let conv_for_stream = msg.conv.clone();
@@ -399,10 +399,11 @@ impl Router {
             Ok(r) => r,
             Err(err) => {
                 if run_cancel.is_cancelled() && !cancel.is_cancelled() {
-                    self.reply(cancel, &msg.conv, "run 已中断。").await;
+                    self.deliver(destination, cancel, &msg.conv, "run 已中断。")
+                        .await;
                 } else {
                     let text = format!("run 失败：{err}");
-                    self.reply(cancel, &msg.conv, &text).await;
+                    self.deliver(destination, cancel, &msg.conv, &text).await;
                 }
                 return;
             }
@@ -420,11 +421,22 @@ impl Router {
         } else {
             res.reply.as_str()
         };
-        self.reply(cancel, &msg.conv, text).await;
+        self.deliver(destination, cancel, &msg.conv, text).await;
     }
 
     async fn reply(&self, cancel: CancelSignal, conv: &ConvID, text: &str) {
-        let Some(fe) = self.fronts.get(conv.frontend_name()) else {
+        self.deliver(self.fronts.get(conv.frontend_name()), cancel, conv, text)
+            .await;
+    }
+
+    async fn deliver(
+        &self,
+        destination: Option<&Arc<dyn Frontend>>,
+        cancel: CancelSignal,
+        conv: &ConvID,
+        text: &str,
+    ) {
+        let Some(fe) = destination else {
             eprintln!(
                 "controlplane: router: no frontend {:?} for {conv} — reply dropped",
                 conv.frontend_name()

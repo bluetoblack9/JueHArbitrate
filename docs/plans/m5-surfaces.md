@@ -265,7 +265,7 @@
 | 维度 | 客户端发送 / 期望契约 | 服务端实现要求 |
 |---|---|---|
 | 凭证形态 | ① URL Query `?token=<tok>`（首跳与未换票兜底；303 后页面仍会附带空值 `?token=`）；② Cookie `seek_web_token`（首跳 303 写入，后续 `fetch`/`EventSource` 同源自动携带）；③ `Authorization: Bearer <tok>`（脚本面） | 优先级 `?token=` > `Bearer` > Cookie；空值 `?token=` 须穿透到后续凭据，非空凭据错误不降级；全分支 `subtle` 恒定时间比较；根页面可匿名加载，受保护的数据端点未鉴权时返回 `401` JSON `{"error": ...}` |
-| 首跳换票 | `GET /?token=<valid>` | `Set-Cookie: seek_web_token=<tok>; Path=/; HttpOnly; SameSite=Lax`（TLS 时加 `Secure`） + `303 See Other` → `Location: /`（清洗 URL） |
+| 首跳换票 | `GET /?token=<valid>`，横幅链接对 token 作百分号编码 | 返回 `303 See Other` 和 `Location: /`，设置 `seek_web_token`、`Path=/`、`HttpOnly`、`SameSite=Lax`（仅 TLS 加 `Secure`）。普通值原样写入 Cookie。含 Cookie 不允许的字节或以 `~b64.` 开头的值，使用 `~b64.` 加无填充的 URL-safe Base64。该表示仅用于 Cookie 签发和比较，文件、查询解码后、Bearer 和写闸均使用原值。 |
 | 写面 CSRF 闸 | 浏览器 `POST /msg`、`POST /voice` 走 Cookie 时自动带 `Origin`；非浏览器客户端可带 `X-Seek-Token` | Cookie 鉴权写请求优先校验非空 `X-Seek-Token`，错误即 `403`。未提供时要求同源 `Origin` |
 | 会话身份 | `X-Seek-Conversation: <uuid>`（`fetch`）或 `?conv=<uuid>`（`EventSource`），正则 `^[A-Za-z0-9._-]{1,64}$`；缺省回退 `web:default` | 先取非空会话头，再取 `conv` 查询参数，均缺省时使用 `web:default`。非法 conv 返 `400`；按 `ConvID("web", native)` 严格隔离绑定与 SSE 订阅 |
 | 安全与压缩头 | 整页内联 `<script>`/`<style>`，零外部 CDN；SSE 不可被缓冲或压缩 | `Host` 白名单（loopback + CGNAT，否则 `403`）；CSP 携带内联块 SHA-256 hash；`gzip` 仅压缩文本，旁路 `/events` |
@@ -293,6 +293,8 @@
 | `subagents` | `?topic=subagents` 共享 `Follower` | `{"topic": "subagents", "event": string, "sub": Subagent}` | 同一连接保留聊天帧，按 `sub_sid` 合并列表，若详情打开同 `sub_sid` 则拉刷新 |
 | `voice` | `VoiceFrontend` ASR 成功 | `{"text": string}` | 在聊天流回显用户语音转写气泡（`you`） |
 | `voice-error` | `VoiceFrontend` ASR 失败 | `{"error": string}` | 在聊天流显示灰色提示气泡（`hint`） |
+
+**回复归属**　Router 对每个普通请求调用一次 `Frontend::for_run()`。Web 返回共享订阅、独立保存本次 run 的发送端，流式事件及成功、失败或取消终答都走该发送端。即使同一会话的下一轮已开始，上一轮终答也只关闭自己的气泡。普通指令回复和 `WebPush` 语音推送不消费文字 run。未实现该可选接口的前端继续使用原发送端。
 
 #### D. `POST /rpc` 页面直接消费方法与完整注册方法集
 

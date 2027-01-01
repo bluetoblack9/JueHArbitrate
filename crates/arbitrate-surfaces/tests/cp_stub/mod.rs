@@ -190,6 +190,15 @@ fn emit_json(val: &serde_json::Value) {
     let _ = out.flush();
 }
 
+// Tests take the exclusive lock before submitting a gated prompt and keep it
+// until they see the first delta or cancel the process.
+fn wait_for_web_gate(dir: &Path) {
+    fs::File::open(dir.join("web.gate"))
+        .expect("open web gate")
+        .lock_shared()
+        .expect("wait for web gate");
+}
+
 fn run_stub(args: &[String]) -> i32 {
     let Ok(dir_str) = env::var("CP_STUB_DIR") else {
         return 3;
@@ -233,7 +242,15 @@ fn run_stub(args: &[String]) -> i32 {
     }
 
     let exit_code = match mode.as_str() {
-        "happy" | "" => {
+        "web_cancel" if msg == "hold" => {
+            emit_json(&serde_json::json!({"type":"agent_start","model":"test-model"}));
+            emit_json(&serde_json::json!({"type":"text_delta","delta":"holding"}));
+            wait_for_web_gate(&dir);
+            emit_json(&serde_json::json!({"type":"text_delta","delta":"released"}));
+            emit_json(&serde_json::json!({"type":"agent_end","session_id":"not-cancelled"}));
+            0
+        }
+        "happy" | "" | "web_cancel" => {
             let reply_sid = if sid.is_empty() {
                 format!("S{n}")
             } else {
@@ -279,7 +296,7 @@ fn run_stub(args: &[String]) -> i32 {
             emit_json(&serde_json::json!({"type":"agent_end","turns":0}));
             0
         }
-        "stream_batches" => {
+        "stream_batches" | "web_multiturn" => {
             emit_json(&serde_json::json!({"type":"agent_start","model":"deepseek-chat"}));
             emit_json(&serde_json::json!({"type":"turn_start","index":1}));
             emit_json(&serde_json::json!({"type":"text_delta","delta":"Hello"}));
@@ -292,7 +309,11 @@ fn run_stub(args: &[String]) -> i32 {
                 &serde_json::json!({"type":"reasoning_delta","delta":"thinking","reasoning":true}),
             );
             emit_json(&serde_json::json!({"type":"text_delta","delta":" "}));
-            thread::sleep(Duration::from_millis(400));
+            if mode == "web_multiturn" {
+                wait_for_web_gate(&dir);
+            } else {
+                thread::sleep(Duration::from_millis(400));
+            }
             emit_json(&serde_json::json!({"type":"text_delta","delta":"world"}));
             emit_json(
                 &serde_json::json!({"type":"tool_start","id":"t1","name":"read","args":"{}"}),
@@ -303,9 +324,29 @@ fn run_stub(args: &[String]) -> i32 {
             emit_json(
                 &serde_json::json!({"type":"turn_end","index":1,"prompt_tokens":100,"completion_tokens":20,"cache_hit_tokens":50,"tool_calls":1}),
             );
-            emit_json(
-                &serde_json::json!({"type":"agent_end","turns":1,"tool_calls":1,"session_id":"SB"}),
-            );
+            if mode == "web_multiturn" {
+                emit_json(&serde_json::json!({"type":"turn_start","index":2}));
+                emit_json(
+                    &serde_json::json!({"type":"text_delta","delta":"secret reasoning","reasoning":true}),
+                );
+                emit_json(
+                    &serde_json::json!({"type":"tool_start","id":"t2","name":"write","args":"secret args"}),
+                );
+                emit_json(
+                    &serde_json::json!({"type":"tool_end","id":"t2","name":"write","result":"secret result","error":"secret error"}),
+                );
+                emit_json(&serde_json::json!({"type":"text_delta","delta":" again"}));
+                emit_json(
+                    &serde_json::json!({"type":"turn_end","index":2,"prompt_tokens":20,"completion_tokens":3,"cache_hit_tokens":25,"tool_calls":1}),
+                );
+                emit_json(
+                    &serde_json::json!({"type":"agent_end","turns":2,"tool_calls":2,"session_id":"SB"}),
+                );
+            } else {
+                emit_json(
+                    &serde_json::json!({"type":"agent_end","turns":1,"tool_calls":1,"session_id":"SB"}),
+                );
+            }
             0
         }
         "stream_longline" => {
