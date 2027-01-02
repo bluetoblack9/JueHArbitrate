@@ -6,6 +6,7 @@ mod cron;
 mod hooks;
 mod keys;
 mod memory;
+mod serve;
 mod session;
 mod skill;
 mod worktree;
@@ -43,6 +44,7 @@ pub(crate) async fn run_with_cron_options(
     options: Option<TickOptions>,
 ) -> i32 {
     let outcome = match verb {
+        "serve" => SubcommandExit::Exit(serve::run(args).await),
         "keys" => keys::run(
             args,
             &mut std::io::stdout().lock(),

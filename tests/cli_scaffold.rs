@@ -1,3 +1,5 @@
+#[path = "support/serve_process.rs"]
+mod serve_process;
 mod support;
 
 use std::process::Command;
@@ -56,11 +58,22 @@ fn version_and_short_circuit_priority() {
 
 #[test]
 fn pre_parse_verbs_own_help() {
-    assert_stub(&["serve", "-h"], "serve");
-    let help = support::isolated_command(env!("CARGO_BIN_EXE_arbitrate"))
-        .args(["keys", "-h"])
-        .output()
-        .unwrap();
+    let help = serve_process::bounded_output(
+        support::isolated_command(env!("CARGO_BIN_EXE_arbitrate")).args(["serve", "-h"]),
+    );
+    assert!(help.status.success() && help.stdout.starts_with(b"arbitrate serve"));
+    let root = serve_process::bounded_output(
+        support::isolated_command(env!("CARGO_BIN_EXE_arbitrate")).arg("--help"),
+    );
+    assert!(
+        String::from_utf8(root.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line.trim_start().starts_with("serve ") && !line.contains("planned"))
+    );
+    let help = serve_process::bounded_output(
+        support::isolated_command(env!("CARGO_BIN_EXE_arbitrate")).args(["keys", "-h"]),
+    );
     assert!(help.status.success());
     assert!(help.stdout.starts_with(b"arbitrate keys"));
 }
@@ -132,19 +145,6 @@ fn help_precedes_positional_stub_and_modifiers_follow_normal_dispatch() {
         assert_eq!(modified.stderr, plain.stderr);
         assert!(!root.path.join("report.json").exists());
     }
-}
-
-fn assert_stub(args: &[&str], label: &str) {
-    let out = Command::new(env!("CARGO_BIN_EXE_arbitrate"))
-        .args(args)
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(1), "{args:?}");
-    assert!(out.stdout.is_empty());
-    assert_eq!(
-        String::from_utf8(out.stderr).unwrap(),
-        format!("arbitrate: {label}: not yet implemented\n")
-    );
 }
 
 #[test]

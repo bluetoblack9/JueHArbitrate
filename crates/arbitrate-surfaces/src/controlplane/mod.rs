@@ -1,6 +1,13 @@
 //! Remote control plane public ports, persistence, executor, router, and serve supervisor.
 
+mod audio;
 pub mod bindings;
+#[cfg(feature = "feishu")]
+pub mod feishu;
+pub mod speaker;
+pub mod voice;
+pub use speaker::Speaker;
+pub use voice::{DeepSeekVoiceAsr, VoiceAsr, VoiceFrontend};
 pub mod executor;
 pub mod fake;
 pub mod frontend;
