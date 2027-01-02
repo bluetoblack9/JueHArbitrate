@@ -1,4 +1,6 @@
 mod cp_stub;
+#[path = "controlplane_router/speaker.rs"]
+mod speaker;
 #[path = "controlplane_router/web.rs"]
 mod web;
 mod web_support;
@@ -20,6 +22,7 @@ use tokio::sync::mpsc;
 fn main() -> ExitCode {
     maybe_run_stub();
     run_harness(&[
+        ("router_real_speaker", speaker::router_real_speaker),
         ("router_unbound_prompt", router_unbound_prompt),
         (
             "router_bind_then_prompt_runs_in_project",
@@ -95,6 +98,10 @@ fn main() -> ExitCode {
         ),
         ("web_router_commands_and_resume", web::commands_and_resume),
         ("web_router_live_multiturn", web::live_multiturn),
+        (
+            "web_router_voice_reply_during_chat",
+            web::voice_reply_during_chat,
+        ),
         ("web_router_overlapping_runs", web::overlapping_runs),
         (
             "web_router_cancel_and_isolate_conversations",

@@ -95,3 +95,23 @@ impl Startup {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arbitrate_tools::routines::notify::SpeakerDispatcher;
+
+    #[test]
+    fn speaker_is_opt_in_and_preserved_by_host() {
+        let paths = Paths::from_root("unused");
+        let (_stop, cancel) = CancelSource::new();
+        assert!(configure(&paths, &cancel, None, None).speaker.is_none());
+        let speaker: SpeakerDispatcher = Arc::new(|_, _, _| {});
+        let opts = TickOptions {
+            speaker: Some(speaker.clone()),
+            ..Default::default()
+        };
+        let configured = configure(&paths, &cancel, Some(opts), None);
+        assert!(Arc::ptr_eq(&configured.speaker.unwrap(), &speaker));
+    }
+}

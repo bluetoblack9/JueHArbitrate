@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Render the absolute paths with scripts/install-serve.sh. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.bluetoblack9.arbitrate-serve</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{{SEEK_BIN}}</string>
+        <string>serve</string>
+        <string>--frontend=web</string>
+    </array>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ExitTimeOut</key>
+    <integer>30</integer>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>{{SEEK_LOG}}</string>
+    <key>StandardErrorPath</key>
+    <string>{{SEEK_LOG}}</string>
+</dict>
+</plist>

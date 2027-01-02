@@ -32,7 +32,7 @@ Commands:
   cron         schedule prompts
   agents       manage typed-agent definitions
   keys         manage key bindings
-  serve        run the remote control plane (planned)
+  serve        run the remote control plane
   acp          run the Agent Client Protocol over stdio
   goal         run an unattended agent loop
   autopilot    orchestrate unattended agents

@@ -128,11 +128,30 @@ pub async fn dispatch_terminal_notifications(
             eprintln!("routines: webhook dispatcher task failed");
         }
     }
-    if let Some(dispatch) = speaker
-        && tokio::task::spawn_blocking(move || dispatch(&event, &title, &body))
-            .await
-            .is_err()
-    {
-        eprintln!("routines: speaker dispatcher task failed");
+    if let Some(dispatch) = speaker {
+        // The synchronous speech bridge may wait on the host's own DNS and
+        // file workers. Never spend the last host blocking slot waiting for them.
+        // Only the blocking pool is used here, no nested async event loop.
+        static CALLBACKS: std::sync::LazyLock<std::io::Result<tokio::runtime::Runtime>> =
+            std::sync::LazyLock::new(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .thread_name("routine-speaker")
+                    .build()
+            });
+        let pool = match &*CALLBACKS {
+            Ok(pool) => pool,
+            Err(error) => {
+                eprintln!("routines: speaker worker unavailable: {error}");
+                return;
+            }
+        };
+        let host = tokio::runtime::Handle::current();
+        let task = pool.spawn_blocking(move || {
+            let _guard = host.enter();
+            dispatch(&event, &title, &body);
+        });
+        if task.await.is_err() {
+            eprintln!("routines: speaker dispatcher task failed");
+        }
     }
 }

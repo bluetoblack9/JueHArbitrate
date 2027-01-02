@@ -34,3 +34,7 @@ harness = false
 [[test]]
 name = "controlplane_router"
 harness = false
+
+[[test]]
+name = "controlplane_speaker"
+harness = false

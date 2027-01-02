@@ -155,3 +155,37 @@ printf '%s\000' "$@" > "$ARBITRATE_TEST_NOTIFY_ARGS"
 fn desktop_notification_is_a_no_op_without_a_backend() {
     assert!(platform_notifier()("title", "body").is_ok());
 }
+#[test]
+fn speaker_can_await_work_on_a_single_worker_host() {
+    use std::time::Duration;
+    use tokio::runtime::Builder;
+    let host = Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let handle = host.handle().clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    host.block_on(async {
+        let dispatch = dispatch_terminal_notifications(
+            None,
+            false,
+            None,
+            Some(Arc::new(move |_, _, _| {
+                // A synchronous speech bridge waits for the host's DNS or file work.
+                let result = handle.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(3), tokio::task::spawn_blocking(|| 42))
+                        .await
+                });
+                tx.send(matches!(result, Ok(Ok(42)))).unwrap();
+            })),
+            "cron.completed".into(),
+            "title".into(),
+            "body".into(),
+        );
+        tokio::time::timeout(Duration::from_secs(6), dispatch)
+            .await
+            .unwrap();
+    });
+    assert_eq!(rx.try_recv(), Ok(true));
+}

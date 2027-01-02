@@ -542,7 +542,21 @@ fn real_workspace_surfaces_isolation_feishu_default_off_and_no_h2() {
                     "{pkg} must NOT enable `feishu` in default build: {active:?}"
                 );
             }
+        } else {
+            assert!(resolved_features(&meta, "arbitrate-surfaces").contains("feishu"));
         }
+        let im = resolved_c_sys_hits(
+            &meta,
+            &[
+                "feishu",
+                "feishu-sdk",
+                "lark-sdk",
+                "lark",
+                "open-lark",
+                "lark-openapi",
+            ],
+        );
+        assert!(im.is_empty(), "unexpected IM SDKs: {im:?}");
 
         let h2_hits = resolved_c_sys_hits(&meta, &["h2"]);
         assert!(

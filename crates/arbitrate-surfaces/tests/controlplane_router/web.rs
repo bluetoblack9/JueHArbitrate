@@ -3,8 +3,8 @@ use crate::web_support::{BEARER, Events, events, frontend, request};
 use arbitrate_core::paths::Paths;
 use arbitrate_surfaces::controlplane::{
     BindingStore, BoxFuture, ConvID, EXIT_CLEAN, Executor, ExecutorConfig, Frontend, FrontendError,
-    Inbound, Reply, Router, RouterConfig, ServeConfig, ServeError, StreamSender, WebFrontend,
-    exit_code, serve,
+    Inbound, Reply, Router, RouterConfig, ServeConfig, ServeError, StreamSender, VoiceAsr,
+    VoiceFrontend, WebFrontend, exit_code, serve,
 };
 use arbitrate_tools::cancel::{CancelSignal, CancelSource};
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ struct Harness {
     cancel: CancelSource,
     task: JoinHandle<Result<(), ServeError>>,
     stub: TempDir,
+    bindings: Arc<BindingStore>,
     _home: TempDir,
 }
 
@@ -32,14 +33,31 @@ impl Harness {
         cfg: RouterConfig,
         wrap: impl FnOnce(Arc<WebFrontend>) -> Arc<dyn Frontend>,
     ) -> Self {
+        Self::start_with_voice(mode, cfg, wrap, None).await
+    }
+
+    async fn start_with_voice(
+        mode: &str,
+        cfg: RouterConfig,
+        wrap: impl FnOnce(Arc<WebFrontend>) -> Arc<dyn Frontend>,
+        asr: Option<Arc<dyn VoiceAsr>>,
+    ) -> Self {
         let stub = TempDir::new("router-web-stub");
         let home = TempDir::new("router-web-home");
         let paths = Paths::from_root(home.path());
-        let web = Arc::new(frontend(&paths));
-        let port = wrap(web.clone());
+        let mut web = frontend(&paths);
+        let mut ports: Vec<Arc<dyn Frontend>> = Vec::new();
+        if let Some(asr) = asr {
+            let mut voice = VoiceFrontend::new(asr);
+            voice.attach(&mut web).unwrap();
+            ports.push(Arc::new(voice));
+        }
+        let web = Arc::new(web);
+        ports.push(wrap(web.clone()));
+        let bindings = Arc::new(BindingStore::open_at(paths.serve_bindings()));
         let router = Arc::new(Router::new(
-            vec![port.clone()],
-            Arc::new(BindingStore::open_at(paths.serve_bindings())),
+            ports.clone(),
+            bindings.clone(),
             Arc::new(Executor::new(ExecutorConfig {
                 binary: std::env::current_exe().unwrap(),
                 timeout: Duration::from_secs(60),
@@ -54,7 +72,7 @@ impl Harness {
         let (cancel, signal) = CancelSource::new();
         let task = tokio::spawn(serve(
             signal,
-            vec![port],
+            ports,
             move |cancel, inbound| {
                 let router = router.clone();
                 async move { router.handle(cancel, inbound).await }
@@ -69,8 +87,27 @@ impl Harness {
             cancel,
             task,
             stub,
+            bindings,
             _home: home,
         }
+    }
+
+    async fn post_voice(&self, device: &str, page: &str, event: &str, transcript: &str) {
+        let response = request(
+            self.addr,
+            "POST",
+            "/voice",
+            &[
+                ("Authorization", BEARER),
+                ("X-Seek-Conversation", page),
+                ("X-Seek-Device", device),
+                ("X-Seek-Voice-Event", event),
+            ],
+            format!("OggS{transcript}").as_bytes(),
+        )
+        .await;
+        assert_eq!(response.status, 202);
+        assert_eq!(response.json(), json!({"ok":true,"event":event}));
     }
 
     async fn post(&self, conv: &str, text: &str) {
@@ -517,6 +554,101 @@ pub(super) fn cancel_and_isolate_conversations() {
         let fresh = first_delta(&mut left, "Hello ").await;
         assert_ne!(fresh, cancelled);
         happy_tail(&mut left, "left", &fresh, "after cancellation", "S3").await;
+        h.stop().await;
+    });
+}
+
+struct FixtureAsr;
+
+impl VoiceAsr for FixtureAsr {
+    fn transcribe<'a>(
+        &'a self,
+        _: CancelSignal,
+        audio: &'a [u8],
+    ) -> BoxFuture<'a, Result<(String, i64), String>> {
+        Box::pin(async move {
+            let transcript = std::str::from_utf8(audio.strip_prefix(b"OggS").unwrap()).unwrap();
+            Ok((transcript.to_owned(), 15))
+        })
+    }
+}
+
+pub(super) fn voice_reply_during_chat() {
+    block_on(async {
+        let chat_project = TempDir::new("router-web-chat-project");
+        let voice_project = TempDir::new("router-web-voice-project");
+        let h = Harness::start_with_voice(
+            "web_cancel",
+            RouterConfig::default(),
+            |web| web,
+            Some(Arc::new(FixtureAsr)),
+        )
+        .await;
+        let gate = h.lock_child();
+        let conv = "shared";
+        let mut page = h.subscribe(conv).await;
+        h.cmd(
+            conv,
+            &mut page,
+            &format!("/bind {}", chat_project.path().display()),
+            "已绑定项目",
+        )
+        .await;
+
+        let voice_bind = format!("/bind {}", voice_project.path().display());
+        h.post_voice(conv, conv, "bind", &voice_bind).await;
+        assert_eq!(
+            expect_event(&mut page, "voice").await,
+            json!({"text":voice_bind}),
+        );
+        let bound = expect_event(&mut page, "").await;
+        let bound_text = bound["text"].as_str().unwrap();
+        assert!(bound_text.contains("已绑定项目"));
+        assert_eq!(bound, json!({"conv":"web:shared","text":bound_text}));
+
+        h.post(conv, "hold").await;
+        let chat_run = first_delta(&mut page, "holding").await;
+        h.post_voice(conv, conv, "prompt", "spoken words").await;
+        assert_eq!(
+            expect_event(&mut page, "voice").await,
+            json!({"text":"spoken words"}),
+        );
+        assert_eq!(
+            expect_event(&mut page, "").await,
+            json!({"conv":"web:shared","text":"Hello spoken words"}),
+        );
+        drop(gate);
+        assert_eq!(
+            expect_event(&mut page, "delta").await,
+            json!({"run":chat_run,"text":"released"}),
+        );
+        assert_eq!(
+            expect_event(&mut page, "").await,
+            json!({"conv":"web:shared","run":chat_run,"text":"holdingreleased","session_id":"not-cancelled"}),
+        );
+        for (conv, project, session) in [
+            ("web:shared", chat_project.path(), "not-cancelled"),
+            ("voice:shared", voice_project.path(), "S2"),
+        ] {
+            let binding = h.bindings.get(&ConvID::parse(conv).unwrap()).unwrap();
+            assert_eq!(binding.session_id, session);
+            assert_eq!(
+                std::fs::canonicalize(binding.project_path).unwrap(),
+                std::fs::canonicalize(project).unwrap(),
+            );
+        }
+        let invocations = read_invocations(h.stub.path());
+        assert_eq!(invocations.len(), 2);
+        for (invocation, prompt, project) in [
+            (&invocations[0], "hold", chat_project.path()),
+            (&invocations[1], "spoken words", voice_project.path()),
+        ] {
+            assert!(argv_has(invocation, "-p", prompt));
+            assert_eq!(
+                std::fs::canonicalize(&invocation.cwd).unwrap(),
+                std::fs::canonicalize(project).unwrap(),
+            );
+        }
         h.stop().await;
     });
 }

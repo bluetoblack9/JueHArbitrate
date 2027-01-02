@@ -74,7 +74,6 @@ enum Dispatch<'args> {
 
 enum Entry<'a> {
     Subcommand(&'a str),
-    Stub(&'a str),
     Help,
     Flags(Result<Box<Flags>, FlagError>),
 }
@@ -82,8 +81,7 @@ enum Entry<'a> {
 fn entry(args: &[String]) -> Entry<'_> {
     match args.first().map_or("", String::as_str) {
         verb @ ("skill" | "memory" | "session" | "checkpoint" | "undo" | "redo" | "hooks"
-        | "worktree" | "agents" | "cron" | "keys") => Entry::Subcommand(verb),
-        verb @ "serve" => Entry::Stub(verb),
+        | "worktree" | "agents" | "cron" | "keys" | "serve") => Entry::Subcommand(verb),
         _ if help::help_requested(args) => Entry::Help,
         _ => Entry::Flags(Flags::parse(args).map(Box::new)),
     }
@@ -159,7 +157,6 @@ fn dispatch(args: &[String]) -> Dispatch<'_> {
                 args: &args[1..],
             };
         }
-        Entry::Stub(verb) => return Dispatch::Exit(stub(verb)),
         Entry::Help => {
             print!("{}", help::usage());
             return Dispatch::Exit(0);

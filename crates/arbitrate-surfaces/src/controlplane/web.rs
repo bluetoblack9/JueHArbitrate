@@ -157,6 +157,24 @@ impl WebFrontend {
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
     }
 
+    /// Validate the effective listener address before starting a mixed plane.
+    pub fn parse_addr(addr: &str) -> Result<SocketAddr, FrontendError> {
+        web_auth::check_addr(addr)?;
+        // Never pass a malformed host to the resolver. Only localhost is a name.
+        let addr = if let Some((host, port)) = addr.rsplit_once(':')
+            && host.eq_ignore_ascii_case("localhost")
+        {
+            format!("127.0.0.1:{port}")
+        } else {
+            addr.to_owned()
+        };
+        let address = addr
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("web: listen {}: {e}", addr))?;
+        web_auth::check_addr(&address.to_string())?;
+        Ok(address)
+    }
+
     async fn listen(
         &self,
         cancel: CancelSignal,
@@ -165,19 +183,7 @@ impl WebFrontend {
         let setup = &self.setup;
         setup.started.store(true, Ordering::Release);
         let cfg = &setup.config;
-        web_auth::check_addr(&cfg.addr)?;
-        // Never pass a malformed host to the resolver. Only localhost is a name.
-        let addr = if let Some((host, port)) = cfg.addr.rsplit_once(':')
-            && host.eq_ignore_ascii_case("localhost")
-        {
-            format!("127.0.0.1:{port}")
-        } else {
-            cfg.addr.clone()
-        };
-        let address = addr
-            .parse::<SocketAddr>()
-            .map_err(|e| format!("web: listen {}: {e}", cfg.addr))?;
-        web_auth::check_addr(&address.to_string())?;
+        let address = Self::parse_addr(&cfg.addr)?;
         let paths = match &cfg.paths {
             Some(p) => Paths::from_root(p.root()),
             None => Paths::resolve().map_err(|e| format!("web: resolve serve dir: {e}"))?,
